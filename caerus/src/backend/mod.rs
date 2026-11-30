@@ -48,4 +48,7 @@ pub mod appimage_desktop;
 pub mod appimage_elf;
 #[cfg(feature = "appimage")]
 #[allow(dead_code)]
+pub mod appimage_update;
+#[cfg(feature = "appimage")]
+#[allow(dead_code)]
 pub mod appimage_update_source;
