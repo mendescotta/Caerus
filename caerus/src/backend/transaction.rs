@@ -497,6 +497,24 @@ fn diagnostic_line(line: &str) -> String {
     format!("LOG {line}")
 }
 
+impl crate::backend::session::Session for Transaction {
+    fn connect_log(&self, f: Box<dyn Fn(&str)>) -> u64 {
+        self.connect_log(f)
+    }
+    fn disconnect_log(&self, id: u64) {
+        self.disconnect_log(id);
+    }
+    fn connect_disconnected(&self, f: Box<dyn Fn(DisconnectReason)>) -> u64 {
+        self.connect_disconnected(f)
+    }
+    fn disconnect_disconnected(&self, id: u64) {
+        self.disconnect_disconnected(id);
+    }
+    fn run_batch(&self, commands: Vec<String>, on_finished: Box<dyn FnOnce(bool)>) {
+        self.run_batch(commands, on_finished);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

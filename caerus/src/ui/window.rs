@@ -19,6 +19,7 @@ struct WindowState {
     window: gtk::ApplicationWindow,
     store: PackageStore,
     session: Transaction,
+    session_dyn: Rc<dyn crate::backend::session::Session>,
     sidebar: FilterSidebar,
     pkg_list: PackageList,
     detail_pane: DetailPane,
@@ -368,6 +369,7 @@ fn build_window_state(
     window.set_titlebar(Some(&header));
 
     let session = Transaction::new();
+    let session_dyn: Rc<dyn crate::backend::session::Session> = Rc::new(session.clone());
 
     let sidebar = FilterSidebar::new();
     let pkg_list = PackageList::new(store.clone());
@@ -477,6 +479,7 @@ fn build_window_state(
         window: window.clone(),
         store,
         session,
+        session_dyn,
         sidebar,
         pkg_list,
         detail_pane,
@@ -1669,7 +1672,7 @@ fn trigger_update(state: &Rc<WindowState>, sync_first: bool, silent: bool) {
             let state2 = state.clone();
             apply_dialog::run_recorded(
                 Some(state.window.upcast_ref()),
-                &state.session,
+                &state.session_dyn,
                 &commands,
                 "Syncing Repositories",
                 move |success| {
@@ -1886,7 +1889,7 @@ fn run_next_apply_step(state: &Rc<WindowState>, flow: &Rc<RefCell<ApplyFlow>>) {
                 let names = names_for_command.clone();
                 apply_dialog::run_recorded_until_closed(
                     Some(state_for_confirm.window.upcast_ref()),
-                    &state_for_confirm.session,
+                    &state_for_confirm.session_dyn,
                     std::slice::from_ref(&command),
                     "Applying Changes",
                     changes.clone(),
@@ -1991,7 +1994,7 @@ fn on_reinstall_requested(state: &Rc<WindowState>, pkgname: &str) {
                     let state_after_command = state_for_confirm.clone();
                     apply_dialog::run_recorded_until_closed(
                         Some(state_for_confirm.window.upcast_ref()),
-                        &state_for_confirm.session,
+                        &state_for_confirm.session_dyn,
                         std::slice::from_ref(&command),
                         "Reinstalling Package",
                         changes.clone(),
@@ -2056,7 +2059,7 @@ fn on_full_upgrade_clicked(state: &Rc<WindowState>) {
     let state_after_sync = state.clone();
     apply_dialog::run_recorded_until_closed(
         Some(state.window.upcast_ref()),
-        &state.session,
+        &state.session_dyn,
         &["SYNC".to_string()],
         "Syncing Repositories",
         String::new(),
@@ -2150,7 +2153,7 @@ fn preview_full_upgrade(state: &Rc<WindowState>) {
                     let state_after_upgrade = state_for_confirm.clone();
                     apply_dialog::run_recorded_until_closed(
                         Some(state_for_confirm.window.upcast_ref()),
-                        &state_for_confirm.session,
+                        &state_for_confirm.session_dyn,
                         &["UPGRADE".to_string()],
                         "Full System Upgrade",
                         changes.clone(),
@@ -2306,7 +2309,7 @@ fn run_maintenance_command(state: &Rc<WindowState>, cmd: &str, title: &str) {
     let state2 = state.clone();
     apply_dialog::run_recorded(
         Some(state.window.upcast_ref()),
-        &state.session,
+        &state.session_dyn,
         &[cmd.to_string()],
         title,
         move |success| {
@@ -2446,13 +2449,16 @@ fn dispatch_action(state: &Rc<WindowState>, action: crate::ui::filter_sidebar::S
         }
         SidebarAction::Reconfigure => on_reconfigure_all_clicked(state),
         SidebarAction::PurgeKernels => {
-            crate::ui::vkpurge_dialog::show(Some(state.window.upcast_ref()), &state.session);
+            crate::ui::vkpurge_dialog::show(Some(state.window.upcast_ref()), &state.session_dyn);
         }
         SidebarAction::FindOwner => {
             crate::ui::file_owner_dialog::show(Some(state.window.upcast_ref()));
         }
         SidebarAction::Alternatives => {
-            crate::ui::alternatives_dialog::show(Some(state.window.upcast_ref()), &state.session);
+            crate::ui::alternatives_dialog::show(
+                Some(state.window.upcast_ref()),
+                &state.session_dyn,
+            );
         }
         SidebarAction::History => {
             crate::ui::history_dialog::show(Some(state.window.upcast_ref()));
@@ -2461,7 +2467,7 @@ fn dispatch_action(state: &Rc<WindowState>, action: crate::ui::filter_sidebar::S
             let state_for_reload = state.clone();
             crate::ui::repo_manager::show(
                 Some(state.window.upcast_ref()),
-                &state.session,
+                &state.session_dyn,
                 move || do_reload(&state_for_reload),
             );
         }
