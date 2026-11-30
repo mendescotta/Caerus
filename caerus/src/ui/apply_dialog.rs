@@ -123,15 +123,24 @@ fn phase_plan(commands: &[String]) -> Vec<&'static str> {
     let installs = |v: &&str| {
         matches!(
             *v,
-            "INSTALL" | "INSTALL_FORCE" | "UPDATE" | "UPGRADE" | "REINSTALL"
+            "INSTALL"
+                | "INSTALL_FORCE"
+                | "UPDATE"
+                | "UPGRADE"
+                | "REINSTALL"
+                | "FLATPAK_INSTALL"
+                | "FLATPAK_UPDATE"
         )
     };
     if verbs.iter().any(installs) {
         vec!["Download", "Install"]
     } else if !verbs.is_empty()
-        && verbs
-            .iter()
-            .all(|v| matches!(*v, "REMOVE" | "REMOVE_FORCE" | "PURGE" | "PURGE_FORCE"))
+        && verbs.iter().all(|v| {
+            matches!(
+                *v,
+                "REMOVE" | "REMOVE_FORCE" | "PURGE" | "PURGE_FORCE" | "FLATPAK_REMOVE"
+            )
+        })
     {
         vec!["Remove"]
     } else if !verbs.is_empty() && verbs.iter().all(|v| *v == "SYNC") {
@@ -232,6 +241,9 @@ fn requested_names(commands: &[String]) -> Vec<String> {
             "REINSTALL",
             "DOWNLOAD",
             "RECONFIGURE",
+            "FLATPAK_INSTALL",
+            "FLATPAK_UPDATE",
+            "FLATPAK_REMOVE",
         ]
         .contains(&verb)
         {
@@ -804,6 +816,17 @@ mod tests {
         );
     }
     #[test]
+    fn flatpak_commands_contribute_their_package_name() {
+        assert_eq!(
+            requested_names(&[
+                "FLATPAK_INSTALL org.example.App".into(),
+                "FLATPAK_UPDATE org.example.Other".into(),
+                "FLATPAK_REMOVE org.example.App".into(),
+            ]),
+            vec!["org.example.App", "org.example.Other"]
+        );
+    }
+    #[test]
     fn forced_commands_still_list_their_packages() {
         assert_eq!(
             requested_names(&[
@@ -832,6 +855,15 @@ mod tests {
         assert_eq!(plan(&["DOWNLOAD foo"]), ["Download"]);
         assert_eq!(plan(&["CLEANCACHE"]), ["Run"]);
         assert_eq!(plan(&[]), ["Run"]);
+        assert_eq!(
+            plan(&["FLATPAK_INSTALL org.example.App"]),
+            ["Download", "Install"]
+        );
+        assert_eq!(
+            plan(&["FLATPAK_UPDATE org.example.App"]),
+            ["Download", "Install"]
+        );
+        assert_eq!(plan(&["FLATPAK_REMOVE org.example.App"]), ["Remove"]);
     }
 
     #[test]
