@@ -20,7 +20,7 @@ pub enum FlatpakScope {
 }
 
 impl FlatpakScope {
-    fn flag(self) -> &'static str {
+    pub(crate) fn flag(self) -> &'static str {
         match self {
             Self::User => "--user",
             Self::System => "--system",
@@ -135,15 +135,26 @@ fn run_command(commands: &[String], scope: FlatpakScope, tx: &mpsc::Sender<Worke
         let child = Command::new("flatpak")
             .args(&argv)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn();
         let Ok(mut child) = child else {
             return false;
         };
+        let stderr_thread = child.stderr.take().map(|stderr| {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    let _ = tx.send(WorkerMsg::Line(line));
+                }
+            })
+        });
         if let Some(stdout) = child.stdout.take() {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 let _ = tx.send(WorkerMsg::Line(line));
             }
+        }
+        if let Some(stderr_thread) = stderr_thread {
+            let _ = stderr_thread.join();
         }
         let Ok(status) = child.wait() else {
             return false;
@@ -198,6 +209,10 @@ impl Session for FlatpakSession {
                         for cb in &log_cbs {
                             cb(&encoded);
                         }
+                    }
+                    let log_line = format!("LOG {line}");
+                    for cb in &log_cbs {
+                        cb(&log_line);
                     }
                 }
                 Ok(WorkerMsg::Done(ok)) => {
@@ -278,6 +293,13 @@ mod tests {
         std::env::set_var("PATH", &root);
 
         let session = FlatpakSession::new(FlatpakScope::User);
+        let log_lines: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        {
+            let log_lines = log_lines.clone();
+            session.connect_log(Box::new(move |line| {
+                log_lines.borrow_mut().push(line.to_string());
+            }));
+        }
         let finished = Rc::new(Cell::new(None));
         {
             let finished = finished.clone();
@@ -301,6 +323,14 @@ mod tests {
             finished.get(),
             Some(false),
             "a failed remote-delete must not report success"
+        );
+        assert!(
+            log_lines
+                .borrow()
+                .iter()
+                .any(|l| l.contains("remote still has installed apps")),
+            "flatpak's stderr explanation must reach the log, not just the success/failure flag: {:?}",
+            log_lines.borrow()
         );
         let _ = std::fs::remove_dir_all(&root);
     }

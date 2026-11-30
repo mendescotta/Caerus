@@ -144,6 +144,13 @@ fn argv_for(verb: &str) -> Option<&'static [&'static str]> {
 }
 
 fn argv_for_flatpak<'a>(verb: &str, rest: &'a str) -> Option<Vec<&'a str>> {
+    if matches!(
+        verb,
+        "FLATPAK_INSTALL" | "FLATPAK_UPDATE" | "FLATPAK_REMOVE"
+    ) && !valid_flatpak_name(rest)
+    {
+        return None;
+    }
     Some(match verb {
         "FLATPAK_INSTALL" => vec![
             "flatpak",
@@ -151,6 +158,7 @@ fn argv_for_flatpak<'a>(verb: &str, rest: &'a str) -> Option<Vec<&'a str>> {
             "--system",
             "-y",
             "--noninteractive",
+            "--",
             rest,
         ],
         "FLATPAK_UPDATE" => vec![
@@ -159,6 +167,7 @@ fn argv_for_flatpak<'a>(verb: &str, rest: &'a str) -> Option<Vec<&'a str>> {
             "--system",
             "-y",
             "--noninteractive",
+            "--",
             rest,
         ],
         "FLATPAK_REMOVE" => vec![
@@ -167,22 +176,39 @@ fn argv_for_flatpak<'a>(verb: &str, rest: &'a str) -> Option<Vec<&'a str>> {
             "--system",
             "-y",
             "--noninteractive",
+            "--",
             rest,
         ],
         "FLATPAK_REMOTE_ADD" => {
             let (name, url) = rest.split_once(' ')?;
+            if !valid_flatpak_name(name) || !valid_repo_url(url) {
+                return None;
+            }
             vec![
                 "flatpak",
                 "remote-add",
                 "--system",
                 "--if-not-exists",
+                "--",
                 name,
                 url,
             ]
         }
-        "FLATPAK_REMOTE_REMOVE" => vec!["flatpak", "remote-delete", "--system", rest],
+        "FLATPAK_REMOTE_REMOVE" => {
+            if !valid_flatpak_name(rest) {
+                return None;
+            }
+            vec!["flatpak", "remote-delete", "--system", "--", rest]
+        }
         _ => return None,
     })
+}
+
+/// A remote name or app ref/id: no leading `-` (so flatpak never reads it
+/// as an option) and no whitespace. Control characters are already
+/// rejected for every line in `main`'s read loop.
+fn valid_flatpak_name(value: &str) -> bool {
+    !value.is_empty() && !value.starts_with('-') && !value.contains(char::is_whitespace)
 }
 
 fn handle_flatpak(verb: &str, rest: &str) -> bool {
@@ -1103,6 +1129,7 @@ mod tests {
                 "--system",
                 "-y",
                 "--noninteractive",
+                "--",
                 "org.example.App"
             ])
         );
@@ -1114,6 +1141,7 @@ mod tests {
                 "--system",
                 "-y",
                 "--noninteractive",
+                "--",
                 "org.example.App"
             ])
         );
@@ -1125,6 +1153,7 @@ mod tests {
                 "--system",
                 "-y",
                 "--noninteractive",
+                "--",
                 "org.example.App"
             ])
         );
@@ -1138,15 +1167,43 @@ mod tests {
                 "remote-add",
                 "--system",
                 "--if-not-exists",
+                "--",
                 "flathub",
                 "https://flathub.org/repo/flathub.flatpakrepo"
             ])
         );
         assert_eq!(
             argv_for_flatpak("FLATPAK_REMOTE_REMOVE", "flathub"),
-            Some(vec!["flatpak", "remote-delete", "--system", "flathub"])
+            Some(vec![
+                "flatpak",
+                "remote-delete",
+                "--system",
+                "--",
+                "flathub"
+            ])
         );
         assert_eq!(argv_for_flatpak("NOT_A_REAL_VERB", "x"), None);
+    }
+
+    #[test]
+    fn flatpak_verbs_reject_option_like_or_malformed_arguments() {
+        // A ref/remote name starting with '-' must never reach `flatpak` as
+        // a positional argument, where it could be read as an option.
+        assert_eq!(argv_for_flatpak("FLATPAK_INSTALL", "-rf"), None);
+        assert_eq!(argv_for_flatpak("FLATPAK_UPDATE", "-y"), None);
+        assert_eq!(argv_for_flatpak("FLATPAK_REMOVE", "--system"), None);
+        assert_eq!(argv_for_flatpak("FLATPAK_REMOTE_REMOVE", "-rf"), None);
+        assert_eq!(
+            argv_for_flatpak("FLATPAK_REMOTE_ADD", "-rf https://flathub.org/x"),
+            None
+        );
+        // A remote-add URL must use a scheme `valid_repo_url` accepts, same
+        // as XBPS repository URLs.
+        assert_eq!(
+            argv_for_flatpak("FLATPAK_REMOTE_ADD", "flathub javascript:alert(1)"),
+            None
+        );
+        assert_eq!(argv_for_flatpak("FLATPAK_INSTALL", ""), None);
     }
 
     #[test]

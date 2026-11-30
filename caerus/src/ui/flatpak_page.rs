@@ -153,7 +153,12 @@ impl FlatpakPage {
         search.set_placeholder_text(Some("Search Flatpak apps"));
         search.set_hexpand(true);
         toolbar.append(&search);
-        toolbar.append(&scope_toggle_row(&scope, |_| {}));
+        {
+            let store = store.clone();
+            toolbar.append(&scope_toggle_row(&scope, move |new_scope| {
+                store.set_scope(new_scope);
+            }));
+        }
         let manage_remotes = gtk::Button::with_label("Manage Remotes");
         toolbar.append(&manage_remotes);
         widget.append(&toolbar);
