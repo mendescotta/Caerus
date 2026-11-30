@@ -47,10 +47,38 @@ fn home_applications_dir() -> PathBuf {
     )
 }
 
-fn unique_temp_dir(prefix: &str) -> PathBuf {
+fn scratch_base_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from)
+}
+
+/// Creates a fresh, exclusively-owned scratch directory under
+/// `$XDG_RUNTIME_DIR` (preferred) or the shared temp dir, mode 0700.
+/// Uses `create_dir` (never `create_dir_all`) so a pre-existing path —
+/// planted by another local user as a symlink or directory in a shared
+/// `/tmp` — is never silently reused; a name collision retries with a
+/// fresh one instead.
+pub(crate) fn unique_scratch_dir(prefix: &str) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()))
+    let base = scratch_base_dir();
+    for _ in 0..16 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let candidate = base.join(format!("{prefix}-{}-{n}-{nanos:x}", std::process::id()));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => {
+                std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700))?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other(
+        "could not allocate a unique scratch directory",
+    ))
 }
 
 fn sanitize_id(file_name: &str) -> String {
@@ -137,8 +165,7 @@ pub fn integrate(source_path: &Path) -> Result<AppImageApp, String> {
         .ok_or_else(|| "AppImage path has no file name".to_string())?
         .to_string();
 
-    let tmp_dir = unique_temp_dir("caerus-appimage-extract");
-    std::fs::create_dir_all(&tmp_dir)
+    let tmp_dir = unique_scratch_dir("caerus-appimage-extract")
         .map_err(|e| format!("could not create a scratch directory: {e}"))?;
 
     let status = Command::new(source_path)
@@ -384,6 +411,22 @@ impl Default for AppImageStore {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn scratch_dir_is_unique_exclusive_and_private() {
+        let first = unique_scratch_dir("caerus-appimage-test-scratch").unwrap();
+        let second = unique_scratch_dir("caerus-appimage-test-scratch").unwrap();
+        assert_ne!(first, second, "two allocations must never collide");
+        for dir in [&first, &second] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o700,
+                "scratch dir must not be group/world accessible"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+    }
 
     struct TestEnv {
         root: PathBuf,
