@@ -2,12 +2,22 @@
 //! shell, but with no fingerprint/key-trust step — Flatpak remotes use a
 //! different trust model (GPG signing baked into the repo itself), not the
 //! XBPS rpool fingerprint-confirmation flow.
+use crate::backend::flatpak_session::FlatpakScope;
 use crate::backend::session::Session;
 use crate::ui::dialog_util::{cancel_button_row, close_button, modal_window, present_focused};
+use crate::ui::flatpak_page::{scope_toggle_row, session_for_scope};
 use gtk::prelude::*;
+use std::cell::Cell;
 use std::rc::Rc;
 
 const FLATHUB_URL: &str = "https://flathub.org/repo/flathub.flatpakrepo";
+
+fn scope_flag(scope: FlatpakScope) -> &'static str {
+    match scope {
+        FlatpakScope::User => "--user",
+        FlatpakScope::System => "--system",
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlatpakRemote {
@@ -33,9 +43,9 @@ pub fn parse_remote_list(output: &str) -> Vec<FlatpakRemote> {
         .collect()
 }
 
-fn list_remotes() -> Vec<FlatpakRemote> {
+fn list_remotes(scope: FlatpakScope) -> Vec<FlatpakRemote> {
     let output = std::process::Command::new("flatpak")
-        .args(["remotes", "--user", "--columns=name:full,url:full"])
+        .args(["remotes", scope_flag(scope), "--columns=name:full,url:full"])
         .env("LC_ALL", "C")
         .output();
     match output {
@@ -98,16 +108,21 @@ fn confirm_remove_remote(parent: Option<&gtk::Window>, name: &str, cb: impl Fn(b
 
 struct Inner {
     dlg: gtk::Window,
-    session: Rc<dyn Session>,
+    system_session: Rc<dyn Session>,
+    scope: Rc<Cell<FlatpakScope>>,
     remotes_list: gtk::ListBox,
     on_changed: Box<dyn Fn()>,
+}
+
+fn current_session(inner: &Inner) -> Rc<dyn Session> {
+    session_for_scope(inner.scope.get(), &inner.system_session)
 }
 
 fn refresh(inner: &Rc<Inner>, add_flathub: &gtk::Button) {
     while let Some(child) = inner.remotes_list.first_child() {
         inner.remotes_list.remove(&child);
     }
-    let remotes = list_remotes();
+    let remotes = list_remotes(inner.scope.get());
     add_flathub.set_visible(!remotes.iter().any(|r| r.name == "flathub"));
     for remote in remotes {
         let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -140,9 +155,10 @@ fn refresh(inner: &Rc<Inner>, add_flathub: &gtk::Button) {
                 let inner4 = inner3.clone();
                 let add_flathub = add_flathub.clone();
                 let commands = vec![format!("FLATPAK_REMOTE_REMOVE {name2}")];
+                let session = current_session(&inner3);
                 crate::ui::apply_dialog::run_recorded(
                     Some(&inner3.dlg),
-                    &inner3.session,
+                    &session,
                     &commands,
                     "Removing Remote",
                     move |_success| {
@@ -164,7 +180,8 @@ fn refresh(inner: &Rc<Inner>, add_flathub: &gtk::Button) {
 
 pub fn show(
     parent: Option<&gtk::Window>,
-    session: Rc<dyn Session>,
+    system_session: Rc<dyn Session>,
+    scope: Rc<Cell<FlatpakScope>>,
     on_changed: impl Fn() + 'static,
 ) {
     let (dlg, outer) = modal_window("Flatpak Remotes", parent, true, (480, 380), 8);
@@ -202,10 +219,21 @@ pub fn show(
 
     let inner = Rc::new(Inner {
         dlg: dlg.clone(),
-        session,
+        system_session,
+        scope: scope.clone(),
         remotes_list,
         on_changed: Box::new(on_changed),
     });
+
+    let toggle_row = {
+        let inner = inner.clone();
+        let add_flathub_for_toggle = add_flathub.clone();
+        scope_toggle_row(&scope, move |_| {
+            refresh(&inner, &add_flathub_for_toggle);
+        })
+    };
+    outer.append(&toggle_row);
+    outer.reorder_child_after(&toggle_row, None::<&gtk::Widget>);
 
     {
         let inner = inner.clone();
@@ -214,9 +242,10 @@ pub fn show(
             let inner2 = inner.clone();
             let add_flathub2 = add_flathub_for_refresh.clone();
             let commands = vec![format!("FLATPAK_REMOTE_ADD flathub {FLATHUB_URL}")];
+            let session = current_session(&inner);
             crate::ui::apply_dialog::run_recorded(
                 Some(&inner.dlg),
-                &inner.session,
+                &session,
                 &commands,
                 "Adding Flathub",
                 move |_success| {
@@ -240,9 +269,10 @@ pub fn show(
             let commands = vec![format!("FLATPAK_REMOTE_ADD {name} {url}")];
             name_entry.set_text("");
             url_entry.set_text("");
+            let session = current_session(&inner);
             crate::ui::apply_dialog::run_recorded(
                 Some(&inner.dlg),
-                &inner.session,
+                &session,
                 &commands,
                 "Adding Remote",
                 move |_success| {

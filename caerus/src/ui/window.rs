@@ -66,6 +66,7 @@ struct WindowState {
     auto_close_on_success: std::cell::Cell<bool>,
     color_scheme: Cell<ColorScheme>,
     theme: Cell<BuiltinTheme>,
+    flatpak_scope: Rc<Cell<crate::backend::flatpak_session::FlatpakScope>>,
     action_busy: Cell<bool>,
     /// A repository SYNC is in flight. Marks stay editable, but nothing may
     /// preview or run a transaction against the index it is about to replace.
@@ -86,6 +87,7 @@ struct WindowGeometry {
     discovery_visible: bool,
     color_scheme: ColorScheme,
     theme: BuiltinTheme,
+    flatpak_scope: crate::backend::flatpak_session::FlatpakScope,
 }
 
 const SECTION_KEYS: [&str; 4] = ["filters", "repositories", "maintenance", "tools"];
@@ -106,6 +108,7 @@ impl Default for WindowGeometry {
             discovery_visible: true,
             color_scheme: ColorScheme::System,
             theme: BuiltinTheme::System,
+            flatpak_scope: crate::backend::flatpak_session::FlatpakScope::User,
         }
     }
 }
@@ -170,6 +173,13 @@ impl WindowGeometry {
                 "theme" => {
                     if let Some(theme) = BuiltinTheme::parse(value) {
                         geometry.theme = theme;
+                    }
+                    continue;
+                }
+                "flatpak_scope" => {
+                    if let Some(scope) = crate::backend::flatpak_session::FlatpakScope::parse(value)
+                    {
+                        geometry.flatpak_scope = scope;
                     }
                     continue;
                 }
@@ -256,6 +266,7 @@ impl WindowGeometry {
             self.color_scheme.key(),
             self.theme.key()
         ));
+        contents.push_str(&format!("flatpak_scope={}\n", self.flatpak_scope.key()));
         contents
     }
 
@@ -431,7 +442,13 @@ fn build_window_state(
 
     let flatpak_store = crate::backend::flatpak::flatpak_available()
         .then(crate::backend::flatpak::FlatpakStore::new);
-    let workflows = crate::ui::workflows::Workflows::new(&packages_page, flatpak_store);
+    let flatpak_scope = Rc::new(Cell::new(geometry.flatpak_scope));
+    let workflows = crate::ui::workflows::Workflows::new(
+        &packages_page,
+        flatpak_store,
+        session_dyn.clone(),
+        flatpak_scope.clone(),
+    );
     let detail_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let details_back = gtk::Button::with_label("Back to packages");
     details_back.set_halign(gtk::Align::Start);
@@ -521,6 +538,7 @@ fn build_window_state(
         auto_close_on_success: std::cell::Cell::new(geometry.auto_close_on_success),
         color_scheme: Cell::new(geometry.color_scheme),
         theme: Cell::new(geometry.theme),
+        flatpak_scope,
         action_busy: Cell::new(false),
         syncing: Cell::new(false),
     });
@@ -1563,6 +1581,7 @@ fn wire_up(state: &Rc<WindowState>) {
                 discovery_visible: state.workflows.discover_button.get_visible(),
                 color_scheme: state.color_scheme.get(),
                 theme: state.theme.get(),
+                flatpak_scope: state.flatpak_scope.get(),
             }
             .save();
             state.session.shutdown();

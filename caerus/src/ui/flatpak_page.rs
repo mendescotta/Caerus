@@ -6,13 +6,73 @@ use crate::backend::session::Session;
 use crate::ui::apply_dialog;
 use gtk::glib;
 use gtk::prelude::*;
+use std::cell::Cell;
 use std::rc::Rc;
 
 const FLATHUB_URL: &str = "https://flathub.org/repo/flathub.flatpakrepo";
 
-fn run_action(button: &gtk::Button, store: &FlatpakStore, command: String, title: &str) {
+/// Resolves the session to use for the current scope. User scope always
+/// gets a fresh, unprivileged `FlatpakSession` (no persistent process, per
+/// its own doc comment); system scope reuses the app's shared privileged
+/// session, which now recognizes the FLATPAK_* verbs caerus-helper added.
+pub fn session_for_scope(scope: FlatpakScope, system_session: &Rc<dyn Session>) -> Rc<dyn Session> {
+    match scope {
+        FlatpakScope::User => Rc::new(FlatpakSession::new(FlatpakScope::User)),
+        FlatpakScope::System => system_session.clone(),
+    }
+}
+
+/// A linked pair of toggle buttons for picking user vs. system scope,
+/// shared (by construction, not just by value) between the Flatpak page
+/// and its remote manager dialog via the same `Rc<Cell<FlatpakScope>>`.
+pub fn scope_toggle_row(
+    scope: &Rc<Cell<FlatpakScope>>,
+    on_toggle: impl Fn(FlatpakScope) + 'static,
+) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    row.add_css_class("linked");
+    let user_btn = gtk::ToggleButton::with_label("User");
+    let system_btn = gtk::ToggleButton::with_label("System");
+    user_btn.set_active(scope.get() == FlatpakScope::User);
+    system_btn.set_active(scope.get() == FlatpakScope::System);
+
+    let on_toggle: Rc<dyn Fn(FlatpakScope)> = Rc::new(on_toggle);
+    {
+        let scope = scope.clone();
+        let on_toggle = on_toggle.clone();
+        let system_btn = system_btn.clone();
+        user_btn.connect_toggled(move |btn| {
+            if btn.is_active() {
+                system_btn.set_active(false);
+                scope.set(FlatpakScope::User);
+                on_toggle(FlatpakScope::User);
+            }
+        });
+    }
+    {
+        let scope = scope.clone();
+        let user_btn = user_btn.clone();
+        system_btn.connect_toggled(move |btn| {
+            if btn.is_active() {
+                user_btn.set_active(false);
+                scope.set(FlatpakScope::System);
+                on_toggle(FlatpakScope::System);
+            }
+        });
+    }
+    row.append(&user_btn);
+    row.append(&system_btn);
+    row
+}
+
+fn run_action(
+    button: &gtk::Button,
+    store: &FlatpakStore,
+    session: Rc<dyn Session>,
+    command: String,
+    title: &str,
+) {
     let parent = button.root().and_downcast::<gtk::Window>();
-    let session: Rc<dyn Session> = Rc::new(FlatpakSession::new(FlatpakScope::User));
     let store = store.clone();
     apply_dialog::run_recorded(
         parent.as_ref(),
@@ -77,7 +137,11 @@ fn set_label_text(item: &gtk::ListItem, text: &str) {
 }
 
 impl FlatpakPage {
-    pub fn new(store: FlatpakStore) -> Self {
+    pub fn new(
+        store: FlatpakStore,
+        system_session: Rc<dyn Session>,
+        scope: Rc<Cell<FlatpakScope>>,
+    ) -> Self {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 8);
         widget.set_margin_start(12);
         widget.set_margin_end(12);
@@ -89,6 +153,7 @@ impl FlatpakPage {
         search.set_placeholder_text(Some("Search Flatpak apps"));
         search.set_hexpand(true);
         toolbar.append(&search);
+        toolbar.append(&scope_toggle_row(&scope, |_| {}));
         let manage_remotes = gtk::Button::with_label("Manage Remotes");
         toolbar.append(&manage_remotes);
         widget.append(&toolbar);
@@ -135,6 +200,8 @@ impl FlatpakPage {
         }));
         {
             let store = store.clone();
+            let scope = scope.clone();
+            let system_session = system_session.clone();
             let factory = gtk::SignalListItemFactory::new();
             factory.connect_setup(move |_, item| {
                 let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
@@ -149,14 +216,19 @@ impl FlatpakPage {
 
                 let li = item.clone();
                 let store_for_primary = store.clone();
+                let scope_for_primary = scope.clone();
+                let system_session_for_primary = system_session.clone();
                 primary.connect_clicked(move |button| {
                     let Some(app) = li.item().map(|o| app_of(&o)) else {
                         return;
                     };
+                    let session =
+                        session_for_scope(scope_for_primary.get(), &system_session_for_primary);
                     if app.installed {
                         run_action(
                             button,
                             &store_for_primary,
+                            session,
                             format!("FLATPAK_REMOVE {}", app.id),
                             "Removing Flatpak App",
                         );
@@ -164,6 +236,7 @@ impl FlatpakPage {
                         run_action(
                             button,
                             &store_for_primary,
+                            session,
                             format!("FLATPAK_INSTALL {}", app.id),
                             "Installing Flatpak App",
                         );
@@ -172,13 +245,18 @@ impl FlatpakPage {
 
                 let li = item.clone();
                 let store_for_update = store.clone();
+                let scope_for_update = scope.clone();
+                let system_session_for_update = system_session.clone();
                 update.connect_clicked(move |button| {
                     let Some(app) = li.item().map(|o| app_of(&o)) else {
                         return;
                     };
+                    let session =
+                        session_for_scope(scope_for_update.get(), &system_session_for_update);
                     run_action(
                         button,
                         &store_for_update,
+                        session,
                         format!("FLATPAK_UPDATE {}", app.id),
                         "Updating Flatpak App",
                     );
@@ -228,10 +306,14 @@ impl FlatpakPage {
 
         {
             let store = store.clone();
+            let scope = scope.clone();
+            let system_session = system_session.clone();
             add_flathub_empty.connect_clicked(move |button| {
+                let session = session_for_scope(scope.get(), &system_session);
                 run_action(
                     button,
                     &store,
+                    session,
                     format!("FLATPAK_REMOTE_ADD flathub {FLATHUB_URL}"),
                     "Adding Flathub",
                 );
@@ -239,13 +321,19 @@ impl FlatpakPage {
         }
         {
             let store = store.clone();
+            let scope = scope.clone();
+            let system_session = system_session.clone();
             manage_remotes.connect_clicked(move |button| {
                 let parent = button.root().and_downcast::<gtk::Window>();
-                let session: Rc<dyn Session> = Rc::new(FlatpakSession::new(FlatpakScope::User));
                 let store = store.clone();
-                crate::ui::flatpak_remotes::show(parent.as_ref(), session, move || {
-                    store.load_async();
-                });
+                crate::ui::flatpak_remotes::show(
+                    parent.as_ref(),
+                    system_session.clone(),
+                    scope.clone(),
+                    move || {
+                        store.load_async();
+                    },
+                );
             });
         }
 

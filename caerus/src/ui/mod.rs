@@ -7,7 +7,12 @@ pub mod detail_pane;
 pub mod dialog_util;
 pub mod file_owner_dialog;
 pub mod filter_sidebar;
+#[cfg(feature = "flatpak")]
 pub mod flatpak_page;
+#[cfg(not(feature = "flatpak"))]
+#[path = "flatpak_page_stub.rs"]
+pub mod flatpak_page;
+#[cfg(feature = "flatpak")]
 pub mod flatpak_remotes;
 pub mod history_dialog;
 pub mod package_list;

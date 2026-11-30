@@ -12,8 +12,9 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum FlatpakScope {
+    #[default]
     User,
     System,
 }
@@ -23,6 +24,21 @@ impl FlatpakScope {
         match self {
             Self::User => "--user",
             Self::System => "--system",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::System => "system",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "user" => Some(Self::User),
+            "system" => Some(Self::System),
+            _ => None,
         }
     }
 }

@@ -143,6 +143,60 @@ fn argv_for(verb: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+fn argv_for_flatpak<'a>(verb: &str, rest: &'a str) -> Option<Vec<&'a str>> {
+    Some(match verb {
+        "FLATPAK_INSTALL" => vec![
+            "flatpak",
+            "install",
+            "--system",
+            "-y",
+            "--noninteractive",
+            rest,
+        ],
+        "FLATPAK_UPDATE" => vec![
+            "flatpak",
+            "update",
+            "--system",
+            "-y",
+            "--noninteractive",
+            rest,
+        ],
+        "FLATPAK_REMOVE" => vec![
+            "flatpak",
+            "uninstall",
+            "--system",
+            "-y",
+            "--noninteractive",
+            rest,
+        ],
+        "FLATPAK_REMOTE_ADD" => {
+            let (name, url) = rest.split_once(' ')?;
+            vec![
+                "flatpak",
+                "remote-add",
+                "--system",
+                "--if-not-exists",
+                name,
+                url,
+            ]
+        }
+        "FLATPAK_REMOTE_REMOVE" => vec!["flatpak", "remote-delete", "--system", rest],
+        _ => return None,
+    })
+}
+
+fn handle_flatpak(verb: &str, rest: &str) -> bool {
+    let Some(argv) = argv_for_flatpak(verb, rest) else {
+        return false;
+    };
+    if rest.is_empty() {
+        reply("ERROR no argument specified");
+        return true;
+    }
+    respond_ok_or(run_command(&argv) == Some(0), "flatpak operation failed");
+    true
+}
+
 fn run_pkg_command(verb: &str, pkgs: &[String], err_msg: &str) {
     if uses_apk() && pkgs.iter().any(|name| !valid_apk_package_name(name)) {
         respond_ok_or(false, "invalid APK package name");
@@ -729,6 +783,7 @@ fn handle_line(line: &str) {
             reply("ERROR repository key pinning is not supported by the APK backend");
         }
         "SYNC_TRUST" => handle_sync_trust(rest),
+        _ if handle_flatpak(verb, rest) => {}
         _ if handle_repo(verb, rest) => {}
         _ => reply(&format!("ERROR unknown command: {line}")),
     }
@@ -1036,6 +1091,62 @@ mod tests {
     #[test]
     fn unknown_verb_has_no_mapping() {
         assert_eq!(argv_for("NOT_A_REAL_VERB"), None);
+    }
+
+    #[test]
+    fn flatpak_verbs_map_to_system_scope_argv() {
+        assert_eq!(
+            argv_for_flatpak("FLATPAK_INSTALL", "org.example.App"),
+            Some(vec![
+                "flatpak",
+                "install",
+                "--system",
+                "-y",
+                "--noninteractive",
+                "org.example.App"
+            ])
+        );
+        assert_eq!(
+            argv_for_flatpak("FLATPAK_UPDATE", "org.example.App"),
+            Some(vec![
+                "flatpak",
+                "update",
+                "--system",
+                "-y",
+                "--noninteractive",
+                "org.example.App"
+            ])
+        );
+        assert_eq!(
+            argv_for_flatpak("FLATPAK_REMOVE", "org.example.App"),
+            Some(vec![
+                "flatpak",
+                "uninstall",
+                "--system",
+                "-y",
+                "--noninteractive",
+                "org.example.App"
+            ])
+        );
+        assert_eq!(
+            argv_for_flatpak(
+                "FLATPAK_REMOTE_ADD",
+                "flathub https://flathub.org/repo/flathub.flatpakrepo"
+            ),
+            Some(vec![
+                "flatpak",
+                "remote-add",
+                "--system",
+                "--if-not-exists",
+                "flathub",
+                "https://flathub.org/repo/flathub.flatpakrepo"
+            ])
+        );
+        assert_eq!(
+            argv_for_flatpak("FLATPAK_REMOTE_REMOVE", "flathub"),
+            Some(vec!["flatpak", "remote-delete", "--system", "flathub"])
+        );
+        assert_eq!(argv_for_flatpak("NOT_A_REAL_VERB", "x"), None);
     }
 
     #[test]
