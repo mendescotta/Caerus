@@ -375,7 +375,7 @@ mod tests {
         assert!(pages.stack.child_by_name("flatpak").is_none());
         let flatpak_pages = Workflows::new(
             &gtk::Box::new(gtk::Orientation::Vertical, 0),
-            Some(FlatpakStore::new()),
+            Some(FlatpakStore::new(FlatpakScope::User)),
             test_system_session(),
             Rc::new(Cell::new(FlatpakScope::User)),
         );

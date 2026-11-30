@@ -6,9 +6,12 @@ use crate::backend::flatpak_session::FlatpakScope;
 use crate::backend::session::Session;
 use crate::ui::dialog_util::{cancel_button_row, close_button, modal_window, present_focused};
 use crate::ui::flatpak_page::{scope_toggle_row, session_for_scope};
+use gtk::glib;
 use gtk::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Duration;
 
 const FLATHUB_URL: &str = "https://flathub.org/repo/flathub.flatpakrepo";
 
@@ -43,15 +46,22 @@ pub fn parse_remote_list(output: &str) -> Vec<FlatpakRemote> {
         .collect()
 }
 
-fn list_remotes(scope: FlatpakScope) -> Vec<FlatpakRemote> {
+/// Runs `flatpak remotes` for `scope`. The caller must run this off the GTK
+/// main thread: it blocks on a child process, same as the Flatpak catalogue
+/// loader in `backend::flatpak`.
+fn list_remotes(scope: FlatpakScope) -> Result<Vec<FlatpakRemote>, String> {
     let output = std::process::Command::new("flatpak")
         .args(["remotes", scope_flag(scope), "--columns=name:full,url:full"])
         .env("LC_ALL", "C")
-        .output();
-    match output {
-        Ok(out) if out.status.success() => parse_remote_list(&String::from_utf8_lossy(&out.stdout)),
-        _ => Vec::new(),
+        .output()
+        .map_err(|error| format!("Could not run flatpak: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "flatpak remotes failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
+    Ok(parse_remote_list(&String::from_utf8_lossy(&output.stdout)))
 }
 
 fn confirm_remove_remote(parent: Option<&gtk::Window>, name: &str, cb: impl Fn(bool) + 'static) {
@@ -119,11 +129,83 @@ fn current_session(inner: &Inner) -> Rc<dyn Session> {
     session_for_scope(inner.scope.get(), &inner.system_session)
 }
 
+/// Queries `flatpak remotes` for the scope selected right now, off the GTK
+/// main thread (list_remotes blocks on a child process; running it inline
+/// here froze the window — reported by CodeRabbit on PR #52 — every time
+/// the dialog opened, the scope toggle was used, or any remote command
+/// completed, all of which called this). The scope is captured before the
+/// query starts; if it no longer matches `inner.scope` by the time the
+/// reply arrives (the user toggled scope again while this query was still
+/// running), the reply is discarded instead of being rendered for the
+/// wrong scope.
 fn refresh(inner: &Rc<Inner>, add_flathub: &gtk::Button) {
+    let requested_scope = inner.scope.get();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(list_remotes(requested_scope));
+    });
+    let inner = inner.clone();
+    let add_flathub = add_flathub.clone();
+    glib::source::timeout_add_local(Duration::from_millis(30), move || match rx.try_recv() {
+        Ok(result) => {
+            if inner.scope.get() == requested_scope {
+                match result {
+                    Ok(remotes) => render_remotes(&inner, &add_flathub, remotes),
+                    Err(error) => render_error(&inner, &add_flathub, &error),
+                }
+            }
+            glib::ControlFlow::Break
+        }
+        Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+        Err(mpsc::TryRecvError::Disconnected) => {
+            if inner.scope.get() == requested_scope {
+                render_error(&inner, &add_flathub, "Flatpak remotes query did not finish");
+            }
+            glib::ControlFlow::Break
+        }
+    });
+}
+
+/// Replaces the remote list with an explanation and a Retry action. Used
+/// instead of rendering zero remotes, which would otherwise be
+/// indistinguishable from "this installation genuinely has no remotes
+/// configured" and would wrongly offer "Add Flathub" as if that were known
+/// not to be the case already.
+fn render_error(inner: &Rc<Inner>, add_flathub: &gtk::Button, error: &str) {
     while let Some(child) = inner.remotes_list.first_child() {
         inner.remotes_list.remove(&child);
     }
-    let remotes = list_remotes(inner.scope.get());
+    add_flathub.set_visible(false);
+
+    let row_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    row_box.set_margin_start(8);
+    row_box.set_margin_end(8);
+    row_box.set_margin_top(8);
+    row_box.set_margin_bottom(8);
+    let label = gtk::Label::new(Some(&format!("Could not list remotes: {error}")));
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    row_box.append(&label);
+    let retry = gtk::Button::with_label("Retry");
+    retry.set_halign(gtk::Align::Start);
+    {
+        let inner = inner.clone();
+        let add_flathub = add_flathub.clone();
+        retry.connect_clicked(move |_| refresh(&inner, &add_flathub));
+    }
+    row_box.append(&retry);
+
+    let row = gtk::ListBoxRow::new();
+    row.set_selectable(false);
+    row.set_activatable(false);
+    row.set_child(Some(&row_box));
+    inner.remotes_list.append(&row);
+}
+
+fn render_remotes(inner: &Rc<Inner>, add_flathub: &gtk::Button, remotes: Vec<FlatpakRemote>) {
+    while let Some(child) = inner.remotes_list.first_child() {
+        inner.remotes_list.remove(&child);
+    }
     add_flathub.set_visible(!remotes.iter().any(|r| r.name == "flathub"));
     for remote in remotes {
         let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -184,6 +266,7 @@ pub fn show(
     system_session: Rc<dyn Session>,
     scope: Rc<Cell<FlatpakScope>>,
     on_changed: impl Fn() + 'static,
+    on_scope_changed: impl Fn(FlatpakScope) + 'static,
 ) {
     let (dlg, outer) = modal_window("Flatpak Remotes", parent, true, (480, 380), 8);
 
@@ -229,9 +312,11 @@ pub fn show(
     let toggle_row = {
         let inner = inner.clone();
         let add_flathub_for_toggle = add_flathub.clone();
-        scope_toggle_row(&scope, move |_| {
+        let (toggle_row, _user_btn, _system_btn) = scope_toggle_row(&scope, move |new_scope| {
             refresh(&inner, &add_flathub_for_toggle);
-        })
+            on_scope_changed(new_scope);
+        });
+        toggle_row
     };
     outer.append(&toggle_row);
     outer.reorder_child_after(&toggle_row, None::<&gtk::Widget>);

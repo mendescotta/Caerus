@@ -441,7 +441,7 @@ fn build_window_state(
     status_bar.append(&status_label);
 
     let flatpak_store = crate::backend::flatpak::flatpak_available()
-        .then(crate::backend::flatpak::FlatpakStore::new);
+        .then(|| crate::backend::flatpak::FlatpakStore::new(geometry.flatpak_scope));
     let flatpak_scope = Rc::new(Cell::new(geometry.flatpak_scope));
     let workflows = crate::ui::workflows::Workflows::new(
         &packages_page,
