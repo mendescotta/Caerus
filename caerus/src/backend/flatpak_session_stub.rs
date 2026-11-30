@@ -1,34 +1,13 @@
 //! Stand-in for `backend::flatpak_session` when the `flatpak` feature is
-//! off. `FlatpakScope` still needs to round-trip through window-state.conf
-//! unconditionally, so it keeps its real shape; `FlatpakSession` is never
-//! constructed at runtime (nothing calls `flatpak_available()` true), so
-//! its `Session` impl is unreachable scaffolding only.
+//! off. `FlatpakScope` (re-exported from `backend::session`, the
+//! always-compiled module that owns its persisted-format `key()`/`parse()`)
+//! still needs to round-trip through window-state.conf unconditionally;
+//! `FlatpakSession` is never constructed at runtime (nothing calls
+//! `flatpak_available()` true), so its `Session` impl is unreachable
+//! scaffolding only.
+pub use crate::backend::session::FlatpakScope;
 use crate::backend::session::Session;
 use crate::backend::transaction::DisconnectReason;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum FlatpakScope {
-    #[default]
-    User,
-    System,
-}
-
-impl FlatpakScope {
-    pub const fn key(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::System => "system",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim() {
-            "user" => Some(Self::User),
-            "system" => Some(Self::System),
-            _ => None,
-        }
-    }
-}
 
 #[allow(dead_code)]
 pub struct FlatpakSession;
