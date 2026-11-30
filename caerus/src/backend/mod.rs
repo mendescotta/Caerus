@@ -16,3 +16,8 @@ pub mod transaction_preview;
 
 #[path = "../../../shared/progress.rs"]
 pub mod progress;
+
+#[cfg(feature = "flatpak")]
+// The read-only backend is consumed by the Flatpak page in the next plan task.
+#[allow(dead_code)]
+pub mod flatpak;

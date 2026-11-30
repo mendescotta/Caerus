@@ -26,7 +26,8 @@ serde = { version = "1", features = ["derive"], optional = true }
 # build-time choice (whoever builds Caerus picks one or the other), not
 # something a single binary detects per-machine at runtime.
 [features]
-default = ["xbps"]
+default = ["xbps", "flatpak"]
+flatpak = []
 xbps = ["dep:xbps-sys"]
 apk = ["dep:serde_json", "dep:serde"]
 adwaita = ["dep:adw"]
