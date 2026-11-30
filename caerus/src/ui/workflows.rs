@@ -67,7 +67,9 @@ impl Workflows {
         if flatpak_page.is_some() {
             entries.push(("flatpak", "Flatpak"));
         }
-        entries.push(("appimage", "AppImages"));
+        if crate::backend::appimage::appimage_available() {
+            entries.push(("appimage", "AppImages"));
+        }
         for (name, label) in entries {
             let button = match name {
                 "updates" => updates_button.clone(),
@@ -213,6 +215,19 @@ mod tests {
         ))
     }
 
+    fn nav_has_button(navigation: &gtk::Box, label: &str) -> bool {
+        let mut child = navigation.first_child();
+        while let Some(widget) = child {
+            if let Some(button) = widget.downcast_ref::<gtk::ToggleButton>() {
+                if button.label().as_deref() == Some(label) {
+                    return true;
+                }
+            }
+            child = widget.next_sibling();
+        }
+        false
+    }
+
     #[test]
     #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
     fn task_pages_and_package_search_follow_available_backend_data() {
@@ -243,7 +258,11 @@ mod tests {
             AppImageStore::new(),
         );
         pages.set_loading(false);
-        assert!(pages.stack.child_by_name("appimage").is_some());
+        assert_eq!(
+            crate::backend::appimage::appimage_available(),
+            nav_has_button(&pages.navigation, "AppImages"),
+            "the AppImages nav button must appear iff the feature is compiled in"
+        );
         pages.refresh_packages(&packages);
         assert_eq!(pages.updates_button.label().as_deref(), Some("Updates (1)"));
         let probe = pages.updates.probe();

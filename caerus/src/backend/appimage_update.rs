@@ -81,12 +81,15 @@ pub fn check_update(app: &AppImageApp) -> UpdateCheck {
     }
 }
 
-/// Downloads `download_url`, re-integrates it under the same identity (the
-/// old integration is removed first, then the new file is integrated
-/// fresh, so a changed icon/name upstream is picked up), then restores the
-/// app's originally configured `update_source` and sets `version` to
-/// `new_tag` — update must never lose the configured source. Only ever
-/// called for a `GitHub`-sourced `Available` result; not re-checked here.
+/// Downloads `download_url` and integrates it fresh (so a changed
+/// icon/name upstream is picked up) *before* touching the old
+/// installation — a corrupt download or a glob that matched the wrong
+/// asset must fail extraction here and leave the working install
+/// untouched. Only once the new copy is confirmed good is the old
+/// integration removed. Restores the app's originally configured
+/// `update_source` and sets `version` to `new_tag` on the result — update
+/// must never lose the configured source. Only ever called for a
+/// `GitHub`-sourced `Available` result; not re-checked here.
 pub fn apply_update(
     app: &AppImageApp,
     download_url: &str,
@@ -114,13 +117,19 @@ pub fn apply_update(
         return Err(format!("could not download the update from {download_url}"));
     }
     #[cfg(unix)]
-    std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("could not make the downloaded file executable: {e}"))?;
+    if let Err(e) = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755)) {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(format!(
+            "could not make the downloaded file executable: {e}"
+        ));
+    }
 
-    appimage::remove(app)?;
     let integrate_result = appimage::integrate(&tmp_path);
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let new_app = integrate_result?;
+
+    // The new copy is confirmed good; only now remove the old install.
+    appimage::remove(app)?;
 
     let desktop_contents = std::fs::read_to_string(&new_app.desktop_path)
         .map_err(|e| format!("could not re-read the new desktop entry: {e}"))?;
@@ -289,6 +298,56 @@ printf '{"tag_name":"v1.0.0","assets":[{"name":"App-1.0.0.AppImage","browser_dow
         let updated = apply_update(&app, &download_url, "v2.0.0").unwrap();
         assert_eq!(updated.version, "v2.0.0");
         assert_eq!(updated.update_source, app.update_source);
+
+        for (key, value) in [("HOME", prev_home), ("XDG_DATA_HOME", prev_xdg)] {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn apply_update_leaves_the_old_install_intact_when_the_download_is_invalid() {
+        let root = std::env::temp_dir().join(format!(
+            "caerus-appimage-apply-update-invalid-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_DATA_HOME");
+        std::env::set_var("HOME", root.join("home"));
+        std::env::set_var("XDG_DATA_HOME", root.join("home/.local/share"));
+
+        let original_path = root.join("downloads/Fixture.AppImage");
+        std::fs::create_dir_all(original_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &original_path,
+            "#!/bin/sh\ncase \"$1\" in\n  --appimage-extract)\n    mkdir -p squashfs-root\n    cat > squashfs-root/app.desktop <<'DESKTOP_EOF'\n[Desktop Entry]\nType=Application\nName=Fixture App\nExec=AppRun\nDESKTOP_EOF\n    ;;\n  *) exit 1 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&original_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let app = appimage::integrate(&original_path).unwrap();
+
+        // A "download" that is just garbage, not an AppImage at all —
+        // extraction will fail.
+        let bad_path = root.join("downloads/corrupt.AppImage");
+        std::fs::write(&bad_path, b"not an appimage").unwrap();
+        let download_url = format!("file://{}", bad_path.display());
+
+        let result = apply_update(&app, &download_url, "v2.0.0");
+        assert!(result.is_err(), "a corrupt download must not succeed");
+        assert!(
+            app.desktop_path.exists(),
+            "the old desktop entry must survive a failed update"
+        );
+        assert!(
+            app.appimage_path.exists(),
+            "the old AppImage file must survive a failed update"
+        );
 
         for (key, value) in [("HOME", prev_home), ("XDG_DATA_HOME", prev_xdg)] {
             match value {

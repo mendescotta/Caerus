@@ -2,6 +2,10 @@
 //! the same names so `window.rs`/`workflows.rs` need no feature-gating of
 //! their own, mirroring `flatpak_stub.rs`.
 
+pub fn appimage_available() -> bool {
+    false
+}
+
 #[derive(Clone, Default)]
 pub struct AppImageStore;
 

@@ -2,7 +2,7 @@
 //! AppImage's own binary to carry its update-information string.
 
 fn read_uint(bytes: &[u8], offset: usize, size: usize, little_endian: bool) -> Option<u64> {
-    let slice = bytes.get(offset..offset + size)?;
+    let slice = bytes.get(offset..)?.get(..size)?;
     let mut buf = [0u8; 8];
     if little_endian {
         buf[..size].copy_from_slice(slice);
@@ -41,28 +41,45 @@ pub fn read_upd_info(bytes: &[u8]) -> Option<String> {
 
     let e_shoff = read_uint(bytes, 24 + 2 * word, word, little_endian)? as usize;
     let base = 24 + 3 * word + 4;
-    let e_shentsize = read_uint(bytes, base, 2, little_endian)? as usize;
+    // e_ehsize, e_phentsize, e_phnum each take 2 bytes before e_shentsize.
+    let e_shentsize = read_uint(bytes, base + 6, 2, little_endian)? as usize;
     let e_shnum = read_uint(bytes, base + 8, 2, little_endian)? as usize;
     let e_shstrndx = read_uint(bytes, base + 10, 2, little_endian)? as usize;
 
     let offset_rel = 8 + 2 * word;
     let size_rel = 8 + 3 * word;
 
-    let shstrtab_entry_off = e_shoff + e_shstrndx * e_shentsize;
-    let shstrtab_offset = read_uint(bytes, shstrtab_entry_off + offset_rel, word, little_endian)?;
-    let shstrtab_size = read_uint(bytes, shstrtab_entry_off + size_rel, word, little_endian)?;
-    let shstrtab =
-        bytes.get(shstrtab_offset as usize..(shstrtab_offset + shstrtab_size) as usize)?;
+    let shstrtab_entry_off = e_shstrndx.checked_mul(e_shentsize)?.checked_add(e_shoff)?;
+    let shstrtab_offset = read_uint(
+        bytes,
+        shstrtab_entry_off.checked_add(offset_rel)?,
+        word,
+        little_endian,
+    )?;
+    let shstrtab_size = read_uint(
+        bytes,
+        shstrtab_entry_off.checked_add(size_rel)?,
+        word,
+        little_endian,
+    )?;
+    let shstrtab = bytes
+        .get(shstrtab_offset as usize..)?
+        .get(..shstrtab_size as usize)?;
 
     for i in 0..e_shnum {
-        let entry_off = e_shoff + i * e_shentsize;
+        let entry_off = i.checked_mul(e_shentsize)?.checked_add(e_shoff)?;
         let name_idx = read_uint(bytes, entry_off, 4, little_endian)? as usize;
         if section_name(shstrtab, name_idx) != Some(".upd_info") {
             continue;
         }
-        let sec_offset = read_uint(bytes, entry_off + offset_rel, word, little_endian)?;
-        let sec_size = read_uint(bytes, entry_off + size_rel, word, little_endian)?;
-        let data = bytes.get(sec_offset as usize..(sec_offset + sec_size) as usize)?;
+        let sec_offset = read_uint(
+            bytes,
+            entry_off.checked_add(offset_rel)?,
+            word,
+            little_endian,
+        )?;
+        let sec_size = read_uint(bytes, entry_off.checked_add(size_rel)?, word, little_endian)?;
+        let data = bytes.get(sec_offset as usize..)?.get(..sec_size as usize)?;
         let trimmed = &data[..data.iter().position(|&b| b == 0).unwrap_or(data.len())];
         return Some(String::from_utf8_lossy(trimmed).into_owned());
     }
@@ -167,6 +184,32 @@ mod tests {
             read_upd_info(&elf).unwrap(),
             "gh-releases-zsync|me|repo|latest|App-*.AppImage.zsync"
         );
+    }
+
+    #[test]
+    fn reads_e_shentsize_from_its_own_offset_not_e_ehsize() {
+        let mut elf = build_test_elf64_le(&[
+            (".text", b"\x90\x90"),
+            (".upd_info", b"zsync|https://example.com/App.AppImage.zsync"),
+        ]);
+        // e_ehsize sits right before e_shentsize in the header; give it a
+        // bogus value distinct from the real e_shentsize (64) so a reader
+        // that mixes up the two offsets corrupts the section-table stride
+        // and fails to find `.upd_info`.
+        elf[52..54].copy_from_slice(&999u16.to_le_bytes());
+        assert_eq!(
+            read_upd_info(&elf).unwrap(),
+            "zsync|https://example.com/App.AppImage.zsync"
+        );
+    }
+
+    #[test]
+    fn malformed_header_values_return_none_instead_of_panicking() {
+        let mut elf = build_test_elf64_le(&[(".text", b"\x90")]);
+        // e_shoff near usize::MAX makes `e_shstrndx * e_shentsize + e_shoff`
+        // overflow a naive (unchecked) addition.
+        elf[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(read_upd_info(&elf), None);
     }
 
     #[test]

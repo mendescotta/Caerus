@@ -25,6 +25,13 @@ pub struct AppImageApp {
     pub version: String,
 }
 
+/// Unlike `flatpak_available()`, this is not a runtime probe — the feature
+/// has no external binary to check for — but the nav entry still needs to
+/// know, at compile time, whether this module or its stub is active.
+pub fn appimage_available() -> bool {
+    true
+}
+
 fn data_home() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -58,20 +65,19 @@ fn scratch_base_dir() -> PathBuf {
 /// `/tmp` — is never silently reused; a name collision retries with a
 /// fresh one instead.
 pub(crate) fn unique_scratch_dir(prefix: &str) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::DirBuilderExt;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let base = scratch_base_dir();
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
     for _ in 0..16 {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let candidate = base.join(format!("{prefix}-{}-{n}-{nanos:x}", std::process::id()));
-        match std::fs::create_dir(&candidate) {
-            Ok(()) => {
-                std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700))?;
-                return Ok(candidate);
-            }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -79,6 +85,17 @@ pub(crate) fn unique_scratch_dir(prefix: &str) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other(
         "could not allocate a unique scratch directory",
     ))
+}
+
+/// Removes its directory on drop, so every early return out of `integrate`
+/// (a failed extraction, a missing desktop entry, a failed move) still
+/// cleans up the scratch directory instead of leaking it.
+struct ScratchGuard(PathBuf);
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn sanitize_id(file_name: &str) -> String {
@@ -104,27 +121,23 @@ fn vendor_key(contents: &str, key: &str) -> Option<String> {
     })
 }
 
-/// Picks an id for `file_name`, reusing an existing desktop file's id if it
-/// already tracks the same `source_path`, otherwise disambiguating with a
-/// numeric suffix.
-fn allocate_id(file_name: &str, source_path: &Path) -> String {
+/// Picks an id for `file_name`, disambiguating with a numeric suffix
+/// against every id already in use — both the destination AppImage file
+/// name and the desktop file name are derived from this id, so a unique id
+/// guarantees integrating a second, differently-sourced AppImage never
+/// overwrites a first one that happens to share a file name.
+fn allocate_id(file_name: &str) -> String {
     let base = sanitize_id(file_name);
-    let source_str = source_path.to_string_lossy();
     let mut candidate = base.clone();
     let mut n = 2;
-    loop {
-        let desktop_path = applications_dir().join(format!("{candidate}.desktop"));
-        match std::fs::read_to_string(&desktop_path) {
-            Err(_) => return candidate,
-            Ok(contents) => {
-                if vendor_key(&contents, "X-Caerus-AppImagePath").as_deref() == Some(&source_str) {
-                    return candidate;
-                }
-                candidate = format!("{base}-{n}");
-                n += 1;
-            }
-        }
+    while applications_dir()
+        .join(format!("{candidate}.desktop"))
+        .exists()
+    {
+        candidate = format!("{base}-{n}");
+        n += 1;
     }
+    candidate
 }
 
 fn resolve_icon(squashfs_root: &Path, icon_value: &str) -> Option<(PathBuf, String)> {
@@ -165,8 +178,24 @@ pub fn integrate(source_path: &Path) -> Result<AppImageApp, String> {
         .ok_or_else(|| "AppImage path has no file name".to_string())?
         .to_string();
 
+    // Browser-downloaded AppImages are typically saved mode 0644; make sure
+    // the file is executable before relying on it to run its own
+    // `--appimage-extract` self-extraction.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(source_path) {
+            let mut perms = meta.permissions();
+            if perms.mode() & 0o100 == 0 {
+                perms.set_mode(perms.mode() | 0o100);
+                let _ = std::fs::set_permissions(source_path, perms);
+            }
+        }
+    }
+
     let tmp_dir = unique_scratch_dir("caerus-appimage-extract")
         .map_err(|e| format!("could not create a scratch directory: {e}"))?;
+    let _tmp_guard = ScratchGuard(tmp_dir.clone());
 
     let status = Command::new(source_path)
         .arg("--appimage-extract")
@@ -174,7 +203,6 @@ pub fn integrate(source_path: &Path) -> Result<AppImageApp, String> {
         .status();
     let extraction_ok = matches!(status, Ok(s) if s.success());
     if !extraction_ok {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(format!("{} is not a valid AppImage", source_path.display()));
     }
 
@@ -188,14 +216,12 @@ pub fn integrate(source_path: &Path) -> Result<AppImageApp, String> {
         })
         .map(|e| e.path());
     let Some(desktop_file) = desktop_file else {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(format!(
             "no desktop entry found inside {}",
             source_path.display()
         ));
     };
     let Ok(desktop_contents) = std::fs::read_to_string(&desktop_file) else {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(format!(
             "could not read the desktop entry inside {}",
             source_path.display()
@@ -203,7 +229,7 @@ pub fn integrate(source_path: &Path) -> Result<AppImageApp, String> {
     };
     let parsed = parse_desktop_entry(&desktop_contents);
 
-    let id = allocate_id(&file_name, source_path);
+    let id = allocate_id(&file_name);
     let name = parsed.name.clone().unwrap_or_else(|| id.clone());
 
     let icon = parsed
@@ -226,7 +252,11 @@ pub fn integrate(source_path: &Path) -> Result<AppImageApp, String> {
         .map(|raw| format_update_source(&embedded_info_to_source(&raw)))
         .unwrap_or_default();
 
-    let appimage_dest = home_applications_dir().join(&file_name);
+    let extension = Path::new(&file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("AppImage");
+    let appimage_dest = home_applications_dir().join(format!("{id}.{extension}"));
     std::fs::create_dir_all(home_applications_dir())
         .map_err(|e| format!("could not create ~/Applications: {e}"))?;
     move_file(source_path, &appimage_dest)
@@ -248,8 +278,6 @@ pub fn integrate(source_path: &Path) -> Result<AppImageApp, String> {
     std::fs::create_dir_all(applications_dir())
         .and_then(|()| std::fs::write(&desktop_dest, desktop_contents_out))
         .map_err(|e| format!("could not write the desktop entry: {e}"))?;
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 
     Ok(AppImageApp {
         desktop_path: desktop_dest,
@@ -394,10 +422,13 @@ impl AppImageStore {
         Ok(())
     }
 
+    /// Reloads the list regardless of outcome, so a partial failure (the
+    /// desktop entry removed but the AppImage file itself left behind,
+    /// say) is still reflected rather than leaving a stale row.
     pub fn remove_and_reload(&self, app: &AppImageApp) -> Result<(), String> {
-        remove(app)?;
+        let result = remove(app);
         self.reload();
-        Ok(())
+        result
     }
 }
 
@@ -487,6 +518,51 @@ mod tests {
 
     #[test]
     #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn scratch_dir_is_cleaned_up_when_destination_creation_fails() {
+        let env = TestEnv::new("leak");
+        let path = env.source_dir().join("Leaky.AppImage");
+        write_fixture_appimage(&path, DESKTOP_WITH_ICON);
+        // Make `~/Applications` uncreatable: a plain file sits where the
+        // directory needs to go, so `create_dir_all` fails.
+        std::fs::write(home_applications_dir(), b"not a directory").unwrap();
+
+        let before: Vec<_> = std::fs::read_dir(scratch_base_dir())
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with("caerus-appimage-")
+                    })
+                    .map(|e| e.path())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        assert!(integrate(&path).is_err());
+
+        let after: Vec<_> = std::fs::read_dir(scratch_base_dir())
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with("caerus-appimage-")
+                    })
+                    .map(|e| e.path())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            before, after,
+            "a failed integrate() must not leave its scratch directory behind"
+        );
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
     fn colliding_sanitized_ids_get_disambiguated() {
         let env = TestEnv::new("collide");
         let first_path = env.source_dir().join("My App.AppImage");
@@ -497,6 +573,28 @@ mod tests {
         let first = integrate(&first_path).unwrap();
         let second = integrate(&second_path).unwrap();
         assert_ne!(first.desktop_path, second.desktop_path);
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn same_file_name_from_different_sources_does_not_overwrite_the_first_install() {
+        let env = TestEnv::new("dest-collide");
+        let first_path = env.source_dir().join("dir-a/App.AppImage");
+        let second_path = env.source_dir().join("dir-b/App.AppImage");
+        write_fixture_appimage(&first_path, DESKTOP_WITH_ICON);
+        write_fixture_appimage(&second_path, DESKTOP_WITH_ICON);
+
+        let first = integrate(&first_path).unwrap();
+        let second = integrate(&second_path).unwrap();
+        assert_ne!(
+            first.appimage_path, second.appimage_path,
+            "two different AppImages that share a file name must not land on the same destination file"
+        );
+        assert!(
+            first.appimage_path.exists(),
+            "integrating the second AppImage must not overwrite the first one's installed file"
+        );
+        assert!(second.appimage_path.exists());
     }
 
     #[test]
@@ -564,5 +662,41 @@ mod tests {
         assert_eq!(store.list().n_items(), 0);
         store.integrate_and_reload(&path).unwrap();
         assert_eq!(store.list().n_items(), 1);
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn remove_and_reload_still_reloads_when_removal_partially_fails() {
+        let env = TestEnv::new("remove-partial-fail");
+        let path = env.source_dir().join("Partial.AppImage");
+        write_fixture_appimage(&path, DESKTOP_WITH_ICON);
+
+        let store = AppImageStore::new();
+        store.integrate_and_reload(&path).unwrap();
+        assert_eq!(store.list().n_items(), 1);
+        let app = list_integrated().remove(0);
+
+        // Deny write on ~/Applications so the AppImage file itself cannot
+        // be unlinked or trashed, forcing `remove()` to return Err after
+        // it has already removed the desktop entry.
+        std::fs::set_permissions(
+            home_applications_dir(),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+
+        let result = store.remove_and_reload(&app);
+        std::fs::set_permissions(
+            home_applications_dir(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        assert!(result.is_err(), "removal of the AppImage file must fail");
+        assert_eq!(
+            store.list().n_items(),
+            0,
+            "the list must reflect the removed desktop entry even though remove() errored"
+        );
     }
 }
