@@ -29,7 +29,7 @@ pub fn session_for_scope(scope: FlatpakScope, system_session: &Rc<dyn Session>) 
 pub fn scope_toggle_row(
     scope: &Rc<Cell<FlatpakScope>>,
     on_toggle: impl Fn(FlatpakScope) + 'static,
-) -> gtk::Box {
+) -> (gtk::Box, gtk::ToggleButton, gtk::ToggleButton) {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     row.add_css_class("linked");
     let user_btn = gtk::ToggleButton::with_label("User");
@@ -67,7 +67,7 @@ pub fn scope_toggle_row(
     }
     row.append(&user_btn);
     row.append(&system_btn);
-    row
+    (row, user_btn, system_btn)
 }
 
 fn run_action(
@@ -182,12 +182,14 @@ impl FlatpakPage {
         search.set_placeholder_text(Some("Search Flatpak apps"));
         search.set_hexpand(true);
         toolbar.append(&search);
-        {
+        let (user_btn, system_btn) = {
             let store = store.clone();
-            toolbar.append(&scope_toggle_row(&scope, move |new_scope| {
+            let (toggle_row, user_btn, system_btn) = scope_toggle_row(&scope, move |new_scope| {
                 store.set_scope(new_scope);
-            }));
-        }
+            });
+            toolbar.append(&toggle_row);
+            (user_btn, system_btn)
+        };
         let manage_remotes = gtk::Button::with_label("Manage Remotes");
         toolbar.append(&manage_remotes);
         widget.append(&toolbar);
@@ -390,15 +392,34 @@ impl FlatpakPage {
             let store = store.clone();
             let scope = scope.clone();
             let system_session = system_session.clone();
+            let user_btn = user_btn.clone();
+            let system_btn = system_btn.clone();
             manage_remotes.connect_clicked(move |button| {
                 let parent = button.root().and_downcast::<gtk::Window>();
                 let store = store.clone();
+                let store_for_scope_change = store.clone();
+                let user_btn = user_btn.clone();
+                let system_btn = system_btn.clone();
                 crate::ui::flatpak_remotes::show(
                     parent.as_ref(),
                     system_session.clone(),
                     scope.clone(),
                     move || {
                         store.load_async();
+                    },
+                    move |new_scope| {
+                        // Scope was changed from inside the remote manager
+                        // dialog, via the same shared `scope` Cell that row
+                        // read at construction. Beyond the Cell, nothing
+                        // else following from it happens automatically:
+                        // the page's own query (store) and its own toggle
+                        // buttons are separate state that must be pushed
+                        // the new scope explicitly, or the page keeps
+                        // listing/acting on the old installation while
+                        // showing the old scope selected.
+                        store_for_scope_change.set_scope(new_scope);
+                        user_btn.set_active(new_scope == FlatpakScope::User);
+                        system_btn.set_active(new_scope == FlatpakScope::System);
                     },
                 );
             });

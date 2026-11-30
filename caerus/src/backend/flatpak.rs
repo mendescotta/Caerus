@@ -259,7 +259,12 @@ pub struct FlatpakStore {
 }
 
 impl FlatpakStore {
-    pub fn new() -> Self {
+    /// `initial_scope` is the scope the very first load queries — callers
+    /// that restore a persisted scope (window-state.conf) must pass it here
+    /// rather than constructing with the default and calling `set_scope`
+    /// afterward, since the first load is already sent to the worker
+    /// before `new` returns.
+    pub fn new(initial_scope: FlatpakScope) -> Self {
         let (reload, requests) = mpsc::channel::<FlatpakScope>();
         let (results, replies) = mpsc::channel();
         std::thread::Builder::new()
@@ -276,7 +281,7 @@ impl FlatpakStore {
             list: gio::ListStore::new::<FlatpakAppObject>(),
             scheduler: RefCell::new(LoadScheduler::default()),
             error: RefCell::new(None),
-            scope: Cell::new(FlatpakScope::default()),
+            scope: Cell::new(initial_scope),
             reload,
             on_update: RefCell::new(Vec::new()),
         });
