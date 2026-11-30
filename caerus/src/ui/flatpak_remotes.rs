@@ -59,7 +59,8 @@ fn confirm_remove_remote(parent: Option<&gtk::Window>, name: &str, cb: impl Fn(b
     let (dlg, outer) = modal_window("Remove Remote?", parent, false, (420, -1), 10);
 
     let heading = gtk::Label::new(Some(
-        "This remote will no longer be used. Apps already installed from it are not affected.",
+        "Removal fails while apps installed from this remote remain. Remove those apps first \
+         if flatpak refuses.",
     ));
     heading.set_xalign(0.0);
     heading.set_wrap(true);

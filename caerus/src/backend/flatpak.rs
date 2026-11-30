@@ -73,6 +73,7 @@ fn parse_size(value: &str) -> u64 {
     }
 }
 
+use crate::backend::flatpak_session::FlatpakScope;
 use gio::prelude::*;
 use glib::subclass::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -142,21 +143,22 @@ fn merge_apps(installed: Vec<FlatpakApp>, available: Vec<FlatpakApp>) -> Vec<Fla
     apps.into_values().collect()
 }
 
-fn load_apps() -> Result<Vec<FlatpakApp>, String> {
+fn load_apps(scope: FlatpakScope) -> Result<Vec<FlatpakApp>, String> {
+    let scope_flag = scope.flag();
     let installed = parse_flatpak_list(&query(&[
         "list",
-        "--user",
+        scope_flag,
         "--app",
         "--columns=application:full,name:full,version:full,branch:full,origin:full,size",
     ])?);
-    let remotes = query(&["remotes", "--user", "--columns=name:full"])?;
+    let remotes = query(&["remotes", scope_flag, "--columns=name:full"])?;
     let mut available = Vec::new();
     for remote in remotes.lines().filter(|name| !name.is_empty()) {
         available.extend(parse_remote_ls(
             remote,
             &query(&[
                 "remote-ls",
-                "--user",
+                scope_flag,
                 "--app",
                 "--cached",
                 "--columns=application:full,name:full,version:full,branch:full,installed-size",
@@ -172,7 +174,8 @@ struct Inner {
     list: gio::ListStore,
     loading: Cell<bool>,
     error: RefCell<Option<String>>,
-    reload: mpsc::Sender<()>,
+    scope: Cell<FlatpakScope>,
+    reload: mpsc::Sender<FlatpakScope>,
 }
 
 /// A single read-only worker owns CLI queries. Only the main loop updates the
@@ -185,13 +188,13 @@ pub struct FlatpakStore {
 
 impl FlatpakStore {
     pub fn new() -> Self {
-        let (reload, requests) = mpsc::channel();
+        let (reload, requests) = mpsc::channel::<FlatpakScope>();
         let (results, replies) = mpsc::channel();
         std::thread::Builder::new()
             .name("caerus-flatpak-worker".into())
             .spawn(move || {
-                while requests.recv().is_ok() {
-                    if results.send(load_apps()).is_err() {
+                while let Ok(scope) = requests.recv() {
+                    if results.send(load_apps(scope)).is_err() {
                         break;
                     }
                 }
@@ -201,6 +204,7 @@ impl FlatpakStore {
             list: gio::ListStore::new::<FlatpakAppObject>(),
             loading: Cell::new(false),
             error: RefCell::new(None),
+            scope: Cell::new(FlatpakScope::default()),
             reload,
         });
         let weak = Rc::downgrade(&inner);
@@ -224,15 +228,26 @@ impl FlatpakStore {
             }
             glib::ControlFlow::Continue
         });
-        Self { inner }
+        let store = Self { inner };
+        store.load_async();
+        store
     }
 
     pub fn list(&self) -> gio::ListStore {
         self.inner.list.clone()
     }
 
+    /// Switches which installation (user vs. system) subsequent loads query,
+    /// and reloads immediately against the new scope.
+    pub fn set_scope(&self, scope: FlatpakScope) {
+        self.inner.scope.set(scope);
+        self.load_async();
+    }
+
     pub fn load_async(&self) {
-        if !self.inner.loading.replace(true) && self.inner.reload.send(()).is_err() {
+        if !self.inner.loading.replace(true)
+            && self.inner.reload.send(self.inner.scope.get()).is_err()
+        {
             self.inner.loading.set(false);
             self.inner
                 .error
