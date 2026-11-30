@@ -4,6 +4,7 @@ use crate::backend::flatpak::{FlatpakApp, FlatpakAppObject, FlatpakStore};
 use crate::backend::flatpak_session::{FlatpakScope, FlatpakSession};
 use crate::backend::session::Session;
 use crate::ui::apply_dialog;
+use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 use std::cell::Cell;
@@ -33,6 +34,14 @@ pub fn scope_toggle_row(
     row.add_css_class("linked");
     let user_btn = gtk::ToggleButton::with_label("User");
     let system_btn = gtk::ToggleButton::with_label("System");
+    // A GTK radio group, not independent toggles: it's GTK itself that
+    // keeps exactly one of the two active, including refusing to let the
+    // active button be clicked off. Manually mirroring that with
+    // `set_active(false)` calls inside each `connect_toggled` handler let
+    // the user turn both buttons off (clicking the already-active one
+    // toggles it off, and the guard below only acts `if btn.is_active()`),
+    // leaving the scope `Cell` out of sync with what the UI showed.
+    system_btn.set_group(Some(&user_btn));
     user_btn.set_active(scope.get() == FlatpakScope::User);
     system_btn.set_active(scope.get() == FlatpakScope::System);
 
@@ -40,10 +49,8 @@ pub fn scope_toggle_row(
     {
         let scope = scope.clone();
         let on_toggle = on_toggle.clone();
-        let system_btn = system_btn.clone();
         user_btn.connect_toggled(move |btn| {
             if btn.is_active() {
-                system_btn.set_active(false);
                 scope.set(FlatpakScope::User);
                 on_toggle(FlatpakScope::User);
             }
@@ -51,10 +58,8 @@ pub fn scope_toggle_row(
     }
     {
         let scope = scope.clone();
-        let user_btn = user_btn.clone();
         system_btn.connect_toggled(move |btn| {
             if btn.is_active() {
-                user_btn.set_active(false);
                 scope.set(FlatpakScope::System);
                 on_toggle(FlatpakScope::System);
             }
@@ -136,6 +141,30 @@ fn set_label_text(item: &gtk::ListItem, text: &str) {
     }
 }
 
+/// Picks the result page from `store`'s current state rather than just the
+/// list's item count, so a failed load (e.g. the Flatpak worker erroring
+/// out, or a scope with no apps and no error) is shown as an explicit error
+/// with a retry action instead of being indistinguishable from "no apps
+/// installed yet".
+fn refresh_result_page(
+    result_stack: &gtk::Stack,
+    error_label: &gtk::Label,
+    store: &FlatpakStore,
+    list: &gio::ListStore,
+) {
+    let page = if store.loading() {
+        "loading"
+    } else if let Some(error) = store.error() {
+        error_label.set_text(&error);
+        "error"
+    } else if list.n_items() == 0 {
+        "empty"
+    } else {
+        "list"
+    };
+    result_stack.set_visible_child_name(page);
+}
+
 impl FlatpakPage {
     pub fn new(
         store: FlatpakStore,
@@ -177,6 +206,31 @@ impl FlatpakPage {
         add_flathub_empty.set_halign(gtk::Align::Center);
         empty.append(&add_flathub_empty);
         result_stack.add_named(&empty, Some("empty"));
+
+        let loading_page = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        loading_page.set_vexpand(true);
+        loading_page.set_valign(gtk::Align::Center);
+        loading_page.set_halign(gtk::Align::Center);
+        loading_page.append(&gtk::Spinner::builder().spinning(true).build());
+        loading_page.append(&gtk::Label::new(Some("Loading Flatpak apps…")));
+        result_stack.add_named(&loading_page, Some("loading"));
+
+        let error_page = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        error_page.set_vexpand(true);
+        error_page.set_valign(gtk::Align::Center);
+        error_page.set_halign(gtk::Align::Center);
+        let error_label = gtk::Label::new(None);
+        error_label.set_wrap(true);
+        error_label.set_justify(gtk::Justification::Center);
+        error_page.append(&error_label);
+        let retry = gtk::Button::with_label("Retry");
+        retry.set_halign(gtk::Align::Center);
+        error_page.append(&retry);
+        result_stack.add_named(&error_page, Some("error"));
+        {
+            let store = store.clone();
+            retry.connect_clicked(move |_| store.load_async());
+        }
 
         let selection = gtk::NoSelection::new(Some(store.list()));
         let column_view = gtk::ColumnView::new(Some(selection));
@@ -295,17 +349,25 @@ impl FlatpakPage {
         scroller.set_child(Some(&column_view));
         result_stack.add_named(&scroller, Some("list"));
         let list = store.list();
-        result_stack.set_visible_child_name(if list.n_items() == 0 { "empty" } else { "list" });
         widget.append(&result_stack);
 
+        refresh_result_page(&result_stack, &error_label, &store, &list);
         {
             let result_stack = result_stack.clone();
-            list.connect_items_changed(move |list, _, _, _| {
-                result_stack.set_visible_child_name(if list.n_items() == 0 {
-                    "empty"
-                } else {
-                    "list"
-                });
+            let error_label = error_label.clone();
+            let store = store.clone();
+            let list_for_closure = list.clone();
+            list.connect_items_changed(move |_, _, _, _| {
+                refresh_result_page(&result_stack, &error_label, &store, &list_for_closure);
+            });
+        }
+        {
+            let result_stack = result_stack.clone();
+            let error_label = error_label.clone();
+            let store_for_closure = store.clone();
+            let list = list.clone();
+            store.connect_update(move || {
+                refresh_result_page(&result_stack, &error_label, &store_for_closure, &list);
             });
         }
 
