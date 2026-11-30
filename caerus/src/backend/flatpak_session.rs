@@ -3,6 +3,7 @@
 //! `Transaction`, which keeps one alive to amortize pkexec auth cost — a
 //! cost that doesn't exist for unprivileged flatpak calls).
 use crate::backend::flatpak_progress;
+pub use crate::backend::session::FlatpakScope;
 use crate::backend::session::Session;
 use crate::backend::transaction::DisconnectReason;
 use std::cell::{Cell, RefCell};
@@ -12,33 +13,15 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum FlatpakScope {
-    #[default]
-    User,
-    System,
+pub(crate) trait FlatpakScopeExt {
+    fn flag(self) -> &'static str;
 }
 
-impl FlatpakScope {
-    pub(crate) fn flag(self) -> &'static str {
+impl FlatpakScopeExt for FlatpakScope {
+    fn flag(self) -> &'static str {
         match self {
             Self::User => "--user",
             Self::System => "--system",
-        }
-    }
-
-    pub const fn key(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::System => "system",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim() {
-            "user" => Some(Self::User),
-            "system" => Some(Self::System),
-            _ => None,
         }
     }
 }
@@ -138,6 +121,8 @@ fn run_command(commands: &[String], scope: FlatpakScope, tx: &mpsc::Sender<Worke
             .stderr(Stdio::piped())
             .spawn();
         let Ok(mut child) = child else {
+            let error = child.unwrap_err();
+            let _ = tx.send(WorkerMsg::Line(format!("Could not run flatpak: {error}")));
             return false;
         };
         let stderr_thread = child.stderr.take().map(|stderr| {
