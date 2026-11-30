@@ -23,3 +23,11 @@ pub mod session;
 // The read-only backend is consumed by the Flatpak page in the next plan task.
 #[allow(dead_code)]
 pub mod flatpak;
+
+#[cfg(feature = "flatpak")]
+#[allow(dead_code)]
+pub mod flatpak_progress;
+
+#[cfg(feature = "flatpak")]
+#[allow(dead_code)]
+pub mod flatpak_session;

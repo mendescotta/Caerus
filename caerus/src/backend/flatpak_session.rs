@@ -1,0 +1,243 @@
+//! Unprivileged `Session` backed directly by the `flatpak` CLI: one child
+//! process per command, no persistent helper and no idle timer (unlike
+//! `Transaction`, which keeps one alive to amortize pkexec auth cost — a
+//! cost that doesn't exist for unprivileged flatpak calls).
+use crate::backend::flatpak_progress;
+use crate::backend::session::Session;
+use crate::backend::transaction::DisconnectReason;
+use std::cell::{Cell, RefCell};
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FlatpakScope {
+    User,
+    System,
+}
+
+impl FlatpakScope {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::User => "--user",
+            Self::System => "--system",
+        }
+    }
+}
+
+fn argv_for(verb: &str, arg: &str, scope: FlatpakScope) -> Option<Vec<String>> {
+    let subcommand = match verb {
+        "FLATPAK_INSTALL" => "install",
+        "FLATPAK_UPDATE" => "update",
+        "FLATPAK_REMOVE" => "uninstall",
+        _ => return None,
+    };
+    if arg.is_empty() {
+        return None;
+    }
+    Some(vec![
+        subcommand.into(),
+        scope.flag().into(),
+        "--noninteractive".into(),
+        "-y".into(),
+        "-v".into(),
+        arg.into(),
+    ])
+}
+
+enum WorkerMsg {
+    Line(String),
+    Done(bool),
+}
+
+type LogCb = Rc<dyn Fn(&str)>;
+type LogCbs = RefCell<Vec<(u64, LogCb)>>;
+type DisconnectedCb = Rc<dyn Fn(DisconnectReason)>;
+type DisconnectedCbs = RefCell<Vec<(u64, DisconnectedCb)>>;
+
+pub struct FlatpakSession {
+    scope: FlatpakScope,
+    next_listener_id: Cell<u64>,
+    on_log: LogCbs,
+    on_disconnected: DisconnectedCbs,
+}
+
+impl FlatpakSession {
+    pub fn new(scope: FlatpakScope) -> Self {
+        Self {
+            scope,
+            next_listener_id: Cell::new(0),
+            on_log: RefCell::new(Vec::new()),
+            on_disconnected: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn next_id(&self) -> u64 {
+        let id = self.next_listener_id.get();
+        self.next_listener_id.set(id + 1);
+        id
+    }
+}
+
+fn run_command(commands: &[String], scope: FlatpakScope, tx: &mpsc::Sender<WorkerMsg>) -> bool {
+    for command in commands {
+        let Some((verb, arg)) = command.split_once(' ') else {
+            return false;
+        };
+        let Some(argv) = argv_for(verb, arg, scope) else {
+            return false;
+        };
+        let child = Command::new("flatpak")
+            .args(&argv)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(mut child) = child else {
+            return false;
+        };
+        if let Some(stdout) = child.stdout.take() {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = tx.send(WorkerMsg::Line(line));
+            }
+        }
+        let Ok(status) = child.wait() else {
+            return false;
+        };
+        if !status.success() {
+            return false;
+        }
+    }
+    true
+}
+
+impl Session for FlatpakSession {
+    fn connect_log(&self, f: Box<dyn Fn(&str)>) -> u64 {
+        let id = self.next_id();
+        self.on_log.borrow_mut().push((id, Rc::from(f)));
+        id
+    }
+
+    fn disconnect_log(&self, id: u64) {
+        self.on_log.borrow_mut().retain(|(i, _)| *i != id);
+    }
+
+    fn connect_disconnected(&self, f: Box<dyn Fn(DisconnectReason)>) -> u64 {
+        let id = self.next_id();
+        self.on_disconnected.borrow_mut().push((id, Rc::from(f)));
+        id
+    }
+
+    fn disconnect_disconnected(&self, id: u64) {
+        self.on_disconnected.borrow_mut().retain(|(i, _)| *i != id);
+    }
+
+    fn run_batch(&self, commands: Vec<String>, on_finished: Box<dyn FnOnce(bool)>) {
+        let scope = self.scope;
+        let log_cbs: Vec<LogCb> = self
+            .on_log
+            .borrow()
+            .iter()
+            .map(|(_, f)| f.clone())
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let ok = run_command(&commands, scope, &tx);
+            let _ = tx.send(WorkerMsg::Done(ok));
+        });
+        let on_finished = RefCell::new(Some(on_finished));
+        glib::source::timeout_add_local(Duration::from_millis(15), move || loop {
+            match rx.try_recv() {
+                Ok(WorkerMsg::Line(line)) => {
+                    if let Some(event) = flatpak_progress::parse_line(&line) {
+                        let encoded = event.encode();
+                        for cb in &log_cbs {
+                            cb(&encoded);
+                        }
+                    }
+                }
+                Ok(WorkerMsg::Done(ok)) => {
+                    if let Some(cb) = on_finished.borrow_mut().take() {
+                        cb(ok);
+                    }
+                    return glib::ControlFlow::Break;
+                }
+                Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if let Some(cb) = on_finished.borrow_mut().take() {
+                        cb(false);
+                    }
+                    return glib::ControlFlow::Break;
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::progress::Event;
+    use std::cell::Cell;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    #[ignore = "mutates the process-wide PATH; run with --ignored --test-threads=1"]
+    fn run_batch_spawns_flatpak_and_reports_success() {
+        let root = std::env::temp_dir().join(format!(
+            "caerus-flatpak-session-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let flatpak = root.join("flatpak");
+        std::fs::write(
+            &flatpak,
+            "#!/bin/sh\necho 'Installing org.example.App/x86_64/stable from flathub'\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&flatpak, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old_path = std::env::var_os("PATH");
+        std::env::set_var("PATH", &root);
+
+        let session = FlatpakSession::new(FlatpakScope::User);
+        let events: Rc<RefCell<Vec<Event>>> = Rc::new(RefCell::new(Vec::new()));
+        {
+            let events = events.clone();
+            session.connect_log(Box::new(move |line| {
+                if let Some(event) = Event::parse(line) {
+                    events.borrow_mut().push(event);
+                }
+            }));
+        }
+        let finished = Rc::new(Cell::new(None));
+        {
+            let finished = finished.clone();
+            session.run_batch(
+                vec!["FLATPAK_INSTALL org.example.App".into()],
+                Box::new(move |ok| finished.set(Some(ok))),
+            );
+        }
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while finished.get().is_none() && std::time::Instant::now() < deadline {
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(old_path) = old_path {
+            std::env::set_var("PATH", old_path);
+        }
+        assert_eq!(finished.get(), Some(true));
+        assert!(matches!(
+            events.borrow().first(),
+            Some(Event::Package { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
