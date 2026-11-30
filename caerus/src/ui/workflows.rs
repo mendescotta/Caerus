@@ -4,10 +4,12 @@ use super::discover::Discover;
 use super::flatpak_page::FlatpakPage;
 use super::updates_page::{UpdatesPage, UpgradeRequest};
 use crate::backend::flatpak::FlatpakStore;
+use crate::backend::flatpak_session::FlatpakScope;
 use crate::backend::package::Package;
+use crate::backend::session::Session;
 use gio::prelude::*;
 use gtk::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 type PackageCallback = Rc<RefCell<Option<Box<dyn Fn(&str)>>>>;
@@ -28,7 +30,12 @@ pub struct Workflows {
 }
 
 impl Workflows {
-    pub fn new(packages: &impl IsA<gtk::Widget>, flatpak: Option<FlatpakStore>) -> Self {
+    pub fn new(
+        packages: &impl IsA<gtk::Widget>,
+        flatpak: Option<FlatpakStore>,
+        flatpak_system_session: Rc<dyn Session>,
+        flatpak_scope: Rc<Cell<FlatpakScope>>,
+    ) -> Self {
         let stack = gtk::Stack::new();
         stack.set_vexpand(true);
         stack.set_hhomogeneous(false);
@@ -44,7 +51,8 @@ impl Workflows {
         let mut first = None;
         let updates_button = gtk::ToggleButton::with_label("Updates");
         let discover_button = gtk::ToggleButton::with_label("Discover");
-        let flatpak_page = flatpak.map(FlatpakPage::new);
+        let flatpak_page =
+            flatpak.map(|store| FlatpakPage::new(store, flatpak_system_session, flatpak_scope));
         let mut entries = vec![
             ("packages", "Packages"),
             ("updates", "Updates"),
@@ -190,6 +198,12 @@ mod tests {
     use crate::ui::package_list::PackageList;
     use std::cell::Cell;
 
+    fn test_system_session() -> Rc<dyn Session> {
+        Rc::new(crate::backend::flatpak_session::FlatpakSession::new(
+            FlatpakScope::User,
+        ))
+    }
+
     #[test]
     #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
     fn task_pages_and_package_search_follow_available_backend_data() {
@@ -212,7 +226,12 @@ mod tests {
                 ..package("gimp", PkgState::Installed)
             },
         ];
-        let pages = Workflows::new(&gtk::Box::new(gtk::Orientation::Vertical, 0), None);
+        let pages = Workflows::new(
+            &gtk::Box::new(gtk::Orientation::Vertical, 0),
+            None,
+            test_system_session(),
+            Rc::new(Cell::new(FlatpakScope::User)),
+        );
         pages.set_loading(false);
         pages.refresh_packages(&packages);
         assert_eq!(pages.updates_button.label().as_deref(), Some("Updates (1)"));
@@ -357,6 +376,8 @@ mod tests {
         let flatpak_pages = Workflows::new(
             &gtk::Box::new(gtk::Orientation::Vertical, 0),
             Some(FlatpakStore::new()),
+            test_system_session(),
+            Rc::new(Cell::new(FlatpakScope::User)),
         );
         assert!(flatpak_pages.flatpak_page.is_some());
         assert!(flatpak_pages.stack.child_by_name("flatpak").is_some());

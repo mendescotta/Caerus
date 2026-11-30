@@ -20,8 +20,10 @@ pub mod progress;
 pub mod session;
 
 #[cfg(feature = "flatpak")]
-// The read-only backend is consumed by the Flatpak page in the next plan task.
 #[allow(dead_code)]
+pub mod flatpak;
+#[cfg(not(feature = "flatpak"))]
+#[path = "flatpak_stub.rs"]
 pub mod flatpak;
 
 #[cfg(feature = "flatpak")]
@@ -30,4 +32,7 @@ pub mod flatpak_progress;
 
 #[cfg(feature = "flatpak")]
 #[allow(dead_code)]
+pub mod flatpak_session;
+#[cfg(not(feature = "flatpak"))]
+#[path = "flatpak_session_stub.rs"]
 pub mod flatpak_session;
