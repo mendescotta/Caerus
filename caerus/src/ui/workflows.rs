@@ -1,8 +1,10 @@
 //! Task pages layered over the existing package store and privileged actions.
+use super::appimage_page::AppImagePage;
 use super::catalog::CATALOG;
 use super::discover::Discover;
 use super::flatpak_page::FlatpakPage;
 use super::updates_page::{UpdatesPage, UpgradeRequest};
+use crate::backend::appimage::AppImageStore;
 use crate::backend::flatpak::FlatpakStore;
 use crate::backend::flatpak_session::FlatpakScope;
 use crate::backend::package::Package;
@@ -26,6 +28,8 @@ pub struct Workflows {
     // Consumed by the row-action and remote-dialog tasks later in the plan.
     #[allow(dead_code)]
     pub flatpak_page: Option<FlatpakPage>,
+    #[allow(dead_code)]
+    pub appimage_page: AppImagePage,
     open_package: PackageCallback,
 }
 
@@ -35,6 +39,7 @@ impl Workflows {
         flatpak: Option<FlatpakStore>,
         flatpak_system_session: Rc<dyn Session>,
         flatpak_scope: Rc<Cell<FlatpakScope>>,
+        appimage: AppImageStore,
     ) -> Self {
         let stack = gtk::Stack::new();
         stack.set_vexpand(true);
@@ -53,6 +58,7 @@ impl Workflows {
         let discover_button = gtk::ToggleButton::with_label("Discover");
         let flatpak_page =
             flatpak.map(|store| FlatpakPage::new(store, flatpak_system_session, flatpak_scope));
+        let appimage_page = AppImagePage::new(appimage);
         let mut entries = vec![
             ("packages", "Packages"),
             ("updates", "Updates"),
@@ -61,6 +67,7 @@ impl Workflows {
         if flatpak_page.is_some() {
             entries.push(("flatpak", "Flatpak"));
         }
+        entries.push(("appimage", "AppImages"));
         for (name, label) in entries {
             let button = match name {
                 "updates" => updates_button.clone(),
@@ -113,6 +120,7 @@ impl Workflows {
         if let Some(page) = &flatpak_page {
             stack.add_named(page.widget(), Some("flatpak"));
         }
+        stack.add_named(appimage_page.widget(), Some("appimage"));
         Self {
             stack,
             navigation,
@@ -123,6 +131,7 @@ impl Workflows {
             updates,
             discovery,
             flatpak_page,
+            appimage_page,
             open_package,
         }
     }
@@ -231,8 +240,10 @@ mod tests {
             None,
             test_system_session(),
             Rc::new(Cell::new(FlatpakScope::User)),
+            AppImageStore::new(),
         );
         pages.set_loading(false);
+        assert!(pages.stack.child_by_name("appimage").is_some());
         pages.refresh_packages(&packages);
         assert_eq!(pages.updates_button.label().as_deref(), Some("Updates (1)"));
         let probe = pages.updates.probe();
@@ -378,6 +389,7 @@ mod tests {
             Some(FlatpakStore::new(FlatpakScope::User)),
             test_system_session(),
             Rc::new(Cell::new(FlatpakScope::User)),
+            AppImageStore::new(),
         );
         assert!(flatpak_pages.flatpak_page.is_some());
         assert!(flatpak_pages.stack.child_by_name("flatpak").is_some());
