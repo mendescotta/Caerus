@@ -427,7 +427,9 @@ fn build_window_state(
     status_bar.add_css_class("statusbar");
     status_bar.append(&status_label);
 
-    let workflows = crate::ui::workflows::Workflows::new(&packages_page);
+    let flatpak_store = crate::backend::flatpak::flatpak_available()
+        .then(crate::backend::flatpak::FlatpakStore::new);
+    let workflows = crate::ui::workflows::Workflows::new(&packages_page, flatpak_store);
     let detail_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let details_back = gtk::Button::with_label("Back to packages");
     details_back.set_halign(gtk::Align::Start);

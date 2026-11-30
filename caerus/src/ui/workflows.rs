@@ -1,7 +1,9 @@
 //! Task pages layered over the existing package store and privileged actions.
 use super::catalog::CATALOG;
 use super::discover::Discover;
+use super::flatpak_page::FlatpakPage;
 use super::updates_page::{UpdatesPage, UpgradeRequest};
+use crate::backend::flatpak::FlatpakStore;
 use crate::backend::package::Package;
 use gio::prelude::*;
 use gtk::prelude::*;
@@ -19,11 +21,14 @@ pub struct Workflows {
     pub history: gtk::Button,
     updates: UpdatesPage,
     pub discovery: Discover,
+    // Consumed by the row-action and remote-dialog tasks later in the plan.
+    #[allow(dead_code)]
+    pub flatpak_page: Option<FlatpakPage>,
     open_package: PackageCallback,
 }
 
 impl Workflows {
-    pub fn new(packages: &impl IsA<gtk::Widget>) -> Self {
+    pub fn new(packages: &impl IsA<gtk::Widget>, flatpak: Option<FlatpakStore>) -> Self {
         let stack = gtk::Stack::new();
         stack.set_vexpand(true);
         stack.set_hhomogeneous(false);
@@ -39,11 +44,16 @@ impl Workflows {
         let mut first = None;
         let updates_button = gtk::ToggleButton::with_label("Updates");
         let discover_button = gtk::ToggleButton::with_label("Discover");
-        for (name, label) in [
+        let flatpak_page = flatpak.map(FlatpakPage::new);
+        let mut entries = vec![
             ("packages", "Packages"),
             ("updates", "Updates"),
             ("discover", "Discover"),
-        ] {
+        ];
+        if flatpak_page.is_some() {
+            entries.push(("flatpak", "Flatpak"));
+        }
+        for (name, label) in entries {
             let button = match name {
                 "updates" => updates_button.clone(),
                 "discover" => discover_button.clone(),
@@ -92,6 +102,9 @@ impl Workflows {
         stack.add_named(updates.widget(), Some("updates"));
         let discovery = Discover::new(open_package.clone());
         stack.add_named(discovery.widget(), Some("discover"));
+        if let Some(page) = &flatpak_page {
+            stack.add_named(page.widget(), Some("flatpak"));
+        }
         Self {
             stack,
             navigation,
@@ -101,6 +114,7 @@ impl Workflows {
             history,
             updates,
             discovery,
+            flatpak_page,
             open_package,
         }
     }
@@ -198,7 +212,7 @@ mod tests {
                 ..package("gimp", PkgState::Installed)
             },
         ];
-        let pages = Workflows::new(&gtk::Box::new(gtk::Orientation::Vertical, 0));
+        let pages = Workflows::new(&gtk::Box::new(gtk::Orientation::Vertical, 0), None);
         pages.set_loading(false);
         pages.refresh_packages(&packages);
         assert_eq!(pages.updates_button.label().as_deref(), Some("Updates (1)"));
@@ -337,6 +351,15 @@ mod tests {
             count,
             "failed data must not start an upgrade"
         );
+
+        assert!(pages.flatpak_page.is_none());
+        assert!(pages.stack.child_by_name("flatpak").is_none());
+        let flatpak_pages = Workflows::new(
+            &gtk::Box::new(gtk::Orientation::Vertical, 0),
+            Some(FlatpakStore::new()),
+        );
+        assert!(flatpak_pages.flatpak_page.is_some());
+        assert!(flatpak_pages.stack.child_by_name("flatpak").is_some());
 
         let store = PackageStore::new();
         let list = PackageList::new(store.clone());
