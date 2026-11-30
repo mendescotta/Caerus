@@ -8,6 +8,8 @@ use gtk::glib;
 use gtk::prelude::*;
 use std::rc::Rc;
 
+const FLATHUB_URL: &str = "https://flathub.org/repo/flathub.flatpakrepo";
+
 fn run_action(button: &gtk::Button, store: &FlatpakStore, command: String, title: &str) {
     let parent = button.root().and_downcast::<gtk::Window>();
     let session: Rc<dyn Session> = Rc::new(FlatpakSession::new(FlatpakScope::User));
@@ -82,15 +84,28 @@ impl FlatpakPage {
         widget.set_margin_top(12);
         widget.set_margin_bottom(12);
 
+        let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let search = gtk::SearchEntry::new();
         search.set_placeholder_text(Some("Search Flatpak apps"));
-        widget.append(&search);
+        search.set_hexpand(true);
+        toolbar.append(&search);
+        let manage_remotes = gtk::Button::with_label("Manage Remotes");
+        toolbar.append(&manage_remotes);
+        widget.append(&toolbar);
 
         let result_stack = gtk::Stack::new();
         result_stack.set_vexpand(true);
 
-        let empty = gtk::Label::new(Some("No remotes configured yet"));
+        let empty = gtk::Box::new(gtk::Orientation::Vertical, 8);
         empty.set_vexpand(true);
+        empty.set_valign(gtk::Align::Center);
+        empty.set_halign(gtk::Align::Center);
+        let empty_label = gtk::Label::new(Some("No Flatpak apps yet"));
+        empty.append(&empty_label);
+        let add_flathub_empty = gtk::Button::with_label("Add Flathub");
+        add_flathub_empty.add_css_class("suggested-action");
+        add_flathub_empty.set_halign(gtk::Align::Center);
+        empty.append(&add_flathub_empty);
         result_stack.add_named(&empty, Some("empty"));
 
         let selection = gtk::NoSelection::new(Some(store.list()));
@@ -196,8 +211,43 @@ impl FlatpakPage {
         let scroller = gtk::ScrolledWindow::new();
         scroller.set_child(Some(&column_view));
         result_stack.add_named(&scroller, Some("list"));
-        result_stack.set_visible_child_name("empty");
+        let list = store.list();
+        result_stack.set_visible_child_name(if list.n_items() == 0 { "empty" } else { "list" });
         widget.append(&result_stack);
+
+        {
+            let result_stack = result_stack.clone();
+            list.connect_items_changed(move |list, _, _, _| {
+                result_stack.set_visible_child_name(if list.n_items() == 0 {
+                    "empty"
+                } else {
+                    "list"
+                });
+            });
+        }
+
+        {
+            let store = store.clone();
+            add_flathub_empty.connect_clicked(move |button| {
+                run_action(
+                    button,
+                    &store,
+                    format!("FLATPAK_REMOTE_ADD flathub {FLATHUB_URL}"),
+                    "Adding Flathub",
+                );
+            });
+        }
+        {
+            let store = store.clone();
+            manage_remotes.connect_clicked(move |button| {
+                let parent = button.root().and_downcast::<gtk::Window>();
+                let session: Rc<dyn Session> = Rc::new(FlatpakSession::new(FlatpakScope::User));
+                let store = store.clone();
+                crate::ui::flatpak_remotes::show(parent.as_ref(), session, move || {
+                    store.load_async();
+                });
+            });
+        }
 
         Self {
             inner: Rc::new(Inner { widget, store }),

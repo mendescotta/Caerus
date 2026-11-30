@@ -8,6 +8,7 @@ pub mod dialog_util;
 pub mod file_owner_dialog;
 pub mod filter_sidebar;
 pub mod flatpak_page;
+pub mod flatpak_remotes;
 pub mod history_dialog;
 pub mod package_list;
 pub mod remove_confirm;

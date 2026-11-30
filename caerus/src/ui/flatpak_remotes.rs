@@ -1,0 +1,281 @@
+//! Flatpak remote (repository) manager. Modeled on repo_manager.rs's dialog
+//! shell, but with no fingerprint/key-trust step — Flatpak remotes use a
+//! different trust model (GPG signing baked into the repo itself), not the
+//! XBPS rpool fingerprint-confirmation flow.
+use crate::backend::session::Session;
+use crate::ui::dialog_util::{cancel_button_row, close_button, modal_window, present_focused};
+use gtk::prelude::*;
+use std::rc::Rc;
+
+const FLATHUB_URL: &str = "https://flathub.org/repo/flathub.flatpakrepo";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlatpakRemote {
+    pub name: String,
+    pub url: String,
+}
+
+pub fn parse_remote_list(output: &str) -> Vec<FlatpakRemote> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let name = fields.next()?;
+            let url = fields.next()?;
+            if name.is_empty() {
+                return None;
+            }
+            Some(FlatpakRemote {
+                name: name.into(),
+                url: url.into(),
+            })
+        })
+        .collect()
+}
+
+fn list_remotes() -> Vec<FlatpakRemote> {
+    let output = std::process::Command::new("flatpak")
+        .args(["remotes", "--user", "--columns=name:full,url:full"])
+        .env("LC_ALL", "C")
+        .output();
+    match output {
+        Ok(out) if out.status.success() => parse_remote_list(&String::from_utf8_lossy(&out.stdout)),
+        _ => Vec::new(),
+    }
+}
+
+fn confirm_remove_remote(parent: Option<&gtk::Window>, name: &str, cb: impl Fn(bool) + 'static) {
+    let cb: Rc<dyn Fn(bool)> = Rc::new(cb);
+    let (dlg, outer) = modal_window("Remove Remote?", parent, false, (420, -1), 10);
+
+    let heading = gtk::Label::new(Some(
+        "This remote will no longer be used. Apps already installed from it are not affected.",
+    ));
+    heading.set_xalign(0.0);
+    heading.set_wrap(true);
+    outer.append(&heading);
+
+    let name_label = gtk::Label::new(Some(name));
+    name_label.set_xalign(0.0);
+    name_label.set_selectable(true);
+    name_label.add_css_class("dim-label");
+    outer.append(&name_label);
+
+    let (btn_box, cancel_btn) = cancel_button_row(4);
+    let remove_btn = gtk::Button::with_label("Remove Remote");
+    remove_btn.add_css_class("destructive-action");
+    btn_box.append(&remove_btn);
+    outer.append(&btn_box);
+
+    dlg.set_default_widget(Some(&cancel_btn));
+
+    {
+        let cb = cb.clone();
+        let dlg = dlg.clone();
+        cancel_btn.connect_clicked(move |_| {
+            cb(false);
+            dlg.destroy();
+        });
+    }
+    {
+        let cb = cb.clone();
+        let dlg = dlg.clone();
+        remove_btn.connect_clicked(move |_| {
+            cb(true);
+            dlg.destroy();
+        });
+    }
+    {
+        let cb = cb.clone();
+        dlg.connect_close_request(move |_| {
+            cb(false);
+            glib::Propagation::Proceed
+        });
+    }
+
+    present_focused(&dlg, &cancel_btn);
+}
+
+struct Inner {
+    dlg: gtk::Window,
+    session: Rc<dyn Session>,
+    remotes_list: gtk::ListBox,
+    on_changed: Box<dyn Fn()>,
+}
+
+fn refresh(inner: &Rc<Inner>, add_flathub: &gtk::Button) {
+    while let Some(child) = inner.remotes_list.first_child() {
+        inner.remotes_list.remove(&child);
+    }
+    let remotes = list_remotes();
+    add_flathub.set_visible(!remotes.iter().any(|r| r.name == "flathub"));
+    for remote in remotes {
+        let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row_box.set_margin_start(8);
+        row_box.set_margin_end(8);
+        row_box.set_margin_top(4);
+        row_box.set_margin_bottom(4);
+
+        let l = gtk::Label::new(Some(&format!("{} — {}", remote.name, remote.url)));
+        l.set_xalign(0.0);
+        l.set_hexpand(true);
+        l.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        l.set_selectable(true);
+        row_box.append(&l);
+
+        let btn = gtk::Button::from_icon_name("user-trash-symbolic");
+        btn.set_tooltip_text(Some("Remove this remote"));
+        btn.add_css_class("flat");
+        let inner2 = inner.clone();
+        let add_flathub = add_flathub.clone();
+        let name = remote.name.clone();
+        btn.connect_clicked(move |_| {
+            let inner3 = inner2.clone();
+            let add_flathub = add_flathub.clone();
+            let name2 = name.clone();
+            confirm_remove_remote(Some(&inner2.dlg), &name, move |confirmed| {
+                if !confirmed {
+                    return;
+                }
+                let inner4 = inner3.clone();
+                let add_flathub = add_flathub.clone();
+                let commands = vec![format!("FLATPAK_REMOTE_REMOVE {name2}")];
+                crate::ui::apply_dialog::run_recorded(
+                    Some(&inner3.dlg),
+                    &inner3.session,
+                    &commands,
+                    "Removing Remote",
+                    move |_success| {
+                        refresh(&inner4, &add_flathub);
+                        (inner4.on_changed)();
+                    },
+                );
+            });
+        });
+        row_box.append(&btn);
+
+        let row = gtk::ListBoxRow::new();
+        row.set_selectable(false);
+        row.set_activatable(false);
+        row.set_child(Some(&row_box));
+        inner.remotes_list.append(&row);
+    }
+}
+
+pub fn show(
+    parent: Option<&gtk::Window>,
+    session: Rc<dyn Session>,
+    on_changed: impl Fn() + 'static,
+) {
+    let (dlg, outer) = modal_window("Flatpak Remotes", parent, true, (480, 380), 8);
+
+    let remotes_scroll = gtk::ScrolledWindow::new();
+    remotes_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+    remotes_scroll.set_vexpand(true);
+    let remotes_list = gtk::ListBox::new();
+    remotes_list.set_selection_mode(gtk::SelectionMode::None);
+    remotes_scroll.set_child(Some(&remotes_list));
+    outer.append(&remotes_scroll);
+
+    let add_flathub = gtk::Button::with_label("Add Flathub");
+    add_flathub.add_css_class("suggested-action");
+    add_flathub.set_halign(gtk::Align::Start);
+    add_flathub.set_margin_top(8);
+    outer.append(&add_flathub);
+
+    let add_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    add_row.set_margin_top(8);
+    let name_entry = gtk::Entry::new();
+    name_entry.set_placeholder_text(Some("Remote name"));
+    let url_entry = gtk::Entry::new();
+    url_entry.set_placeholder_text(Some("Repo URL (.flatpakrepo)"));
+    url_entry.set_hexpand(true);
+    let add_btn = gtk::Button::with_label("Add");
+    add_btn.add_css_class("suggested-action");
+    add_row.append(&name_entry);
+    add_row.append(&url_entry);
+    add_row.append(&add_btn);
+    outer.append(&add_row);
+
+    close_button(&outer, &dlg, 4);
+    dlg.set_default_widget(Some(&add_btn));
+
+    let inner = Rc::new(Inner {
+        dlg: dlg.clone(),
+        session,
+        remotes_list,
+        on_changed: Box::new(on_changed),
+    });
+
+    {
+        let inner = inner.clone();
+        let add_flathub_for_refresh = add_flathub.clone();
+        add_flathub.connect_clicked(move |_| {
+            let inner2 = inner.clone();
+            let add_flathub2 = add_flathub_for_refresh.clone();
+            let commands = vec![format!("FLATPAK_REMOTE_ADD flathub {FLATHUB_URL}")];
+            crate::ui::apply_dialog::run_recorded(
+                Some(&inner.dlg),
+                &inner.session,
+                &commands,
+                "Adding Flathub",
+                move |_success| {
+                    refresh(&inner2, &add_flathub2);
+                    (inner2.on_changed)();
+                },
+            );
+        });
+    }
+    {
+        let inner = inner.clone();
+        let add_flathub_for_refresh = add_flathub.clone();
+        add_btn.connect_clicked(move |_| {
+            let name = name_entry.text().trim().to_string();
+            let url = url_entry.text().trim().to_string();
+            if name.is_empty() || url.is_empty() {
+                return;
+            }
+            let inner2 = inner.clone();
+            let add_flathub2 = add_flathub_for_refresh.clone();
+            let commands = vec![format!("FLATPAK_REMOTE_ADD {name} {url}")];
+            name_entry.set_text("");
+            url_entry.set_text("");
+            crate::ui::apply_dialog::run_recorded(
+                Some(&inner.dlg),
+                &inner.session,
+                &commands,
+                "Adding Remote",
+                move |_success| {
+                    refresh(&inner2, &add_flathub2);
+                    (inner2.on_changed)();
+                },
+            );
+        });
+    }
+
+    refresh(&inner, &add_flathub);
+    present_focused(&dlg, &add_flathub);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_remote_list_reads_name_and_url() {
+        let output = "flathub\thttps://dl.flathub.org/repo/\tsystem\n";
+        let remotes = parse_remote_list(output);
+        assert_eq!(
+            remotes,
+            vec![FlatpakRemote {
+                name: "flathub".into(),
+                url: "https://dl.flathub.org/repo/".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_remote_list_on_empty_output_is_empty() {
+        assert!(parse_remote_list("").is_empty());
+    }
+}

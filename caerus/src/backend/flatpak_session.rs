@@ -27,24 +27,51 @@ impl FlatpakScope {
     }
 }
 
-fn argv_for(verb: &str, arg: &str, scope: FlatpakScope) -> Option<Vec<String>> {
-    let subcommand = match verb {
-        "FLATPAK_INSTALL" => "install",
-        "FLATPAK_UPDATE" => "update",
-        "FLATPAK_REMOVE" => "uninstall",
-        _ => return None,
-    };
-    if arg.is_empty() {
-        return None;
+fn argv_for(verb: &str, rest: &str, scope: FlatpakScope) -> Option<Vec<String>> {
+    match verb {
+        "FLATPAK_INSTALL" | "FLATPAK_UPDATE" | "FLATPAK_REMOVE" => {
+            if rest.is_empty() {
+                return None;
+            }
+            let subcommand = match verb {
+                "FLATPAK_INSTALL" => "install",
+                "FLATPAK_UPDATE" => "update",
+                _ => "uninstall",
+            };
+            Some(vec![
+                subcommand.into(),
+                scope.flag().into(),
+                "--noninteractive".into(),
+                "-y".into(),
+                "-v".into(),
+                rest.into(),
+            ])
+        }
+        "FLATPAK_REMOTE_ADD" => {
+            let (name, url) = rest.split_once(' ')?;
+            if name.is_empty() || url.is_empty() {
+                return None;
+            }
+            Some(vec![
+                "remote-add".into(),
+                scope.flag().into(),
+                "--if-not-exists".into(),
+                name.into(),
+                url.into(),
+            ])
+        }
+        "FLATPAK_REMOTE_REMOVE" => {
+            if rest.is_empty() {
+                return None;
+            }
+            Some(vec![
+                "remote-delete".into(),
+                scope.flag().into(),
+                rest.into(),
+            ])
+        }
+        _ => None,
     }
-    Some(vec![
-        subcommand.into(),
-        scope.flag().into(),
-        "--noninteractive".into(),
-        "-y".into(),
-        "-v".into(),
-        arg.into(),
-    ])
 }
 
 enum WorkerMsg {
@@ -181,6 +208,86 @@ mod tests {
     use crate::backend::progress::Event;
     use std::cell::Cell;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn argv_for_remote_add_and_remove() {
+        assert_eq!(
+            argv_for(
+                "FLATPAK_REMOTE_ADD",
+                "flathub https://flathub.org/repo/flathub.flatpakrepo",
+                FlatpakScope::User
+            ),
+            Some(vec![
+                "remote-add".to_string(),
+                "--user".to_string(),
+                "--if-not-exists".to_string(),
+                "flathub".to_string(),
+                "https://flathub.org/repo/flathub.flatpakrepo".to_string(),
+            ])
+        );
+        assert_eq!(
+            argv_for("FLATPAK_REMOTE_REMOVE", "flathub", FlatpakScope::System),
+            Some(vec![
+                "remote-delete".to_string(),
+                "--system".to_string(),
+                "flathub".to_string(),
+            ])
+        );
+        assert_eq!(
+            argv_for("FLATPAK_REMOTE_ADD", "onlyname", FlatpakScope::User),
+            None
+        );
+    }
+
+    #[test]
+    #[ignore = "mutates the process-wide PATH; run with --ignored --test-threads=1"]
+    fn remote_removal_failure_is_surfaced_not_swallowed() {
+        let root = std::env::temp_dir().join(format!(
+            "caerus-flatpak-session-remoterm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let flatpak = root.join("flatpak");
+        std::fs::write(
+            &flatpak,
+            "#!/bin/sh\necho 'error: remote still has installed apps' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&flatpak, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old_path = std::env::var_os("PATH");
+        std::env::set_var("PATH", &root);
+
+        let session = FlatpakSession::new(FlatpakScope::User);
+        let finished = Rc::new(Cell::new(None));
+        {
+            let finished = finished.clone();
+            session.run_batch(
+                vec!["FLATPAK_REMOTE_REMOVE flathub".into()],
+                Box::new(move |ok| finished.set(Some(ok))),
+            );
+        }
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while finished.get().is_none() && std::time::Instant::now() < deadline {
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(old_path) = old_path {
+            std::env::set_var("PATH", old_path);
+        }
+        assert_eq!(
+            finished.get(),
+            Some(false),
+            "a failed remote-delete must not report success"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     #[ignore = "mutates the process-wide PATH; run with --ignored --test-threads=1"]
