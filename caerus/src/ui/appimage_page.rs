@@ -239,10 +239,23 @@ impl AppImagePage {
                     let row_for_done = row_for_check.clone();
                     let button = button.clone();
                     let app_for_check = app.clone();
+                    let desktop_path = app.desktop_path.clone();
+                    let li_for_done = li.clone();
                     run_async(
                         move || check_update(&app_for_check),
                         move |result| {
                             button.set_sensitive(true);
+                            // The row may have been recycled for a different
+                            // item while this check was in flight (a reload
+                            // triggered by another row's action, an add, a
+                            // remove). Only act if it is still showing the
+                            // app this check was started for.
+                            let still_same = li_for_done
+                                .item()
+                                .is_some_and(|o| app_of(&o).desktop_path == desktop_path);
+                            if !still_same {
+                                return;
+                            }
                             status_for_done.set_text(&match &result {
                                 UpdateCheck::UpToDate => "Up to date".to_string(),
                                 UpdateCheck::Available { tag, .. } => {
@@ -261,7 +274,7 @@ impl AppImagePage {
                                 is_github && matches!(result, UpdateCheck::Available { .. });
                             apply_for_done.set_visible(show_apply);
                             unsafe {
-                                row_for_done.set_data("pending-check", result);
+                                row_for_done.set_data("pending-check", (desktop_path, result));
                             }
                         },
                     );
@@ -281,11 +294,19 @@ impl AppImagePage {
                     ) {
                         return;
                     }
-                    let pending = unsafe { row_for_apply.data::<UpdateCheck>("pending-check") };
+                    let pending = unsafe {
+                        row_for_apply.data::<(std::path::PathBuf, UpdateCheck)>("pending-check")
+                    };
                     let Some(pending) = pending else { return };
-                    let UpdateCheck::Available { tag, download_url } =
-                        (unsafe { pending.as_ref() }).clone()
-                    else {
+                    let (owner_desktop_path, check) = unsafe { pending.as_ref() }.clone();
+                    // The pending result must belong to the app currently
+                    // bound to this row — a row recycled for a different
+                    // item in between Check and Apply must not apply a
+                    // stale result onto the new app.
+                    if owner_desktop_path != app.desktop_path {
+                        return;
+                    }
+                    let UpdateCheck::Available { tag, download_url } = check else {
                         return;
                     };
                     button.set_sensitive(false);
@@ -310,15 +331,19 @@ impl AppImagePage {
 
                 let li = item.clone();
                 let store_for_remove = store.clone();
+                let status_for_remove = status.clone();
                 remove_btn.connect_clicked(move |button| {
                     let Some(app) = li.item().map(|o| app_of(&o)) else {
                         return;
                     };
                     let parent = button.root().and_downcast::<gtk::Window>();
                     let store = store_for_remove.clone();
+                    let status = status_for_remove.clone();
                     let name = app.name.clone();
                     confirm_remove(parent.as_ref(), &name, move || {
-                        let _ = store.remove_and_reload(&app);
+                        if let Err(message) = store.remove_and_reload(&app) {
+                            status.set_text(&message);
+                        }
                     });
                 });
             });
@@ -330,7 +355,8 @@ impl AppImagePage {
                     return;
                 };
                 unsafe {
-                    let _: Option<UpdateCheck> = row.steal_data("pending-check");
+                    let _: Option<(std::path::PathBuf, UpdateCheck)> =
+                        row.steal_data("pending-check");
                 }
                 if let Some(apply_btn) = row
                     .first_child()
