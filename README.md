@@ -34,6 +34,9 @@ Discover groups applications available from your enabled repositories:
   (off by default; plain-GTK build only)
 - Progress card with phases and collapsible output when applying changes, and
   toasts for results that do not need a dialog
+- Flatpak browsing, install, update and remove, plus a remote manager (add,
+  remove, "Add Flathub" onboarding), with a user/system scope toggle; appears
+  only when a `flatpak` binary is on the system and is otherwise invisible
 
 The GUI runs unprivileged. Only the small `caerus-helper` is elevated, through
 polkit (`pkexec`), so a polkit authentication agent must be running.

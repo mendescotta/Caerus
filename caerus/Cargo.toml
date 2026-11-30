@@ -27,6 +27,12 @@ serde = { version = "1", features = ["derive"], optional = true }
 # something a single binary detects per-machine at runtime.
 [features]
 default = ["xbps", "flatpak"]
+# On by default: a build with this feature still runs fine on a machine
+# with no `flatpak` binary installed — the Flatpak nav entry and page
+# simply don't exist, decided once at startup by probing PATH, not a
+# per-machine build choice like `adwaita` above. Disable with
+# `--no-default-features --features xbps` (or `apk`) only to build
+# Caerus without any Flatpak code at all.
 flatpak = []
 xbps = ["dep:xbps-sys"]
 apk = ["dep:serde_json", "dep:serde"]
