@@ -39,6 +39,9 @@ pub mod flatpak_session;
 
 #[cfg(feature = "appimage")]
 #[allow(dead_code)]
+pub mod appimage;
+#[cfg(feature = "appimage")]
+#[allow(dead_code)]
 pub mod appimage_desktop;
 #[cfg(feature = "appimage")]
 #[allow(dead_code)]
