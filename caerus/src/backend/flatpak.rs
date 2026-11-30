@@ -170,12 +170,84 @@ fn load_apps(scope: FlatpakScope) -> Result<Vec<FlatpakApp>, String> {
     Ok(merge_apps(installed, available))
 }
 
+/// Tracks exactly when a load request should be sent to the worker thread,
+/// so that a scope change or reload arriving while a load is already in
+/// flight is remembered instead of silently dropped, and a reply is applied
+/// only if it answers the scope currently selected.
+///
+/// Without this, `set_scope` during an in-flight load would record the new
+/// scope but send no request (one was "already running"); the in-flight
+/// reply — for the *old* scope — would then be spliced into the list, so
+/// the UI showed the new scope selected but the old scope's apps listed,
+/// and actions (install/remove) would run against the wrong installation.
+#[derive(Default)]
+struct LoadScheduler {
+    loading: bool,
+    dirty: bool,
+}
+
+impl LoadScheduler {
+    /// Call when a load is wanted (initial load, scope change, or an
+    /// explicit reload). Returns `true` if the caller should now send a
+    /// request to the worker; `false` means a load is already in flight
+    /// and this request has been remembered as `dirty` instead.
+    fn request(&mut self) -> bool {
+        if self.loading {
+            self.dirty = true;
+            false
+        } else {
+            self.loading = true;
+            true
+        }
+    }
+
+    /// Call when a reply arrives. `matches_current_scope` is whether the
+    /// reply answers the scope the store is currently set to (a reply for
+    /// an old, superseded scope must be discarded, not applied). Returns
+    /// `true` if another request should be sent immediately for the
+    /// current scope, because one was requested while this reply's load
+    /// was in flight.
+    fn reply(&mut self, matches_current_scope: bool) -> ReplyAction {
+        self.loading = false;
+        let resend = std::mem::take(&mut self.dirty) || !matches_current_scope;
+        if resend {
+            self.loading = true;
+        }
+        ReplyAction {
+            apply: matches_current_scope,
+            resend,
+        }
+    }
+}
+
+struct ReplyAction {
+    /// Whether this reply's results answer the current scope and should be
+    /// applied to the list/error state.
+    apply: bool,
+    /// Whether a new request should be sent immediately (for the current
+    /// scope) because this reply is stale or another request queued up
+    /// while it was in flight.
+    resend: bool,
+}
+
 struct Inner {
     list: gio::ListStore,
-    loading: Cell<bool>,
+    scheduler: RefCell<LoadScheduler>,
     error: RefCell<Option<String>>,
     scope: Cell<FlatpakScope>,
     reload: mpsc::Sender<FlatpakScope>,
+    on_update: RefCell<Vec<Box<dyn Fn()>>>,
+}
+
+/// Runs every registered `connect_update` callback. Called whenever
+/// `loading()`/`error()`/`list()` may have changed, so UI code doesn't have
+/// to poll or rely solely on the list's own `items-changed` (which never
+/// fires for a load that fails, leaving a failure indistinguishable from
+/// "no apps installed" unless something else announces it).
+fn notify(inner: &Rc<Inner>) {
+    for callback in inner.on_update.borrow().iter() {
+        callback();
+    }
 }
 
 /// A single read-only worker owns CLI queries. Only the main loop updates the
@@ -194,7 +266,7 @@ impl FlatpakStore {
             .name("caerus-flatpak-worker".into())
             .spawn(move || {
                 while let Ok(scope) = requests.recv() {
-                    if results.send(load_apps(scope)).is_err() {
+                    if results.send((scope, load_apps(scope))).is_err() {
                         break;
                     }
                 }
@@ -202,29 +274,40 @@ impl FlatpakStore {
             .expect("failed to spawn Flatpak worker");
         let inner = Rc::new(Inner {
             list: gio::ListStore::new::<FlatpakAppObject>(),
-            loading: Cell::new(false),
+            scheduler: RefCell::new(LoadScheduler::default()),
             error: RefCell::new(None),
             scope: Cell::new(FlatpakScope::default()),
             reload,
+            on_update: RefCell::new(Vec::new()),
         });
         let weak = Rc::downgrade(&inner);
         glib::source::timeout_add_local(Duration::from_millis(30), move || {
             let Some(inner) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            while let Ok(result) = replies.try_recv() {
-                inner.loading.set(false);
-                match result {
-                    Ok(apps) => {
-                        inner.error.replace(None);
-                        let objects: Vec<_> = apps.into_iter().map(FlatpakAppObject::new).collect();
-                        inner.list.splice(0, inner.list.n_items(), &objects);
-                    }
-                    Err(error) => {
-                        eprintln!("caerus: {error}");
-                        inner.error.replace(Some(error));
+            while let Ok((reply_scope, result)) = replies.try_recv() {
+                let action = inner
+                    .scheduler
+                    .borrow_mut()
+                    .reply(reply_scope == inner.scope.get());
+                if action.apply {
+                    match result {
+                        Ok(apps) => {
+                            inner.error.replace(None);
+                            let objects: Vec<_> =
+                                apps.into_iter().map(FlatpakAppObject::new).collect();
+                            inner.list.splice(0, inner.list.n_items(), &objects);
+                        }
+                        Err(error) => {
+                            eprintln!("caerus: {error}");
+                            inner.error.replace(Some(error));
+                        }
                     }
                 }
+                if action.resend {
+                    send_load_request(&inner);
+                }
+                notify(&inner);
             }
             glib::ControlFlow::Continue
         });
@@ -245,20 +328,94 @@ impl FlatpakStore {
     }
 
     pub fn load_async(&self) {
-        if !self.inner.loading.replace(true)
-            && self.inner.reload.send(self.inner.scope.get()).is_err()
-        {
-            self.inner.loading.set(false);
-            self.inner
-                .error
-                .replace(Some("Flatpak worker stopped".into()));
+        if self.inner.scheduler.borrow_mut().request() {
+            send_load_request(&self.inner);
         }
+    }
+
+    /// Whether a load is currently running. The UI uses this, together with
+    /// `error()`, to tell "still loading" apart from "loaded and empty" and
+    /// "failed to load".
+    pub fn loading(&self) -> bool {
+        self.inner.scheduler.borrow().loading
+    }
+
+    /// The error from the most recently completed load for the current
+    /// scope, if it failed. Cleared on the next successful load.
+    pub fn error(&self) -> Option<String> {
+        self.inner.error.borrow().clone()
+    }
+
+    /// Registers a callback run after every state change (`loading()`,
+    /// `error()`, or the list's contents may all have just changed).
+    pub fn connect_update(&self, f: impl Fn() + 'static) {
+        self.inner.on_update.borrow_mut().push(Box::new(f));
+    }
+}
+
+fn send_load_request(inner: &Rc<Inner>) {
+    if inner.reload.send(inner.scope.get()).is_err() {
+        inner.scheduler.borrow_mut().loading = false;
+        inner.error.replace(Some("Flatpak worker stopped".into()));
+        notify(inner);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scope_change_during_in_flight_load_is_not_dropped() {
+        // Reproduces: user toggles to System while the initial User load is
+        // still running. Before the fix, `request()` saw `loading` already
+        // true and returned without remembering anything, so the scope
+        // change was lost: the next (and only) reply was the stale User
+        // load, which got applied, and nothing was ever sent for System.
+        let mut sched = LoadScheduler::default();
+        assert!(sched.request(), "first request should send immediately");
+        assert!(
+            !sched.request(),
+            "a request while loading must not send a second one"
+        );
+
+        // The in-flight reply answers the *old* scope (User), which no
+        // longer matches the current scope (System) by the time it
+        // arrives.
+        let action = sched.reply(false);
+        assert!(
+            !action.apply,
+            "a reply for a scope we've since moved away from must not be applied"
+        );
+        assert!(
+            action.resend,
+            "the dropped scope-change request must be resent once the in-flight reply lands"
+        );
+    }
+
+    #[test]
+    fn reload_requested_during_in_flight_load_is_resent_after_reply() {
+        let mut sched = LoadScheduler::default();
+        assert!(sched.request());
+        assert!(!sched.request(), "reload while loading must be queued");
+
+        // This reply matches the current scope (no scope change happened,
+        // just a reload request arrived mid-flight), but the queued reload
+        // still needs to be resent so the reload isn't silently dropped.
+        let action = sched.reply(true);
+        assert!(action.apply);
+        assert!(action.resend);
+    }
+
+    #[test]
+    fn reply_matching_current_scope_with_no_pending_request_is_applied_and_quiescent() {
+        let mut sched = LoadScheduler::default();
+        assert!(sched.request());
+        let action = sched.reply(true);
+        assert!(action.apply);
+        assert!(!action.resend, "no request should be in flight anymore");
+        assert!(sched.request(), "scheduler must be ready to send again");
+    }
 
     #[test]
     fn formatted_sizes_empty_versions_and_malformed_rows() {
