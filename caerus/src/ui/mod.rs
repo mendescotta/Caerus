@@ -1,4 +1,8 @@
 pub mod alternatives_dialog;
+// allow(dead_code): not wired into workflows.rs until Task 7; remove once it is.
+#[cfg(feature = "appimage")]
+#[allow(dead_code)]
+pub mod appimage_page;
 pub mod apply_confirm;
 pub mod apply_dialog;
 pub mod custom_filters_dialog;
