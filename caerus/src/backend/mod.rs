@@ -36,3 +36,7 @@ pub mod flatpak_session;
 #[cfg(not(feature = "flatpak"))]
 #[path = "flatpak_session_stub.rs"]
 pub mod flatpak_session;
+
+#[cfg(feature = "appimage")]
+#[allow(dead_code)]
+pub mod appimage_desktop;
