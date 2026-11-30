@@ -33,7 +33,7 @@ jobs:
             args: --workspace --features caerus/adwaita
           - name: apk + adwaita
             image: ghcr.io/void-linux/void-glibc-full:latest
-            args: -p caerus --no-default-features --features apk,adwaita
+            args: -p caerus --no-default-features --features apk,flatpak,appimage,adwaita
     steps:
       - name: Install build dependencies
         run: |

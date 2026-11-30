@@ -1,0 +1,20 @@
+//! Stand-in for `ui::appimage_page` when the `appimage` feature is off.
+//! Mirrors `flatpak_page_stub.rs`.
+use crate::backend::appimage::AppImageStore;
+use gtk::prelude::*;
+
+pub struct AppImagePage {
+    widget: gtk::Box,
+}
+
+impl AppImagePage {
+    pub fn new(_store: AppImageStore) -> Self {
+        Self {
+            widget: gtk::Box::new(gtk::Orientation::Vertical, 0),
+        }
+    }
+
+    pub fn widget(&self) -> &gtk::Widget {
+        self.widget.upcast_ref()
+    }
+}

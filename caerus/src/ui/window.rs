@@ -443,11 +443,13 @@ fn build_window_state(
     let flatpak_store = crate::backend::flatpak::flatpak_available()
         .then(|| crate::backend::flatpak::FlatpakStore::new(geometry.flatpak_scope));
     let flatpak_scope = Rc::new(Cell::new(geometry.flatpak_scope));
+    let appimage_store = crate::backend::appimage::AppImageStore::new();
     let workflows = crate::ui::workflows::Workflows::new(
         &packages_page,
         flatpak_store,
         session_dyn.clone(),
         flatpak_scope.clone(),
+        appimage_store,
     );
     let detail_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let details_back = gtk::Button::with_label("Back to packages");
