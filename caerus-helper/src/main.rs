@@ -147,7 +147,7 @@ fn argv_for_flatpak<'a>(verb: &str, rest: &'a str) -> Option<Vec<&'a str>> {
     if matches!(
         verb,
         "FLATPAK_INSTALL" | "FLATPAK_UPDATE" | "FLATPAK_REMOVE"
-    ) && !valid_flatpak_name(rest)
+    ) && !valid_flatpak_ref(rest)
     {
         return None;
     }
@@ -181,7 +181,7 @@ fn argv_for_flatpak<'a>(verb: &str, rest: &'a str) -> Option<Vec<&'a str>> {
         ],
         "FLATPAK_REMOTE_ADD" => {
             let (name, url) = rest.split_once(' ')?;
-            if !valid_flatpak_name(name) || !valid_repo_url(url) {
+            if !valid_flatpak_remote_name(name) || !valid_repo_url(url) {
                 return None;
             }
             vec![
@@ -195,7 +195,7 @@ fn argv_for_flatpak<'a>(verb: &str, rest: &'a str) -> Option<Vec<&'a str>> {
             ]
         }
         "FLATPAK_REMOTE_REMOVE" => {
-            if !valid_flatpak_name(rest) {
+            if !valid_flatpak_remote_name(rest) {
                 return None;
             }
             vec!["flatpak", "remote-delete", "--system", "--", rest]
@@ -204,11 +204,35 @@ fn argv_for_flatpak<'a>(verb: &str, rest: &'a str) -> Option<Vec<&'a str>> {
     })
 }
 
-/// A remote name or app ref/id: no leading `-` (so flatpak never reads it
-/// as an option) and no whitespace. Control characters are already
-/// rejected for every line in `main`'s read loop.
-fn valid_flatpak_name(value: &str) -> bool {
-    !value.is_empty() && !value.starts_with('-') && !value.contains(char::is_whitespace)
+/// A Flatpak application ref or ID: starts with an ASCII alphanumeric, and
+/// otherwise restricted to ASCII alphanumerics plus `._-/`, so it can never
+/// contain a URL scheme (no `:`), a leading `-` (so flatpak never reads it
+/// as an option), or whitespace. Control characters are already rejected
+/// for every line in `main`'s read loop.
+///
+/// This also rules out the arguments `flatpak install` sniffs by content
+/// rather than by `--` position: a path ending in `.flatpak` (bundle), a
+/// URL ending in `.flatpakref`, or an `oci:`/`oci-archive:`/`docker://`
+/// reference — all of which the charset above already excludes via `:`,
+/// but the suffix checks are kept as a defence-in-depth belt-and-suspenders.
+/// Valid: `org.example.App`, `app/org.example.App/x86_64/stable`.
+fn valid_flatpak_ref(value: &str) -> bool {
+    value.len() <= 255
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+        && !value.ends_with(".flatpak")
+        && !value.ends_with(".flatpakref")
+}
+
+/// A Flatpak remote name: a `valid_flatpak_ref` with no path separator,
+/// since remote names are never hierarchical.
+fn valid_flatpak_remote_name(value: &str) -> bool {
+    valid_flatpak_ref(value) && !value.contains('/')
 }
 
 fn handle_flatpak(verb: &str, rest: &str) -> bool {
@@ -1304,6 +1328,29 @@ mod tests {
         assert!(!valid_apk_package_name("../payload"));
         assert!(!valid_apk_package_name("/tmp/payload.apk"));
         assert!(!valid_apk_package_name("payload.apk"));
+    }
+
+    #[test]
+    fn flatpak_refs_reject_bundles_and_url_schemes() {
+        assert!(valid_flatpak_ref("org.example.App"));
+        assert!(valid_flatpak_ref("app/org.example.App/x86_64/stable"));
+        assert!(!valid_flatpak_ref("/tmp/x.flatpak"));
+        assert!(!valid_flatpak_ref("x.flatpakref"));
+        assert!(!valid_flatpak_ref("https://host/x.flatpakref"));
+        assert!(!valid_flatpak_ref("docker://x"));
+        assert!(!valid_flatpak_ref("oci:x"));
+        assert!(!valid_flatpak_ref("oci-archive:x"));
+        assert!(!valid_flatpak_ref("-x"));
+        assert!(!valid_flatpak_ref(""));
+        assert!(!valid_flatpak_ref("../payload"));
+    }
+
+    #[test]
+    fn flatpak_remote_names_reject_path_separators() {
+        assert!(valid_flatpak_remote_name("flathub"));
+        assert!(!valid_flatpak_remote_name("app/org.example.App"));
+        assert!(!valid_flatpak_remote_name("docker://x"));
+        assert!(!valid_flatpak_remote_name("-x"));
     }
 
     #[test]
