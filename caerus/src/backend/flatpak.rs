@@ -336,6 +336,12 @@ impl FlatpakStore {
         if self.inner.scheduler.borrow_mut().request() {
             send_load_request(&self.inner);
         }
+        // `request()` always leaves `loading` true (either this call just
+        // started it, or it was already true and the request is queued as
+        // `dirty`), so observers must be told now: otherwise a scope switch
+        // or reload leaves the previous scope's list on screen, actionable,
+        // until the reply for the new load arrives.
+        notify(&self.inner);
     }
 
     /// Whether a load is currently running. The UI uses this, together with
@@ -355,6 +361,30 @@ impl FlatpakStore {
     /// `error()`, or the list's contents may all have just changed).
     pub fn connect_update(&self, f: impl Fn() + 'static) {
         self.inner.on_update.borrow_mut().push(Box::new(f));
+    }
+
+    /// A non-owning handle. Observers (page-level signal closures) must hold
+    /// this, not a `FlatpakStore` clone: `Inner` already owns the worker
+    /// channel and the polling source, and it also owns `list` and
+    /// `on_update`, the very places those closures get attached to. A
+    /// closure that captured a strong `FlatpakStore` there would keep
+    /// `Inner` alive through itself, forming a cycle neither side can break,
+    /// so the worker thread and polling source would outlive the page.
+    pub fn downgrade(&self) -> WeakFlatpakStore {
+        WeakFlatpakStore {
+            inner: Rc::downgrade(&self.inner),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct WeakFlatpakStore {
+    inner: std::rc::Weak<Inner>,
+}
+
+impl WeakFlatpakStore {
+    pub fn upgrade(&self) -> Option<FlatpakStore> {
+        self.inner.upgrade().map(|inner| FlatpakStore { inner })
     }
 }
 

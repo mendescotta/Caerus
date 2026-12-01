@@ -123,6 +123,11 @@ struct Inner {
     scope: Rc<Cell<FlatpakScope>>,
     remotes_list: gtk::ListBox,
     on_changed: Box<dyn Fn()>,
+    /// Bumped on every `refresh()` call. A reply is only rendered if this
+    /// still matches the value it was issued with — the scope check alone
+    /// doesn't catch a User->System->User sequence where an older User
+    /// reply lands after a newer User reply already rendered.
+    refresh_seq: Cell<u64>,
 }
 
 fn current_session(inner: &Inner) -> Rc<dyn Session> {
@@ -140,6 +145,12 @@ fn current_session(inner: &Inner) -> Rc<dyn Session> {
 /// wrong scope.
 fn refresh(inner: &Rc<Inner>, add_flathub: &gtk::Button) {
     let requested_scope = inner.scope.get();
+    let seq = inner.refresh_seq.get() + 1;
+    inner.refresh_seq.set(seq);
+    // Clear rows and hide "Add Flathub" immediately so a remove/add click
+    // can't reach the previous scope's remotes (or a remote of the same
+    // name in the new scope) while this query is still in flight.
+    render_loading(inner, add_flathub);
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(list_remotes(requested_scope));
@@ -148,7 +159,7 @@ fn refresh(inner: &Rc<Inner>, add_flathub: &gtk::Button) {
     let add_flathub = add_flathub.clone();
     glib::source::timeout_add_local(Duration::from_millis(30), move || match rx.try_recv() {
         Ok(result) => {
-            if inner.scope.get() == requested_scope {
+            if inner.scope.get() == requested_scope && inner.refresh_seq.get() == seq {
                 match result {
                     Ok(remotes) => render_remotes(&inner, &add_flathub, remotes),
                     Err(error) => render_error(&inner, &add_flathub, &error),
@@ -158,12 +169,30 @@ fn refresh(inner: &Rc<Inner>, add_flathub: &gtk::Button) {
         }
         Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
         Err(mpsc::TryRecvError::Disconnected) => {
-            if inner.scope.get() == requested_scope {
+            if inner.scope.get() == requested_scope && inner.refresh_seq.get() == seq {
                 render_error(&inner, &add_flathub, "Flatpak remotes query did not finish");
             }
             glib::ControlFlow::Break
         }
     });
+}
+
+/// Replaces the remote list with a placeholder while a query is in flight.
+/// Used instead of leaving the previous scope's rows clickable.
+fn render_loading(inner: &Rc<Inner>, add_flathub: &gtk::Button) {
+    while let Some(child) = inner.remotes_list.first_child() {
+        inner.remotes_list.remove(&child);
+    }
+    add_flathub.set_visible(false);
+
+    let label = gtk::Label::new(Some("Loading remotes…"));
+    label.set_margin_top(8);
+    label.set_margin_bottom(8);
+    let row = gtk::ListBoxRow::new();
+    row.set_selectable(false);
+    row.set_activatable(false);
+    row.set_child(Some(&label));
+    inner.remotes_list.append(&row);
 }
 
 /// Replaces the remote list with an explanation and a Retry action. Used
@@ -307,6 +336,7 @@ pub fn show(
         scope: scope.clone(),
         remotes_list,
         on_changed: Box::new(on_changed),
+        refresh_seq: Cell::new(0),
     });
 
     let toggle_row = {

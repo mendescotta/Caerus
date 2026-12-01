@@ -357,19 +357,31 @@ impl FlatpakPage {
         {
             let result_stack = result_stack.clone();
             let error_label = error_label.clone();
-            let store = store.clone();
+            // Weak: `list` lives inside the store's `Inner`, so a strong
+            // store capture in a closure attached to `list` itself would
+            // keep `Inner` alive through this signal handler forever.
+            let store_weak = store.downgrade();
             let list_for_closure = list.clone();
             list.connect_items_changed(move |_, _, _, _| {
+                let Some(store) = store_weak.upgrade() else {
+                    return;
+                };
                 refresh_result_page(&result_stack, &error_label, &store, &list_for_closure);
             });
         }
         {
             let result_stack = result_stack.clone();
             let error_label = error_label.clone();
-            let store_for_closure = store.clone();
+            // Weak for the same reason: this closure is stored in
+            // `Inner.on_update`, so a strong store capture here would be
+            // `Inner` keeping itself alive.
+            let store_weak = store.downgrade();
             let list = list.clone();
             store.connect_update(move || {
-                refresh_result_page(&result_stack, &error_label, &store_for_closure, &list);
+                let Some(store) = store_weak.upgrade() else {
+                    return;
+                };
+                refresh_result_page(&result_stack, &error_label, &store, &list);
             });
         }
 
