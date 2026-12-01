@@ -6,7 +6,7 @@
 use crate::backend::appimage_desktop::{
     parse_desktop_entry, write_desktop_entry, DesktopEntryFields,
 };
-use crate::backend::appimage_elf::read_upd_info;
+use crate::backend::appimage_elf::read_upd_info_from_path;
 use crate::backend::appimage_update_source::{embedded_info_to_source, format_update_source};
 use gio::prelude::*;
 use glib::subclass::prelude::*;
@@ -125,14 +125,20 @@ fn vendor_key(contents: &str, key: &str) -> Option<String> {
 /// against every id already in use — both the destination AppImage file
 /// name and the desktop file name are derived from this id, so a unique id
 /// guarantees integrating a second, differently-sourced AppImage never
-/// overwrites a first one that happens to share a file name.
-fn allocate_id(file_name: &str) -> String {
+/// overwrites a first one that happens to share a file name. Checks both
+/// names an id produces: a leftover `<id>.<extension>` with no matching
+/// `.desktop` entry (from an interrupted previous integration, say) must
+/// still block reuse of that id, or it would be silently overwritten.
+fn allocate_id(file_name: &str, extension: &str) -> String {
     let base = sanitize_id(file_name);
     let mut candidate = base.clone();
     let mut n = 2;
     while applications_dir()
         .join(format!("{candidate}.desktop"))
         .exists()
+        || home_applications_dir()
+            .join(format!("{candidate}.{extension}"))
+            .exists()
     {
         candidate = format!("{base}-{n}");
         n += 1;
@@ -229,7 +235,12 @@ pub fn integrate(source_path: &Path) -> Result<AppImageApp, String> {
     };
     let parsed = parse_desktop_entry(&desktop_contents);
 
-    let id = allocate_id(&file_name);
+    let extension = Path::new(&file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("AppImage")
+        .to_string();
+    let id = allocate_id(&file_name, &extension);
     let name = parsed.name.clone().unwrap_or_else(|| id.clone());
 
     let icon = parsed
@@ -246,22 +257,11 @@ pub fn integrate(source_path: &Path) -> Result<AppImageApp, String> {
         None
     };
 
-    let update_source = std::fs::read(source_path)
-        .ok()
-        .and_then(|bytes| read_upd_info(&bytes))
+    let update_source = read_upd_info_from_path(source_path)
         .map(|raw| format_update_source(&embedded_info_to_source(&raw)))
         .unwrap_or_default();
 
-    let extension = Path::new(&file_name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("AppImage");
     let appimage_dest = home_applications_dir().join(format!("{id}.{extension}"));
-    std::fs::create_dir_all(home_applications_dir())
-        .map_err(|e| format!("could not create ~/Applications: {e}"))?;
-    move_file(source_path, &appimage_dest)
-        .map_err(|e| format!("could not move the AppImage into ~/Applications: {e}"))?;
-
     let exec = format!("\"{}\" %U", appimage_dest.display());
     let appimage_path_str = appimage_dest.to_string_lossy().into_owned();
     let desktop_contents_out = write_desktop_entry(&DesktopEntryFields {
@@ -274,10 +274,41 @@ pub fn integrate(source_path: &Path) -> Result<AppImageApp, String> {
         update_source: &update_source,
         version: "",
     });
-    let desktop_dest = applications_dir().join(format!("{id}.desktop"));
+
+    // Write the desktop entry to a temp name and move the AppImage before
+    // putting the entry at its real name — `list_integrated` only finds
+    // apps through a `.desktop` file, so until that final rename, a
+    // failure here leaves nothing for the UI to see (and nothing to clean
+    // up next time) rather than a moved AppImage with no way to remove it.
     std::fs::create_dir_all(applications_dir())
-        .and_then(|()| std::fs::write(&desktop_dest, desktop_contents_out))
+        .map_err(|e| format!("could not create the applications directory: {e}"))?;
+    let desktop_dest = applications_dir().join(format!("{id}.desktop"));
+    let desktop_tmp = applications_dir().join(format!("{id}.desktop.tmp"));
+    std::fs::write(&desktop_tmp, &desktop_contents_out)
         .map_err(|e| format!("could not write the desktop entry: {e}"))?;
+
+    let cleanup_on_failure = || {
+        let _ = std::fs::remove_file(&desktop_tmp);
+        if let Some(icon_dest) = &icon_path {
+            let _ = std::fs::remove_file(icon_dest);
+        }
+    };
+
+    if let Err(e) = std::fs::create_dir_all(home_applications_dir()) {
+        cleanup_on_failure();
+        return Err(format!("could not create ~/Applications: {e}"));
+    }
+    if let Err(e) = move_file(source_path, &appimage_dest) {
+        cleanup_on_failure();
+        return Err(format!(
+            "could not move the AppImage into ~/Applications: {e}"
+        ));
+    }
+    if let Err(e) = std::fs::rename(&desktop_tmp, &desktop_dest) {
+        cleanup_on_failure();
+        let _ = std::fs::remove_file(&appimage_dest);
+        return Err(format!("could not finalize the desktop entry: {e}"));
+    }
 
     Ok(AppImageApp {
         desktop_path: desktop_dest,
@@ -692,6 +723,20 @@ mod tests {
         )
         .unwrap();
 
+        // SAFETY: geteuid has no preconditions and only reads the process
+        // credentials.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root bypasses the directory's write-permission check, so the
+            // delete (or `gio trash`'s rename) succeeds anyway and the
+            // injected failure this test relies on never happens — this CI
+            // job's container runs as root. There's no portable way to make
+            // a file undeletable by root without a capability this
+            // container doesn't grant (e.g. CAP_LINUX_IMMUTABLE for
+            // `chattr +i`), so the only thing left to check here is that the
+            // list still reflects the removal.
+            assert_eq!(store.list().n_items(), 0);
+            return;
+        }
         assert!(result.is_err(), "removal of the AppImage file must fail");
         assert_eq!(
             store.list().n_items(),

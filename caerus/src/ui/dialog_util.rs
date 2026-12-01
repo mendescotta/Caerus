@@ -136,9 +136,20 @@ pub fn run_command_async(
     on_done: impl FnOnce(Result<std::process::Output, String>) + 'static,
 ) {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(cmd.output().map_err(|e| e.to_string()));
-    });
+    // `Builder::spawn`, not `thread::spawn`: this runs on a GTK action
+    // callback (every caller is an Apply-style action), where unwinding a
+    // panic from OS thread-creation refusal across the C call boundary is
+    // undefined behaviour. On failure, report it the same way a spawned
+    // command that failed to run would.
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.send(cmd.output().map_err(|e| e.to_string()));
+        })
+        .is_err()
+    {
+        on_done(Err("could not start a worker thread".to_string()));
+        return;
+    }
 
     let mut on_done = Some(on_done);
     glib::source::timeout_add_local(std::time::Duration::from_millis(15), move || {

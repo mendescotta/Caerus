@@ -8,13 +8,19 @@ pub enum UpdateSource {
     GitHub {
         owner: String,
         repo: String,
+        /// The release tag this AppImage pins to, or `"latest"` when it
+        /// isn't pinned. Many AppImages embed a fixed tag such as
+        /// `continuous`, which GitHub's `/releases/latest` endpoint — which
+        /// excludes pre-releases — would never return; those must be
+        /// queried through `/releases/tags/{tag}` instead.
+        tag: String,
         asset_glob: String,
     },
 }
 
 /// Parses the `X-Caerus-UpdateSource` string format: empty -> `None`;
-/// `embedded:<rest>` -> `Embedded(rest)`; `github:<owner>/<repo>:<glob>` ->
-/// `GitHub{..}`. Anything else unparsable also becomes `None`.
+/// `embedded:<rest>` -> `Embedded(rest)`; `github:<owner>/<repo>@<tag>:<glob>`
+/// -> `GitHub{..}`. Anything else unparsable also becomes `None`.
 pub fn parse_update_source(stored: &str) -> UpdateSource {
     if stored.is_empty() {
         return UpdateSource::None;
@@ -23,11 +29,15 @@ pub fn parse_update_source(stored: &str) -> UpdateSource {
         return UpdateSource::Embedded(rest.to_string());
     }
     if let Some(rest) = stored.strip_prefix("github:") {
-        if let Some((owner_repo, asset_glob)) = rest.split_once(':') {
+        if let Some((owner_repo_tag, asset_glob)) = rest.split_once(':') {
+            let (owner_repo, tag) = owner_repo_tag
+                .split_once('@')
+                .map_or((owner_repo_tag, "latest"), |(or, t)| (or, t));
             if let Some((owner, repo)) = owner_repo.split_once('/') {
                 return UpdateSource::GitHub {
                     owner: owner.to_string(),
                     repo: repo.to_string(),
+                    tag: tag.to_string(),
                     asset_glob: asset_glob.to_string(),
                 };
             }
@@ -44,13 +54,14 @@ pub fn format_update_source(source: &UpdateSource) -> String {
         UpdateSource::GitHub {
             owner,
             repo,
+            tag,
             asset_glob,
-        } => format!("github:{owner}/{repo}:{asset_glob}"),
+        } => format!("github:{owner}/{repo}@{tag}:{asset_glob}"),
     }
 }
 
 /// Interprets an `.upd_info` string. A `gh-releases-zsync|owner|repo|tag|pattern`
-/// value becomes `GitHub { owner, repo, asset_glob: pattern }` with a
+/// value becomes `GitHub { owner, repo, tag, asset_glob: pattern }` with a
 /// trailing `.zsync` stripped from `pattern` (that pattern matches the
 /// `.zsync` sibling filename, not the release asset directly). Anything
 /// else — including a bare `zsync|<url>` string and any other transport —
@@ -58,11 +69,12 @@ pub fn format_update_source(source: &UpdateSource) -> String {
 pub fn embedded_info_to_source(raw: &str) -> UpdateSource {
     if let Some(rest) = raw.strip_prefix("gh-releases-zsync|") {
         let parts: Vec<&str> = rest.split('|').collect();
-        if let [owner, repo, _tag, pattern] = parts[..] {
+        if let [owner, repo, tag, pattern] = parts[..] {
             let asset_glob = pattern.strip_suffix(".zsync").unwrap_or(pattern);
             return UpdateSource::GitHub {
                 owner: owner.to_string(),
                 repo: repo.to_string(),
+                tag: tag.to_string(),
                 asset_glob: asset_glob.to_string(),
             };
         }
@@ -125,23 +137,37 @@ mod tests {
         let s = UpdateSource::GitHub {
             owner: "me".into(),
             repo: "repo".into(),
+            tag: "latest".into(),
             asset_glob: "App-*.AppImage".into(),
         };
-        assert_eq!(format_update_source(&s), "github:me/repo:App-*.AppImage");
+        assert_eq!(
+            format_update_source(&s),
+            "github:me/repo@latest:App-*.AppImage"
+        );
         assert!(matches!(
-            parse_update_source("github:me/repo:App-*.AppImage"),
-            UpdateSource::GitHub { ref owner, ref repo, ref asset_glob }
-                if owner == "me" && repo == "repo" && asset_glob == "App-*.AppImage"
+            parse_update_source("github:me/repo@latest:App-*.AppImage"),
+            UpdateSource::GitHub { ref owner, ref repo, ref tag, ref asset_glob }
+                if owner == "me" && repo == "repo" && tag == "latest" && asset_glob == "App-*.AppImage"
         ));
     }
 
     #[test]
-    fn gh_releases_zsync_strips_zsync_suffix_from_pattern() {
+    fn parse_update_source_defaults_to_latest_tag_without_an_at_sign() {
+        assert!(matches!(
+            parse_update_source("github:me/repo:App-*.AppImage"),
+            UpdateSource::GitHub { ref tag, .. } if tag == "latest"
+        ));
+    }
+
+    #[test]
+    fn gh_releases_zsync_keeps_the_pinned_tag_and_strips_zsync_suffix_from_pattern() {
         let source =
-            embedded_info_to_source("gh-releases-zsync|me|repo|latest|App-*.AppImage.zsync");
-        assert!(
-            matches!(source, UpdateSource::GitHub { ref asset_glob, .. } if asset_glob == "App-*.AppImage")
-        );
+            embedded_info_to_source("gh-releases-zsync|me|repo|continuous|App-*.AppImage.zsync");
+        assert!(matches!(
+            source,
+            UpdateSource::GitHub { ref tag, ref asset_glob, .. }
+                if tag == "continuous" && asset_glob == "App-*.AppImage"
+        ));
     }
 
     #[test]

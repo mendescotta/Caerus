@@ -234,7 +234,24 @@ impl FlatpakPage {
             retry.connect_clicked(move |_| store.load_async());
         }
 
-        let selection = gtk::NoSelection::new(Some(store.list()));
+        let name_filter = gtk::CustomFilter::new({
+            let search = search.clone();
+            move |obj| {
+                let needle = search.text();
+                needle.is_empty()
+                    || app_of(obj)
+                        .name
+                        .to_lowercase()
+                        .contains(&needle.to_lowercase())
+            }
+        });
+        let filtered_list =
+            gtk::FilterListModel::new(Some(store.list()), Some(name_filter.clone()));
+        search.connect_search_changed(move |_| {
+            name_filter.changed(gtk::FilterChange::Different);
+        });
+
+        let selection = gtk::NoSelection::new(Some(filtered_list));
         let column_view = gtk::ColumnView::new(Some(selection));
         column_view.append_column(&make_col("Name", |item| {
             let app = app_of(&item.item().unwrap());
@@ -355,30 +372,47 @@ impl FlatpakPage {
 
         refresh_result_page(&result_stack, &error_label, &store, &list);
         {
-            let result_stack = result_stack.clone();
-            let error_label = error_label.clone();
-            // Weak: `list` lives inside the store's `Inner`, so a strong
-            // store capture in a closure attached to `list` itself would
-            // keep `Inner` alive through this signal handler forever.
+            // Weak store *and* weak widgets: `list` lives inside the
+            // store's `Inner`, so a strong store capture in a closure
+            // attached to `list` itself would keep `Inner` alive through
+            // this signal handler forever. Weakening only the store isn't
+            // enough by itself, though — `result_stack` contains the Retry
+            // button, whose own click handler captures a strong
+            // `FlatpakStore`, and `result_stack` contains the row actions'
+            // factories, which do too. A strong `result_stack` capture
+            // here would therefore keep `Inner` alive through *that* path
+            // instead, so both sides of this closure must be weak.
+            let result_stack_weak = result_stack.downgrade();
+            let error_label_weak = error_label.downgrade();
             let store_weak = store.downgrade();
             let list_for_closure = list.clone();
             list.connect_items_changed(move |_, _, _, _| {
-                let Some(store) = store_weak.upgrade() else {
+                let (Some(result_stack), Some(error_label), Some(store)) = (
+                    result_stack_weak.upgrade(),
+                    error_label_weak.upgrade(),
+                    store_weak.upgrade(),
+                ) else {
                     return;
                 };
                 refresh_result_page(&result_stack, &error_label, &store, &list_for_closure);
             });
         }
         {
-            let result_stack = result_stack.clone();
-            let error_label = error_label.clone();
             // Weak for the same reason: this closure is stored in
-            // `Inner.on_update`, so a strong store capture here would be
-            // `Inner` keeping itself alive.
+            // `Inner.on_update`, so a strong capture of the store or of
+            // `result_stack`/`error_label` here would be `Inner` keeping
+            // itself alive, either directly or via the Retry button/row
+            // actions reachable from `result_stack`.
+            let result_stack_weak = result_stack.downgrade();
+            let error_label_weak = error_label.downgrade();
             let store_weak = store.downgrade();
             let list = list.clone();
             store.connect_update(move || {
-                let Some(store) = store_weak.upgrade() else {
+                let (Some(result_stack), Some(error_label), Some(store)) = (
+                    result_stack_weak.upgrade(),
+                    error_label_weak.upgrade(),
+                    store_weak.upgrade(),
+                ) else {
                     return;
                 };
                 refresh_result_page(&result_stack, &error_label, &store, &list);

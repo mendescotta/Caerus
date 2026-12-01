@@ -158,16 +158,37 @@ impl AppImagePage {
 
                 let store = store.clone();
                 let error_label = error_label.clone();
+                let button = button.clone();
                 dialog.open(parent.as_ref(), gio::Cancellable::NONE, move |result| {
                     let Ok(file) = result else { return };
                     let Some(path) = file.path() else { return };
-                    match store.integrate_and_reload(&path) {
-                        Ok(()) => error_label.set_visible(false),
-                        Err(e) => {
-                            error_label.set_text(&e);
-                            error_label.set_visible(true);
-                        }
-                    }
+                    // `integrate` runs the AppImage's own
+                    // `--appimage-extract` (unpacking the whole squashfs)
+                    // and may copy the file across filesystems — on the
+                    // GTK main thread, a 100+ MB AppImage freezes the
+                    // window for seconds. Only the plain-data result
+                    // crosses back; `store.reload()` (GObject list splice)
+                    // stays on the main thread, same as Check/Apply below.
+                    button.set_sensitive(false);
+                    let store_for_done = store.clone();
+                    let error_label_for_done = error_label.clone();
+                    let button_for_done = button.clone();
+                    run_async(
+                        move || crate::backend::appimage::integrate(&path),
+                        move |result| {
+                            button_for_done.set_sensitive(true);
+                            match result {
+                                Ok(_) => {
+                                    error_label_for_done.set_visible(false);
+                                    store_for_done.reload();
+                                }
+                                Err(e) => {
+                                    error_label_for_done.set_text(&e);
+                                    error_label_for_done.set_visible(true);
+                                }
+                            }
+                        },
+                    );
                 });
             });
         }
@@ -205,6 +226,7 @@ impl AppImagePage {
         }));
         {
             let store = store.clone();
+            let error_label = error_label.clone();
             let factory = gtk::SignalListItemFactory::new();
             factory.connect_setup(move |_, item| {
                 let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
@@ -273,6 +295,12 @@ impl AppImagePage {
                             let show_apply =
                                 is_github && matches!(result, UpdateCheck::Available { .. });
                             apply_for_done.set_visible(show_apply);
+                            // SAFETY: every reader/writer of the
+                            // "pending-check" key on this row uses the
+                            // same type, `(PathBuf, UpdateCheck)` — here,
+                            // `apply_btn`'s handler below, and
+                            // `connect_bind`'s clear on rebind. No other
+                            // key collides with this name on this widget.
                             unsafe {
                                 row_for_done.set_data("pending-check", (desktop_path, result));
                             }
@@ -283,7 +311,7 @@ impl AppImagePage {
                 let li = item.clone();
                 let row_for_apply = row.clone();
                 let store_for_apply = store.clone();
-                let status_for_apply = status.clone();
+                let error_label_for_apply = error_label.clone();
                 apply_btn.connect_clicked(move |button| {
                     let Some(app) = li.item().map(|o| app_of(&o)) else {
                         return;
@@ -294,10 +322,17 @@ impl AppImagePage {
                     ) {
                         return;
                     }
+                    // SAFETY: matches the type Check's handler above
+                    // stores under this same key on this same row; see
+                    // its comment.
                     let pending = unsafe {
                         row_for_apply.data::<(std::path::PathBuf, UpdateCheck)>("pending-check")
                     };
                     let Some(pending) = pending else { return };
+                    // SAFETY: `data()` just returned this pointer as
+                    // still valid for the row's `(PathBuf, UpdateCheck)`,
+                    // and nothing else writes to this row between that
+                    // call and this read.
                     let (owner_desktop_path, check) = unsafe { pending.as_ref() }.clone();
                     // The pending result must belong to the app currently
                     // bound to this row — a row recycled for a different
@@ -311,39 +346,65 @@ impl AppImagePage {
                     };
                     button.set_sensitive(false);
                     let button = button.clone();
-                    let status_for_done = status_for_apply.clone();
                     let store_for_done = store_for_apply.clone();
+                    let error_label_for_done = error_label_for_apply.clone();
                     run_async(
                         move || apply_update(&app, &download_url, &tag),
                         move |result| {
                             button.set_sensitive(true);
+                            // `store_for_done.reload()` always rebinds
+                            // every row — including this one, via
+                            // `connect_bind` below, which clears its
+                            // `status` label right back — and a
+                            // successful apply gives this app a new
+                            // desktop_path (a fresh integration slot), so
+                            // no row-local identity survives either
+                            // outcome to report through. Report on the
+                            // page-level `error_label` instead, which
+                            // isn't rebound.
                             match result {
-                                Ok(_) => {
-                                    status_for_done.set_text("Updated");
-                                    button.set_visible(false);
-                                    store_for_done.reload();
+                                Ok(_) => error_label_for_done.set_visible(false),
+                                Err(message) => {
+                                    error_label_for_done.set_text(&message);
+                                    error_label_for_done.set_visible(true);
                                 }
-                                Err(message) => status_for_done.set_text(&message),
                             }
+                            store_for_done.reload();
                         },
                     );
                 });
 
                 let li = item.clone();
                 let store_for_remove = store.clone();
-                let status_for_remove = status.clone();
+                let error_label_for_remove = error_label.clone();
                 remove_btn.connect_clicked(move |button| {
                     let Some(app) = li.item().map(|o| app_of(&o)) else {
                         return;
                     };
                     let parent = button.root().and_downcast::<gtk::Window>();
                     let store = store_for_remove.clone();
-                    let status = status_for_remove.clone();
+                    let error_label = error_label_for_remove.clone();
                     let name = app.name.clone();
                     confirm_remove(parent.as_ref(), &name, move || {
-                        if let Err(message) = store.remove_and_reload(&app) {
-                            status.set_text(&message);
-                        }
+                        let store = store.clone();
+                        let error_label = error_label.clone();
+                        let app = app.clone();
+                        // `remove` (trashing the desktop entry, icon and
+                        // AppImage file) runs `gio trash` subprocesses —
+                        // off the main thread for the same reason Add is.
+                        run_async(
+                            move || crate::backend::appimage::remove(&app),
+                            move |result| {
+                                match result {
+                                    Ok(()) => error_label.set_visible(false),
+                                    Err(message) => {
+                                        error_label.set_text(&message);
+                                        error_label.set_visible(true);
+                                    }
+                                }
+                                store.reload();
+                            },
+                        );
                     });
                 });
             });
@@ -354,6 +415,10 @@ impl AppImagePage {
                 let Some(row) = item.child().and_downcast::<gtk::Box>() else {
                     return;
                 };
+                // SAFETY: same type/key as Check's and Apply's handlers
+                // above; this takes and drops any pending result so a
+                // rebind for a different app can never see Check's result
+                // for the previous one.
                 unsafe {
                     let _: Option<(std::path::PathBuf, UpdateCheck)> =
                         row.steal_data("pending-check");

@@ -20,7 +20,17 @@ pub fn parse_line(line: &str) -> Option<Event> {
         };
         let rest = rest.strip_prefix(' ')?;
         let reference = rest.split(" from ").next().unwrap_or(rest).trim();
-        let name = reference.split('/').next().unwrap_or("").trim();
+        // Flatpak prints the full ref, e.g. "app/org.example.App/x86_64/stable"
+        // or "runtime/org.example.Platform/x86_64/1.0" — the application/
+        // runtime id is the component after that kind prefix, not the
+        // prefix itself (every ref would otherwise report as "app").
+        let mut components = reference.split('/');
+        let first = components.next().unwrap_or("").trim();
+        let name = if first == "app" || first == "runtime" {
+            components.next().unwrap_or("").trim()
+        } else {
+            first
+        };
         if name.is_empty() {
             return None;
         }
@@ -44,6 +54,24 @@ mod tests {
     fn parse_line_recognizes_install_progress() {
         let line = "Installing org.example.App/x86_64/stable from flathub";
         assert!(matches!(parse_line(line), Some(Event::Package { .. })));
+    }
+
+    #[test]
+    fn parse_line_uses_the_id_after_the_app_kind_prefix() {
+        let line = "Installing app/org.example.App/x86_64/stable from flathub";
+        match parse_line(line) {
+            Some(Event::Package { name, .. }) => assert_eq!(name, "org.example.App"),
+            other => panic!("expected Package, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_line_uses_the_id_after_the_runtime_kind_prefix() {
+        let line = "Updating runtime/org.example.Platform/x86_64/1.0 from flathub";
+        match parse_line(line) {
+            Some(Event::Package { name, .. }) => assert_eq!(name, "org.example.Platform"),
+            other => panic!("expected Package, got {other:?}"),
+        }
     }
 
     #[test]

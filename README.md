@@ -69,14 +69,14 @@ Chimera Linux:
 
 ```sh
 apk add git rust cargo gtk4-devel glib-devel pkgconf polkit
-cargo build --release -p caerus -p caerus-helper --no-default-features --features caerus/apk
+cargo build --release -p caerus -p caerus-helper --no-default-features --features caerus/apk,caerus/flatpak,caerus/appimage
 ```
 
 Alpine Linux (3.23 or newer, which ship apk-tools 3):
 
 ```sh
 apk add git rust cargo build-base gtk4.0-dev glib-dev pkgconf polkit
-cargo build --release -p caerus -p caerus-helper --no-default-features --features caerus/apk
+cargo build --release -p caerus -p caerus-helper --no-default-features --features caerus/apk,caerus/flatpak,caerus/appimage
 ```
 
 `gtk4.0-dev` is in Alpine's `community` repository; enable it with

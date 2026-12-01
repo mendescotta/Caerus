@@ -1,14 +1,55 @@
 //! Reads the `.upd_info` ELF section AppImage tooling embeds in the
 //! AppImage's own binary to carry its update-information string.
+//!
+//! Reads only the ELF header, the section header table, `.shstrtab` and
+//! `.upd_info` itself — never the whole file, which for an AppImage is
+//! routinely hundreds of MB of squashfs payload this never needs to look
+//! at. `Source` abstracts over where those bytes come from: an in-memory
+//! slice (used by this module's own tests, which build small synthetic
+//! ELF files) or a `File` read with seeks (used by `read_upd_info_from_path`,
+//! the one real callers should use).
 
-fn read_uint(bytes: &[u8], offset: usize, size: usize, little_endian: bool) -> Option<u64> {
-    let slice = bytes.get(offset..)?.get(..size)?;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+trait Source {
+    /// Returns exactly `len` bytes starting at `offset`, or `None` if that
+    /// range doesn't fully exist (covers both a malformed/truncated file
+    /// and offset/len arithmetic that doesn't fit the source).
+    fn read_range(&mut self, offset: u64, len: u64) -> Option<Vec<u8>>;
+}
+
+impl Source for &[u8] {
+    fn read_range(&mut self, offset: u64, len: u64) -> Option<Vec<u8>> {
+        let offset = usize::try_from(offset).ok()?;
+        let len = usize::try_from(len).ok()?;
+        Some(self.get(offset..)?.get(..len)?.to_vec())
+    }
+}
+
+impl Source for File {
+    fn read_range(&mut self, offset: u64, len: u64) -> Option<Vec<u8>> {
+        self.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = vec![0u8; usize::try_from(len).ok()?];
+        self.read_exact(&mut buf).ok()?;
+        Some(buf)
+    }
+}
+
+fn read_uint(
+    source: &mut impl Source,
+    offset: u64,
+    size: usize,
+    little_endian: bool,
+) -> Option<u64> {
+    let slice = source.read_range(offset, size as u64)?;
     let mut buf = [0u8; 8];
     if little_endian {
-        buf[..size].copy_from_slice(slice);
+        buf[..size].copy_from_slice(&slice);
         Some(u64::from_le_bytes(buf))
     } else {
-        buf[8 - size..].copy_from_slice(slice);
+        buf[8 - size..].copy_from_slice(&slice);
         Some(u64::from_be_bytes(buf))
     }
 }
@@ -23,63 +64,78 @@ fn section_name(shstrtab: &[u8], name_idx: usize) -> Option<&str> {
 /// table and returns its content with trailing NUL bytes trimmed. `None`
 /// for anything that isn't a well-formed ELF, 32- or 64-bit, either
 /// endianness, or that has no such section.
-pub fn read_upd_info(bytes: &[u8]) -> Option<String> {
-    if bytes.len() < 20 || bytes[0..4] != [0x7f, b'E', b'L', b'F'] {
+pub fn read_upd_info(mut bytes: &[u8]) -> Option<String> {
+    read_upd_info_from(&mut bytes)
+}
+
+/// Same as `read_upd_info`, but reads only the bytes it needs from `path`
+/// instead of requiring the whole file already loaded into memory.
+pub fn read_upd_info_from_path(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    read_upd_info_from(&mut file)
+}
+
+fn read_upd_info_from(source: &mut impl Source) -> Option<String> {
+    let header = source.read_range(0, 20)?;
+    if header[0..4] != [0x7f, b'E', b'L', b'F'] {
         return None;
     }
-    let is_64 = match bytes[4] {
+    let is_64 = match header[4] {
         1 => false,
         2 => true,
         _ => return None,
     };
-    let little_endian = match bytes[5] {
+    let little_endian = match header[5] {
         1 => true,
         2 => false,
         _ => return None,
     };
     let word: usize = if is_64 { 8 } else { 4 };
 
-    let e_shoff = read_uint(bytes, 24 + 2 * word, word, little_endian)? as usize;
-    let base = 24 + 3 * word + 4;
+    let e_shoff = read_uint(source, (24 + 2 * word) as u64, word, little_endian)?;
+    let base = (24 + 3 * word + 4) as u64;
     // e_ehsize, e_phentsize, e_phnum each take 2 bytes before e_shentsize.
-    let e_shentsize = read_uint(bytes, base + 6, 2, little_endian)? as usize;
-    let e_shnum = read_uint(bytes, base + 8, 2, little_endian)? as usize;
-    let e_shstrndx = read_uint(bytes, base + 10, 2, little_endian)? as usize;
+    let e_shentsize = read_uint(source, base + 6, 2, little_endian)?;
+    let e_shnum = read_uint(source, base + 8, 2, little_endian)?;
+    let e_shstrndx = read_uint(source, base + 10, 2, little_endian)?;
 
-    let offset_rel = 8 + 2 * word;
-    let size_rel = 8 + 3 * word;
+    let offset_rel = (8 + 2 * word) as u64;
+    let size_rel = (8 + 3 * word) as u64;
 
     let shstrtab_entry_off = e_shstrndx.checked_mul(e_shentsize)?.checked_add(e_shoff)?;
     let shstrtab_offset = read_uint(
-        bytes,
+        source,
         shstrtab_entry_off.checked_add(offset_rel)?,
         word,
         little_endian,
     )?;
     let shstrtab_size = read_uint(
-        bytes,
+        source,
         shstrtab_entry_off.checked_add(size_rel)?,
         word,
         little_endian,
     )?;
-    let shstrtab = bytes
-        .get(shstrtab_offset as usize..)?
-        .get(..shstrtab_size as usize)?;
+    let shstrtab = source.read_range(shstrtab_offset, shstrtab_size)?;
 
     for i in 0..e_shnum {
         let entry_off = i.checked_mul(e_shentsize)?.checked_add(e_shoff)?;
-        let name_idx = read_uint(bytes, entry_off, 4, little_endian)? as usize;
-        if section_name(shstrtab, name_idx) != Some(".upd_info") {
+        let name_idx = read_uint(source, entry_off, 4, little_endian)? as usize;
+        if section_name(&shstrtab, name_idx) != Some(".upd_info") {
             continue;
         }
         let sec_offset = read_uint(
-            bytes,
+            source,
             entry_off.checked_add(offset_rel)?,
             word,
             little_endian,
         )?;
-        let sec_size = read_uint(bytes, entry_off.checked_add(size_rel)?, word, little_endian)?;
-        let data = bytes.get(sec_offset as usize..)?.get(..sec_size as usize)?;
+        let sec_size = read_uint(
+            source,
+            entry_off.checked_add(size_rel)?,
+            word,
+            little_endian,
+        )?;
+        let data = source.read_range(sec_offset, sec_size)?;
         let trimmed = &data[..data.iter().position(|&b| b == 0).unwrap_or(data.len())];
         return Some(String::from_utf8_lossy(trimmed).into_owned());
     }
@@ -184,6 +240,35 @@ mod tests {
             read_upd_info(&elf).unwrap(),
             "gh-releases-zsync|me|repo|latest|App-*.AppImage.zsync"
         );
+    }
+
+    #[test]
+    fn read_upd_info_from_path_matches_the_in_memory_reader() {
+        let elf = build_test_elf64_le(&[
+            (".text", b"\x90\x90"),
+            (
+                ".upd_info",
+                b"gh-releases-zsync|me|repo|latest|App-*.AppImage.zsync\0\0\0",
+            ),
+        ]);
+        let path = std::env::temp_dir().join(format!(
+            "caerus-appimage-elf-test-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, &elf).unwrap();
+        let result = read_upd_info_from_path(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            result.unwrap(),
+            "gh-releases-zsync|me|repo|latest|App-*.AppImage.zsync"
+        );
+    }
+
+    #[test]
+    fn read_upd_info_from_path_returns_none_for_a_missing_file() {
+        let path = std::env::temp_dir().join("caerus-appimage-elf-test-does-not-exist.bin");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read_upd_info_from_path(&path), None);
     }
 
     #[test]

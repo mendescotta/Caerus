@@ -260,29 +260,61 @@ impl Transaction {
             return false;
         };
 
+        // `Builder::spawn`, not `thread::spawn`, throughout: `spawn_helper`
+        // runs on a GTK action callback (starting a transaction), where a
+        // panic from OS thread-creation refusal would unwind across the C
+        // call boundary. Each failure here is handled the same way a
+        // failure to spawn the helper process itself is, just above.
         let (line_tx, line_rx) = mpsc::channel::<String>();
         let tx_out = line_tx.clone();
-        let out_handle = thread::spawn(move || {
+        let out_handle = match thread::Builder::new().spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if tx_out.send(line).is_err() {
                     break;
                 }
             }
-        });
+        }) {
+            Ok(handle) => handle,
+            Err(e) => {
+                self.emit_log(&format!("ERROR could not start helper reader thread: {e}"));
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        };
         let tx_err = line_tx;
-        let err_handle = thread::spawn(move || {
+        let err_handle = match thread::Builder::new().spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 // Authentication/helper diagnostics are never protocol messages.
                 if tx_err.send(diagnostic_line(&line)).is_err() {
                     break;
                 }
             }
-        });
-        thread::spawn(move || {
-            let _ = out_handle.join();
-            let _ = err_handle.join();
-            let _ = child.wait();
-        });
+        }) {
+            Ok(handle) => handle,
+            Err(e) => {
+                self.emit_log(&format!("ERROR could not start helper reader thread: {e}"));
+                let _ = out_handle.join();
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        };
+        if thread::Builder::new()
+            .spawn(move || {
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                let _ = child.wait();
+            })
+            .is_err()
+        {
+            self.emit_log("ERROR could not start helper reaper thread");
+            // The reader threads keep running and exit on their own once
+            // the helper's pipes close; there's no reaper thread to join
+            // them from here without spawning another one, so just leave
+            // them to finish in the background.
+            return false;
+        }
 
         *self.inner.stdin.borrow_mut() = Some(stdin);
         *self.inner.line_rx.borrow_mut() = Some(line_rx);

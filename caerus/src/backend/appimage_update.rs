@@ -19,9 +19,23 @@ pub enum UpdateCheck {
     CheckFailed(String),
 }
 
-fn check_github(owner: &str, repo: &str, asset_glob: &str, current_version: &str) -> UpdateCheck {
-    let url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
-    let output = match Command::new("curl").args(["-fsSL", &url]).output() {
+fn check_github(
+    owner: &str,
+    repo: &str,
+    tag: &str,
+    asset_glob: &str,
+    current_version: &str,
+) -> UpdateCheck {
+    let path = if tag == "latest" {
+        "releases/latest".to_string()
+    } else {
+        format!("releases/tags/{tag}")
+    };
+    let url = format!("https://api.github.com/repos/{owner}/{repo}/{path}");
+    let output = match Command::new("curl")
+        .args(["-fsSL", "--connect-timeout", "15", "--max-time", "30", &url])
+        .output()
+    {
         Ok(output) if output.status.success() => output,
         Ok(output) => {
             return UpdateCheck::CheckFailed(format!(
@@ -53,7 +67,15 @@ fn check_github(owner: &str, repo: &str, asset_glob: &str, current_version: &str
     let Some((_, download_url)) = find_matching_asset(&assets, asset_glob) else {
         return UpdateCheck::CheckFailed(format!("no release asset matches pattern {asset_glob}"));
     };
-    if tag_name == current_version {
+    if tag_name == current_version || current_version.is_empty() {
+        // An empty `current_version` only happens right after `integrate()`,
+        // before any update has been applied — there's no recorded version
+        // to compare against, so reporting `Available` would offer to
+        // "update" a release that may already be the one just installed.
+        // `apply_update` always sets a concrete tag, so this is a one-time,
+        // not a permanent, gap. The request above still runs so a real
+        // failure (network, API shape) is reported as `CheckFailed`, not
+        // silently folded into this.
         UpdateCheck::UpToDate
     } else {
         UpdateCheck::Available {
@@ -75,8 +97,9 @@ pub fn check_update(app: &AppImageApp) -> UpdateCheck {
         UpdateSource::GitHub {
             owner,
             repo,
+            tag,
             asset_glob,
-        } => check_github(&owner, &repo, &asset_glob, &app.version),
+        } => check_github(&owner, &repo, &tag, &asset_glob, &app.version),
         UpdateSource::Embedded(_) => UpdateCheck::UnsupportedSource,
     }
 }
@@ -108,7 +131,19 @@ pub fn apply_update(
     let tmp_path = tmp_dir.join(&file_name);
 
     let status = Command::new("curl")
-        .args(["-fsSL", "-o"])
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "15",
+            // A stalled (not merely slow) download aborts: under 1 byte/sec
+            // for 30 consecutive seconds. A fixed --max-time would also cut
+            // off a large, slow-but-healthy download.
+            "--speed-limit",
+            "1",
+            "--speed-time",
+            "30",
+            "-o",
+        ])
         .arg(&tmp_path)
         .arg(download_url)
         .status();
@@ -127,9 +162,6 @@ pub fn apply_update(
     let integrate_result = appimage::integrate(&tmp_path);
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let new_app = integrate_result?;
-
-    // The new copy is confirmed good; only now remove the old install.
-    appimage::remove(app)?;
 
     let desktop_contents = std::fs::read_to_string(&new_app.desktop_path)
         .map_err(|e| format!("could not re-read the new desktop entry: {e}"))?;
@@ -151,6 +183,13 @@ pub fn apply_update(
     });
     std::fs::write(&new_app.desktop_path, out)
         .map_err(|e| format!("could not update the desktop entry: {e}"))?;
+
+    // The new entry now has its final contents (configured update_source,
+    // new_tag); only now remove the old install. A failure here must not
+    // be reported as a failed update — the new copy is already in place
+    // and listable — only as a cleanup problem.
+    appimage::remove(app)
+        .map_err(|e| format!("updated, but the old copy could not be removed: {e}"))?;
 
     Ok(AppImageApp {
         update_source: app.update_source.clone(),

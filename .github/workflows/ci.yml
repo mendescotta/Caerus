@@ -64,7 +64,7 @@ jobs:
       - name: GTK smoke test
         if: matrix.name == 'xbps'
         run: |
-          xbps-install -y xvfb-run xorg-server-xvfb dbus dejavu-fonts-ttf
+          xbps-install -y xvfb-run xorg-server-xvfb dbus dejavu-fonts-ttf curl
           GSK_RENDERER=cairo xvfb-run -a cargo test -p caerus --locked -- --ignored --test-threads=1
 
   # JavaScript actions cannot run inside a musl container, so build there with docker.

@@ -267,7 +267,12 @@ impl FlatpakStore {
     pub fn new(initial_scope: FlatpakScope) -> Self {
         let (reload, requests) = mpsc::channel::<FlatpakScope>();
         let (results, replies) = mpsc::channel();
-        std::thread::Builder::new()
+        // If the OS refuses this thread, `requests` (moved into the
+        // closure that never ran) drops with it, so the next
+        // `reload.send()` in `send_load_request` fails immediately and
+        // that already-handled path reports "Flatpak worker stopped"
+        // instead of this panicking on catalogue construction.
+        let _ = std::thread::Builder::new()
             .name("caerus-flatpak-worker".into())
             .spawn(move || {
                 while let Ok(scope) = requests.recv() {
@@ -275,8 +280,7 @@ impl FlatpakStore {
                         break;
                     }
                 }
-            })
-            .expect("failed to spawn Flatpak worker");
+            });
         let inner = Rc::new(Inner {
             list: gio::ListStore::new::<FlatpakAppObject>(),
             scheduler: RefCell::new(LoadScheduler::default()),

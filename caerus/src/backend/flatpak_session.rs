@@ -117,6 +117,11 @@ fn run_command(commands: &[String], scope: FlatpakScope, tx: &mpsc::Sender<Worke
         };
         let child = Command::new("flatpak")
             .args(&argv)
+            // Flatpak translates its progress lines, and `parse_line`
+            // only recognizes the English "Installing"/"Updating"/
+            // "Uninstalling"/"Changes complete." text — same reasoning as
+            // the catalogue queries and the helper.
+            .env("LC_ALL", "C")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn();
@@ -125,13 +130,21 @@ fn run_command(commands: &[String], scope: FlatpakScope, tx: &mpsc::Sender<Worke
             let _ = tx.send(WorkerMsg::Line(format!("Could not run flatpak: {error}")));
             return false;
         };
-        let stderr_thread = child.stderr.take().map(|stderr| {
+        // `Builder::spawn`, not `thread::spawn`: if the OS refuses a new
+        // thread here, this runs on a GTK action callback, where unwinding
+        // across the C call boundary is undefined behaviour. On failure,
+        // `stderr` (moved into the closure that never ran) drops with it,
+        // closing our end of the pipe so the child's stderr writes fail
+        // instead of filling the pipe buffer and blocking it.
+        let stderr_thread = child.stderr.take().and_then(|stderr| {
             let tx = tx.clone();
-            std::thread::spawn(move || {
-                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    let _ = tx.send(WorkerMsg::Line(line));
-                }
-            })
+            std::thread::Builder::new()
+                .spawn(move || {
+                    for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                        let _ = tx.send(WorkerMsg::Line(line));
+                    }
+                })
+                .ok()
         });
         if let Some(stdout) = child.stdout.take() {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -181,10 +194,18 @@ impl Session for FlatpakSession {
             .map(|(_, f)| f.clone())
             .collect();
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let ok = run_command(&commands, scope, &tx);
-            let _ = tx.send(WorkerMsg::Done(ok));
-        });
+        // `Builder::spawn`: see the stderr-thread comment in `run_command`
+        // for why this must not panic on an action callback.
+        if std::thread::Builder::new()
+            .spawn(move || {
+                let ok = run_command(&commands, scope, &tx);
+                let _ = tx.send(WorkerMsg::Done(ok));
+            })
+            .is_err()
+        {
+            on_finished(false);
+            return;
+        }
         let on_finished = RefCell::new(Some(on_finished));
         glib::source::timeout_add_local(Duration::from_millis(15), move || loop {
             match rx.try_recv() {
