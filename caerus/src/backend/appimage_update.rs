@@ -230,6 +230,43 @@ mod tests {
         }
     }
 
+    /// Points HOME and the XDG data/cache dirs into a fresh fixture root,
+    /// and on drop — panic included — restores them and removes the root,
+    /// so a failing test can't leave later ones writing under it.
+    struct HomeGuard {
+        root: std::path::PathBuf,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl HomeGuard {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("caerus-appimage-{tag}-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("home")).unwrap();
+            let saved = ["HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]
+                .into_iter()
+                .map(|key| (key, std::env::var_os(key)))
+                .collect();
+            std::env::set_var("HOME", root.join("home"));
+            std::env::set_var("XDG_DATA_HOME", root.join("home/.local/share"));
+            std::env::set_var("XDG_CACHE_HOME", root.join("home/.cache"));
+            Self { root, saved }
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
     #[test]
     #[ignore = "mutates PATH; run with --ignored --test-threads=1"]
     fn github_source_reports_available_when_tag_differs() {
@@ -316,16 +353,8 @@ printf '{"tag_name":"v1.0.0","assets":[{"name":"App-1.0.0.AppImage","browser_dow
     #[test]
     #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
     fn apply_update_preserves_update_source_and_sets_new_version() {
-        let root = std::env::temp_dir().join(format!(
-            "caerus-appimage-apply-update-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("home")).unwrap();
-        let prev_home = std::env::var_os("HOME");
-        let prev_xdg = std::env::var_os("XDG_DATA_HOME");
-        std::env::set_var("HOME", root.join("home"));
-        std::env::set_var("XDG_DATA_HOME", root.join("home/.local/share"));
+        let guard = HomeGuard::new("apply-update");
+        let root = guard.root.clone();
 
         let write_fixture = |path: &std::path::Path| {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -349,32 +378,13 @@ printf '{"tag_name":"v1.0.0","assets":[{"name":"App-1.0.0.AppImage","browser_dow
         let updated = apply_update(&app, &download_url, "v2.0.0").unwrap();
         assert_eq!(updated.version, "v2.0.0");
         assert_eq!(updated.update_source, app.update_source);
-
-        for (key, value) in [("HOME", prev_home), ("XDG_DATA_HOME", prev_xdg)] {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
     fn apply_update_keeps_the_desktop_file_id_and_install_path() {
-        let root = std::env::temp_dir().join(format!(
-            "caerus-appimage-stable-id-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("home")).unwrap();
-        let saved: Vec<_> = ["HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]
-            .into_iter()
-            .map(|key| (key, std::env::var_os(key)))
-            .collect();
-        std::env::set_var("HOME", root.join("home"));
-        std::env::set_var("XDG_DATA_HOME", root.join("home/.local/share"));
-        std::env::set_var("XDG_CACHE_HOME", root.join("home/.cache"));
+        let guard = HomeGuard::new("stable-id");
+        let root = guard.root.clone();
 
         let write_fixture = |path: &std::path::Path, name: &str| {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -409,29 +419,13 @@ printf '{"tag_name":"v1.0.0","assets":[{"name":"App-1.0.0.AppImage","browser_dow
         assert_eq!(listed.len(), 1, "{listed:?}");
         assert_eq!(listed[0].version, "v3");
         assert_eq!(listed[0].update_source, app.update_source);
-
-        for (key, value) in saved {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
     fn apply_update_leaves_the_old_install_intact_when_the_download_is_invalid() {
-        let root = std::env::temp_dir().join(format!(
-            "caerus-appimage-apply-update-invalid-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("home")).unwrap();
-        let prev_home = std::env::var_os("HOME");
-        let prev_xdg = std::env::var_os("XDG_DATA_HOME");
-        std::env::set_var("HOME", root.join("home"));
-        std::env::set_var("XDG_DATA_HOME", root.join("home/.local/share"));
+        let guard = HomeGuard::new("apply-update-invalid");
+        let root = guard.root.clone();
 
         let original_path = root.join("downloads/Fixture.AppImage");
         std::fs::create_dir_all(original_path.parent().unwrap()).unwrap();
@@ -459,13 +453,5 @@ printf '{"tag_name":"v1.0.0","assets":[{"name":"App-1.0.0.AppImage","browser_dow
             app.appimage_path.exists(),
             "the old AppImage file must survive a failed update"
         );
-
-        for (key, value) in [("HOME", prev_home), ("XDG_DATA_HOME", prev_xdg)] {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

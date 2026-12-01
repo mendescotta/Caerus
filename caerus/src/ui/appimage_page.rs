@@ -7,7 +7,39 @@ use crate::ui::dialog_util::{cancel_button_row, modal_window};
 use gio::prelude::*;
 use gtk::glib;
 use gtk::prelude::*;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
+
+/// Integrations (by desktop path, their stable ID) that an Apply or a
+/// Remove is changing right now. Keyed by ID, not by row: rows are recycled
+/// and rebound on every reload, but a removal and an update of the same
+/// app must never overlap — a late Apply would recreate a just-removed app.
+#[derive(Clone, Default)]
+struct BusyIds(Rc<RefCell<HashSet<PathBuf>>>);
+
+impl BusyIds {
+    /// Claims `id`; `false` if another action already holds it.
+    fn claim(&self, id: &std::path::Path) -> bool {
+        self.0.borrow_mut().insert(id.to_path_buf())
+    }
+
+    fn is_busy(&self, id: &std::path::Path) -> bool {
+        self.0.borrow().contains(id)
+    }
+
+    fn release(&self, id: &std::path::Path) {
+        self.0.borrow_mut().remove(id);
+    }
+}
+
+fn show_busy(error_label: &gtk::Label, name: &str) {
+    error_label.set_text(&format!(
+        "{name} is still being updated or removed; try again when that finishes"
+    ));
+    error_label.set_visible(true);
+}
 
 fn app_of(obj: &glib::Object) -> AppImageApp {
     obj.clone()
@@ -247,6 +279,7 @@ impl AppImagePage {
         {
             let store = store.clone();
             let error_label = error_label.clone();
+            let busy = BusyIds::default();
             let factory = gtk::SignalListItemFactory::new();
             factory.connect_setup(move |_, item| {
                 let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
@@ -340,6 +373,7 @@ impl AppImagePage {
                 let row_for_apply = row.clone();
                 let store_for_apply = store.clone();
                 let error_label_for_apply = error_label.clone();
+                let busy_for_apply = busy.clone();
                 apply_btn.connect_clicked(move |button| {
                     let Some(app) = li.item().map(|o| app_of(&o)) else {
                         return;
@@ -373,23 +407,28 @@ impl AppImagePage {
                         return;
                     };
                     let (tag, download_url) = (tag.to_string(), download_url.to_string());
+                    if !busy_for_apply.claim(&app.desktop_path) {
+                        show_busy(&error_label_for_apply, &app.name);
+                        return;
+                    }
                     button.set_sensitive(false);
                     let button = button.clone();
                     let store_for_done = store_for_apply.clone();
                     let error_label_for_done = error_label_for_apply.clone();
+                    let busy_for_done = busy_for_apply.clone();
+                    let id = app.desktop_path.clone();
                     run_async(
                         move || apply_update(&app, &download_url, &tag),
                         move |result| {
+                            busy_for_done.release(&id);
                             button.set_sensitive(true);
                             // `store_for_done.reload()` always rebinds
                             // every row — including this one, via
                             // `connect_bind` below, which clears its
-                            // `status` label right back — and a
-                            // successful apply gives this app a new
-                            // desktop_path (a fresh integration slot), so
-                            // no row-local identity survives either
-                            // outcome to report through. Report on the
-                            // page-level `error_label` instead, which
+                            // `status` label right back — and the row
+                            // may since show another app, so no row-local
+                            // place survives to report through. Report on
+                            // the page-level `error_label` instead, which
                             // isn't rebound.
                             match result.and_then(|r| r) {
                                 Ok(_) => error_label_for_done.set_visible(false),
@@ -406,24 +445,39 @@ impl AppImagePage {
                 let li = item.clone();
                 let store_for_remove = store.clone();
                 let error_label_for_remove = error_label.clone();
+                let busy_for_remove = busy.clone();
                 remove_btn.connect_clicked(move |button| {
                     let Some(app) = li.item().map(|o| app_of(&o)) else {
                         return;
                     };
+                    if busy_for_remove.is_busy(&app.desktop_path) {
+                        show_busy(&error_label_for_remove, &app.name);
+                        return;
+                    }
                     let parent = button.root().and_downcast::<gtk::Window>();
                     let store = store_for_remove.clone();
                     let error_label = error_label_for_remove.clone();
+                    let busy = busy_for_remove.clone();
                     let name = app.name.clone();
                     confirm_remove(parent.as_ref(), &name, move || {
+                        // An Apply may have started while the dialog was
+                        // open.
+                        if !busy.claim(&app.desktop_path) {
+                            show_busy(&error_label, &app.name);
+                            return;
+                        }
                         let store = store.clone();
                         let error_label = error_label.clone();
+                        let busy = busy.clone();
                         let app = app.clone();
+                        let id = app.desktop_path.clone();
                         // `remove` (trashing the desktop entry, icon and
                         // AppImage file) runs `gio trash` subprocesses —
                         // off the main thread for the same reason Add is.
                         run_async(
                             move || crate::backend::appimage::remove(&app),
                             move |result| {
+                                busy.release(&id);
                                 match result.and_then(|r| r) {
                                     Ok(()) => error_label.set_visible(false),
                                     Err(message) => {
@@ -452,15 +506,29 @@ impl AppImagePage {
                     let _: Option<(std::path::PathBuf, UpdateCheck)> =
                         row.steal_data("pending-check");
                 }
-                if let Some(apply_btn) = row
-                    .first_child()
-                    .and_then(|w| w.next_sibling())
+                let check_btn = row.first_child();
+                if let Some(apply_btn) = check_btn
+                    .as_ref()
+                    .and_then(WidgetExt::next_sibling)
                     .and_then(|w| w.downcast::<gtk::Button>().ok())
                 {
                     apply_btn.set_visible(false);
                 }
+                // A launcher left behind by a partial removal (or an
+                // AppImage deleted by hand) has nothing to check; Remove
+                // finishes cleaning it up.
+                let missing = item
+                    .item()
+                    .is_some_and(|o| !app_of(&o).appimage_path.exists());
+                if let Some(check_btn) = check_btn {
+                    check_btn.set_visible(!missing);
+                }
                 if let Some(status) = row.last_child().and_downcast::<gtk::Label>() {
-                    status.set_text("");
+                    status.set_text(if missing {
+                        "AppImage file is missing — Remove cleans up its launcher"
+                    } else {
+                        ""
+                    });
                 }
             });
             column_view.append_column(&gtk::ColumnViewColumn::new(Some("Actions"), Some(factory)));

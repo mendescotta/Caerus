@@ -32,9 +32,17 @@ pub fn appimage_available() -> bool {
     true
 }
 
-fn data_home() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
+/// An XDG base-directory variable's value, if it is set to an absolute
+/// path. The spec says a relative (or empty) value must be ignored, as if
+/// unset — otherwise it would resolve against the working directory.
+fn xdg_dir(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+fn data_home() -> PathBuf {
+    xdg_dir("XDG_DATA_HOME")
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .unwrap_or_else(|| PathBuf::from("."))
 }
@@ -64,15 +72,13 @@ fn scratch_base_from(
 ) -> PathBuf {
     cache_home
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .or_else(|| home.map(|h| PathBuf::from(h).join(".cache")))
         .map_or_else(std::env::temp_dir, |cache| cache.join("caerus"))
 }
 
 fn scratch_base_dir() -> PathBuf {
-    scratch_base_from(
-        std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()),
-        std::env::var_os("HOME"),
-    )
+    scratch_base_from(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
 }
 
 /// Creates a fresh, exclusively-owned scratch directory, mode 0700, under
@@ -280,36 +286,59 @@ fn image_relative(link_dir: &Path, target: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+/// Follows `relative` (a path under the image root that a pattern
+/// extraction already unpacked) through up to a few symlink hops, unpacking
+/// each link's target in turn, since a pattern extraction leaves a link
+/// to a nested file dangling. Returns the last path reached; a hop that
+/// would leave the image or can't be extracted stops the walk there.
+fn follow_links(source: &Path, dir: &Path, mut relative: PathBuf) -> PathBuf {
+    let root = dir.join("squashfs-root");
+    for _ in 0..4 {
+        let Ok(target) = std::fs::read_link(root.join(&relative)) else {
+            break;
+        };
+        let link_dir = relative.parent().unwrap_or(Path::new("")).to_path_buf();
+        let Some(next) = image_relative(&link_dir, &target) else {
+            break;
+        };
+        let Some(pattern) = next.to_str().filter(|p| icon_pattern(p).is_some()) else {
+            break;
+        };
+        if extract_matching(source, dir, pattern).is_err() {
+            break;
+        }
+        relative = next;
+    }
+    relative
+}
+
 /// Extracts the icon `icon` names. Root-level icons are often symlinks
-/// into `usr/share/icons`, which a pattern extraction leaves dangling, so
-/// each link's target is extracted in turn (a few hops at most).
+/// into `usr/share/icons`, which are followed (see `follow_links`).
 fn extract_icon(source: &Path, dir: &Path, icon: &str) -> Option<(PathBuf, String)> {
     let root = dir.join("squashfs-root");
     extract_matching(source, dir, &icon_pattern(icon)?).ok()?;
-    let candidates = [
+    for candidate in [
         PathBuf::from(icon),
         PathBuf::from(format!("{icon}.png")),
         PathBuf::from(format!("{icon}.svg")),
-    ];
-    for mut relative in candidates {
-        for _ in 0..4 {
-            let Ok(target) = std::fs::read_link(root.join(&relative)) else {
-                break;
-            };
-            let link_dir = relative.parent().unwrap_or(Path::new("")).to_path_buf();
-            let Some(next) = image_relative(&link_dir, &target) else {
-                break;
-            };
-            let Some(pattern) = next.to_str().filter(|p| icon_pattern(p).is_some()) else {
-                break;
-            };
-            if extract_matching(source, dir, pattern).is_err() {
-                break;
-            }
-            relative = next;
-        }
+    ] {
+        follow_links(source, dir, candidate);
     }
     resolve_icon(&root, icon)
+}
+
+/// Reads the root desktop entry `name`. It may be a symlink into
+/// `usr/share/applications`, which is followed (see `follow_links`); the
+/// file finally read must be a regular file inside the image.
+fn read_desktop_entry(source: &Path, dir: &Path, name: &Path) -> Option<String> {
+    let root = dir.join("squashfs-root");
+    let real_root = root.canonicalize().ok()?;
+    let target = follow_links(source, dir, name.to_path_buf());
+    let real = root.join(target).canonicalize().ok()?;
+    if !real.starts_with(&real_root) || !real.is_file() {
+        return None;
+    }
+    std::fs::read_to_string(real).ok()
 }
 
 /// An AppImage whose desktop entry and icon were extracted and checked,
@@ -352,14 +381,14 @@ fn extract(source_path: &Path) -> Result<Extracted, String> {
                 .flatten()
                 .find(|e| e.path().extension().and_then(|ext| ext.to_str()) == Some("desktop"))
         })
-        .map(|e| e.path());
+        .map(|e| PathBuf::from(e.file_name()));
     let Some(desktop_file) = desktop_file else {
         return Err(format!(
             "no desktop entry found inside {}",
             source_path.display()
         ));
     };
-    let Ok(desktop_contents) = std::fs::read_to_string(&desktop_file) else {
+    let Some(desktop_contents) = read_desktop_entry(source_path, &tmp_dir, &desktop_file) else {
         return Err(format!(
             "could not read the desktop entry inside {}",
             source_path.display()
@@ -390,27 +419,41 @@ struct InstallTarget<'a> {
 /// Installs `source_path` under `target.id`. Every file is staged under a
 /// temporary name first and renamed into place last, so a failure before
 /// that leaves the previous state (no app, or the old version) intact and
-/// moves `source_path` back where it was. When replacing, renaming over
-/// the old files keeps the desktop-file ID, so pinned launchers and MIME
-/// associations survive the update.
+/// moves `source_path` back where it was. When replacing, the new file
+/// takes the installed one's exact path (whatever the release asset's
+/// suffix), and renaming over the old files keeps the desktop-file ID, so
+/// pinned launchers and MIME associations survive the update. The old
+/// AppImage and icon stay hard-linked aside until the desktop entry
+/// commits, and are put back if it can't be.
 fn install(
     source_path: &Path,
     extracted: &Extracted,
     target: &InstallTarget,
 ) -> Result<AppImageApp, String> {
     let id = target.id;
-    let extension = source_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("AppImage")
-        .to_string();
     let name = extracted
         .entry
         .name
         .clone()
         .unwrap_or_else(|| id.to_string());
-    let appimage_dest = home_applications_dir().join(format!("{id}.{extension}"));
-    let appimage_staged = home_applications_dir().join(format!(".{id}.{extension}.caerus-new"));
+    let appimage_dest = match target.replacing {
+        Some(old) => old.appimage_path.clone(),
+        None => {
+            let extension = source_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("AppImage");
+            home_applications_dir().join(format!("{id}.{extension}"))
+        }
+    };
+    let dest_dir = appimage_dest
+        .parent()
+        .map_or_else(home_applications_dir, Path::to_path_buf);
+    let dest_name = appimage_dest
+        .file_name()
+        .map_or_else(|| id.to_string(), |n| n.to_string_lossy().into_owned());
+    let appimage_staged = dest_dir.join(format!(".{dest_name}.caerus-new"));
+    let appimage_backup = dest_dir.join(format!(".{dest_name}.caerus-old"));
     let desktop_dest = applications_dir().join(format!("{id}.desktop"));
     let desktop_staged = applications_dir().join(format!("{id}.desktop.tmp"));
     let icon_dest = extracted
@@ -420,6 +463,9 @@ fn install(
     let icon_staged = icon_dest
         .as_ref()
         .map(|dest| dest.with_extension(format!("{}.tmp", extension_of(dest))));
+    let icon_backup = icon_dest
+        .as_ref()
+        .map(|dest| dest.with_extension(format!("{}.caerus-old", extension_of(dest))));
 
     let discard_staged = |appimage_moved: bool| {
         let _ = std::fs::remove_file(&desktop_staged);
@@ -433,7 +479,7 @@ fn install(
 
     // Stage everything. The icon first: the entry only names an icon that
     // was actually staged.
-    let icon_path = match (&extracted.icon, &icon_staged) {
+    let mut icon_path = match (&extracted.icon, &icon_staged) {
         (Some((icon_src, _)), Some(staged)) => std::fs::create_dir_all(icons_dir())
             .and_then(|()| std::fs::copy(icon_src, staged))
             .is_ok()
@@ -443,66 +489,128 @@ fn install(
     };
     let exec = format!("\"{}\" %U", appimage_dest.display());
     let appimage_path_str = appimage_dest.to_string_lossy().into_owned();
-    let desktop_contents = write_desktop_entry(&DesktopEntryFields {
-        name: &name,
-        comment: extracted.entry.comment.as_deref(),
-        icon: icon_path.as_ref().map(|_| id),
-        categories: extracted.entry.categories.as_deref(),
-        exec: &exec,
-        appimage_path: &appimage_path_str,
-        update_source: target.update_source,
-        version: target.version,
-    });
+    let render = |icon: Option<&str>| {
+        write_desktop_entry(&DesktopEntryFields {
+            name: &name,
+            comment: extracted.entry.comment.as_deref(),
+            icon,
+            categories: extracted.entry.categories.as_deref(),
+            exec: &exec,
+            appimage_path: &appimage_path_str,
+            update_source: target.update_source,
+            version: target.version,
+        })
+    };
 
     if let Err(e) = std::fs::create_dir_all(applications_dir())
-        .and_then(|()| std::fs::write(&desktop_staged, &desktop_contents))
+        .and_then(|()| std::fs::write(&desktop_staged, render(icon_path.as_ref().map(|_| id))))
     {
         discard_staged(false);
         return Err(format!("could not write the desktop entry: {e}"));
     }
-    if let Err(e) = std::fs::create_dir_all(home_applications_dir()) {
+    if let Err(e) = std::fs::create_dir_all(&dest_dir) {
         discard_staged(false);
-        return Err(format!("could not create ~/Applications: {e}"));
+        return Err(format!("could not create {}: {e}", dest_dir.display()));
     }
     if let Err(e) = move_file(source_path, &appimage_staged) {
         discard_staged(false);
         return Err(format!(
-            "could not move the AppImage into ~/Applications: {e}"
+            "could not move the AppImage into {}: {e}",
+            dest_dir.display()
         ));
     }
+
+    // Keep the files about to be overwritten recoverable until the entry
+    // that lists them commits.
+    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let backup_targets = [
+        Some((&appimage_dest, &appimage_backup)),
+        icon_dest.as_ref().zip(icon_backup.as_ref()),
+    ];
+    for (dest, backup) in backup_targets.into_iter().flatten() {
+        if target.replacing.is_none() || !dest.is_file() {
+            continue;
+        }
+        let _ = std::fs::remove_file(backup);
+        if let Err(e) =
+            std::fs::hard_link(dest, backup).or_else(|_| std::fs::copy(dest, backup).map(|_| ()))
+        {
+            discard_staged(true);
+            for (_, backup) in &backups {
+                let _ = std::fs::remove_file(backup);
+            }
+            return Err(format!(
+                "could not keep a copy of {} to restore if the update fails: {e}",
+                dest.display()
+            ));
+        }
+        backups.push((dest.clone(), backup.clone()));
+    }
+    let drop_backups = |backups: &[(PathBuf, PathBuf)]| {
+        for (_, backup) in backups {
+            let _ = std::fs::remove_file(backup);
+        }
+    };
 
     // Commit: the AppImage, then its icon, then the entry that lists it.
     if let Err(e) = std::fs::rename(&appimage_staged, &appimage_dest) {
         discard_staged(true);
+        drop_backups(&backups);
         return Err(format!("could not install the AppImage: {e}"));
     }
     if let (Some(staged), Some(dest)) = (&icon_staged, &icon_path) {
-        let _ = std::fs::rename(staged, dest);
+        if std::fs::rename(staged, dest).is_err() {
+            // The entry must not name an icon that isn't there.
+            let _ = std::fs::remove_file(staged);
+            icon_path = None;
+        }
     }
-    if let Err(e) = std::fs::rename(&desktop_staged, &desktop_dest) {
+    let committed = if icon_path.is_none() && icon_staged.is_some() {
+        std::fs::write(&desktop_staged, render(None))
+            .and_then(|()| std::fs::rename(&desktop_staged, &desktop_dest))
+    } else {
+        std::fs::rename(&desktop_staged, &desktop_dest)
+    };
+    if let Err(e) = committed {
         discard_staged(false);
-        if target.replacing.is_none() {
-            let _ = move_file(&appimage_dest, source_path);
-            if let Some(icon) = &icon_path {
+        let mut failures = Vec::new();
+        // The new icon goes unless a backup is about to replace it.
+        if let Some(icon) = &icon_path {
+            if !backups.iter().any(|(dest, _)| dest == icon) {
                 let _ = std::fs::remove_file(icon);
             }
-            return Err(format!("could not finalize the desktop entry: {e}"));
         }
-        return Err(format!(
-            "installed the new AppImage, but could not update its desktop entry: {e}"
-        ));
-    }
-
-    // An update whose file name or icon type changed leaves the old copies
-    // under other names; nothing lists them any more.
-    if let Some(old) = target.replacing {
-        if old.appimage_path != appimage_dest {
-            let _ = trash_or_delete(&old.appimage_path);
-        }
-        if let Some(old_icon) = &old.icon_path {
-            if icon_path.as_ref() != Some(old_icon) {
-                let _ = trash_or_delete(old_icon);
+        if target.replacing.is_none() {
+            if let Err(e) = move_file(&appimage_dest, source_path) {
+                failures.push(format!(
+                    "could not move {} back: {e}",
+                    appimage_dest.display()
+                ));
             }
+        }
+        for (dest, backup) in &backups {
+            if let Err(e) = std::fs::rename(backup, dest) {
+                failures.push(format!(
+                    "could not restore {} from {}: {e}",
+                    dest.display(),
+                    backup.display()
+                ));
+            }
+        }
+        let mut message = format!("could not finalize the desktop entry: {e}");
+        if !failures.is_empty() {
+            message.push_str("; rollback also failed: ");
+            message.push_str(&failures.join("; "));
+        }
+        return Err(message);
+    }
+    drop_backups(&backups);
+
+    // An update whose icon type changed leaves the old icon under another
+    // name; nothing lists it any more.
+    if let Some(old_icon) = target.replacing.and_then(|old| old.icon_path.as_ref()) {
+        if icon_path.as_ref() != Some(old_icon) {
+            let _ = trash_or_delete(old_icon);
         }
     }
 
@@ -601,8 +709,9 @@ fn app_from_desktop_file(path: &Path, contents: &str) -> Option<AppImageApp> {
 }
 
 /// Scans `$XDG_DATA_HOME/applications/*.desktop` for files Caerus wrote
-/// (carrying `X-Caerus-AppImagePath`) whose target AppImage still exists.
-/// A desktop file whose target is gone is silently skipped.
+/// (carrying `X-Caerus-AppImagePath`). An entry whose AppImage is gone (a
+/// removal that trashed the AppImage but not its launcher, or a file the
+/// user deleted by hand) is still listed, so Remove can clean it up.
 pub fn list_integrated() -> Vec<AppImageApp> {
     let Ok(entries) = std::fs::read_dir(applications_dir()) else {
         return Vec::new();
@@ -615,7 +724,6 @@ pub fn list_integrated() -> Vec<AppImageApp> {
             let contents = std::fs::read_to_string(&path).ok()?;
             app_from_desktop_file(&path, &contents)
         })
-        .filter(|app| app.appimage_path.exists())
         .collect()
 }
 
@@ -652,14 +760,21 @@ pub fn remove(app: &AppImageApp) -> Result<(), String> {
 /// The AppImage goes first: `list_integrated` finds apps only through
 /// their desktop entry, so if the AppImage can't be trashed, the entry must
 /// still be there for the row to stay visible and the removal retryable.
+/// If the entry then can't be trashed, it stays listed (with its AppImage
+/// missing) and a retry finishes the job: `trash_or_delete` skips files
+/// already gone.
 fn remove_with(
     app: &AppImageApp,
     trash: impl Fn(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     trash(&app.appimage_path)?;
-    trash(&app.desktop_path)?;
+    trash(&app.desktop_path).map_err(|e| {
+        format!("moved the AppImage to the trash, but {e}; remove it again to finish")
+    })?;
     if let Some(icon) = &app.icon_path {
-        let _ = trash(icon);
+        trash(icon).map_err(|e| {
+            format!("moved the AppImage and its desktop entry to the trash, but {e}")
+        })?;
     }
     Ok(())
 }
@@ -779,6 +894,13 @@ mod tests {
             PathBuf::from("/h/.cache/caerus")
         );
         assert_eq!(scratch_base_from(None, None), std::env::temp_dir());
+        for ignored in ["", "cache"] {
+            assert_eq!(
+                scratch_base_from(Some(ignored.into()), Some("/h".into())),
+                PathBuf::from("/h/.cache/caerus"),
+                "a relative XDG_CACHE_HOME ({ignored:?}) must be ignored"
+            );
+        }
     }
 
     fn removal_fixture(tag: &str) -> (PathBuf, AppImageApp) {
@@ -819,6 +941,24 @@ mod tests {
         );
         assert!(app.icon_path.as_ref().unwrap().exists());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failing_to_trash_the_entry_or_icon_is_reported() {
+        for (tag, failing) in [("entry", "app.desktop"), ("icon", "app.png")] {
+            let (root, app) = removal_fixture(tag);
+            let error = remove_with(&app, |path| {
+                if path.ends_with(failing) {
+                    Err(format!("could not move {} to the trash", path.display()))
+                } else {
+                    std::fs::remove_file(path).map_err(|e| e.to_string())
+                }
+            })
+            .unwrap_err();
+            assert!(error.contains(failing), "{error}");
+            assert!(error.contains("moved the AppImage"), "{error}");
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     #[test]
@@ -997,7 +1137,7 @@ mod tests {
 
     #[test]
     #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
-    fn list_integrated_skips_stale_entries() {
+    fn list_integrated_keeps_entries_whose_appimage_is_gone() {
         let env = TestEnv::new("stale");
         std::fs::create_dir_all(applications_dir()).unwrap();
         std::fs::write(
@@ -1006,7 +1146,11 @@ mod tests {
         )
         .unwrap();
 
-        assert!(list_integrated().iter().all(|a| a.appimage_path.exists()));
+        let listed = list_integrated();
+        assert_eq!(listed.len(), 1, "a leftover launcher must stay removable");
+        assert!(!listed[0].appimage_path.exists());
+        remove(&listed[0]).unwrap();
+        assert!(list_integrated().is_empty());
         drop(env);
     }
 
@@ -1152,5 +1296,108 @@ mod tests {
         let error = integrate(&path).unwrap_err();
         assert!(error.contains("No space left on device"), "{error}");
         assert!(error.contains('3'), "{error}");
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn replacing_keeps_the_installed_path_whatever_the_new_suffix() {
+        let env = TestEnv::new("suffix");
+        let path = env.source_dir().join("App.AppImage");
+        write_fixture_appimage(&path, DESKTOP_WITH_ICON);
+        let app = integrate(&path).unwrap();
+
+        let release = env.source_dir().join("release/app.appimage");
+        write_fixture_appimage(&release, DESKTOP_WITH_ICON);
+        let updated = replace(&app, &release, "v2").unwrap();
+        assert_eq!(updated.appimage_path, app.appimage_path);
+        assert!(updated.appimage_path.exists());
+        let installed: Vec<_> = std::fs::read_dir(home_applications_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(installed.len(), 1, "{installed:?}");
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn an_icon_that_cannot_be_put_in_place_is_not_named_by_the_entry() {
+        let env = TestEnv::new("icon-blocked");
+        let path = env.source_dir().join("Blocked.AppImage");
+        write_fixture_appimage(&path, DESKTOP_WITH_ICON);
+        // A non-empty directory where the icon goes: renaming onto it fails.
+        let blocker = icons_dir().join("blocked-appimage.png");
+        std::fs::create_dir_all(blocker.join("x")).unwrap();
+
+        let app = integrate(&path).unwrap();
+        assert_eq!(app.icon_path, None);
+        let entry = std::fs::read_to_string(&app.desktop_path).unwrap();
+        assert!(!entry.contains("Icon="), "{entry}");
+        let leftovers: Vec<_> = std::fs::read_dir(icons_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn a_failed_entry_commit_restores_the_old_appimage() {
+        let env = TestEnv::new("rollback");
+        let path = env.source_dir().join("Roll.AppImage");
+        write_fixture_appimage(&path, DESKTOP_WITH_ICON);
+        let app = integrate(&path).unwrap();
+        let old_binary = std::fs::read(&app.appimage_path).unwrap();
+        let old_icon = std::fs::read(app.icon_path.as_ref().unwrap()).unwrap();
+
+        // Swap the entry for a non-empty directory so its commit fails.
+        std::fs::remove_file(&app.desktop_path).unwrap();
+        std::fs::create_dir_all(app.desktop_path.join("x")).unwrap();
+
+        let release = env.source_dir().join("release/Roll.AppImage");
+        write_fixture_appimage(&release, DESKTOP_WITH_ICON);
+        std::fs::write(
+            &release,
+            std::fs::read_to_string(&release)
+                .unwrap()
+                .replace("PNGFAKE", "PNGNEW"),
+        )
+        .unwrap();
+        let error = replace(&app, &release, "v2").unwrap_err();
+        assert!(error.contains("desktop entry"), "{error}");
+        assert!(!error.contains("rollback also failed"), "{error}");
+        assert_eq!(std::fs::read(&app.appimage_path).unwrap(), old_binary);
+        assert_eq!(
+            std::fs::read(app.icon_path.as_ref().unwrap()).unwrap(),
+            old_icon
+        );
+        let stray: Vec<_> = std::fs::read_dir(home_applications_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(stray.is_empty(), "{stray:?}");
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn a_root_desktop_entry_symlinked_into_usr_is_followed() {
+        let env = TestEnv::new("desktop-link");
+        let path = env.source_dir().join("Linked.AppImage");
+        write_script(
+            &path,
+            &format!(
+                "[ \"$1\" = --appimage-extract ] || exit 1\n\
+                 mkdir -p squashfs-root/usr/share/applications\n\
+                 case \"$2\" in\n\
+                   '*.desktop') ln -sf usr/share/applications/app.desktop squashfs-root/app.desktop ;;\n\
+                   usr/share/applications/app.desktop) printf '{DESKTOP_WITHOUT_ICON}' > squashfs-root/usr/share/applications/app.desktop ;;\n\
+                   *) exit 2 ;;\n\
+                 esac\n"
+            ),
+        );
+        let app = integrate(&path).unwrap();
+        assert_eq!(app.name, "Fixture App");
     }
 }

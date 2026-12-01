@@ -414,11 +414,19 @@ pub fn show(
          URL: https://, http://, ftp://, file:// or an absolute path, no spaces.",
     ));
     {
+        // Weak: each entry owns this handler, and `add_btn`'s click
+        // handler owns `Inner`, so strong captures here would keep the
+        // whole closed dialog alive.
         let update_add = {
-            let add_btn = add_btn.clone();
-            let name_entry = name_entry.clone();
-            let url_entry = url_entry.clone();
+            let add_btn = add_btn.downgrade();
+            let name_entry = name_entry.downgrade();
+            let url_entry = url_entry.downgrade();
             move || {
+                let (Some(add_btn), Some(name_entry), Some(url_entry)) =
+                    (add_btn.upgrade(), name_entry.upgrade(), url_entry.upgrade())
+                else {
+                    return;
+                };
                 add_btn.set_sensitive(valid_new_remote(
                     name_entry.text().trim(),
                     url_entry.text().trim(),

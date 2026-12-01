@@ -13,6 +13,12 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+/// The most any one metadata read (a header table, `.shstrtab`,
+/// `.upd_info`) may ask for. Real ones are a few KiB at most; a sparse
+/// file can declare a section far larger than its disk usage, and the
+/// file-length check alone would still let that allocate gigabytes.
+const MAX_READ: u64 = 1 << 20;
+
 trait Source {
     /// Returns exactly `len` bytes starting at `offset`, or `None` if that
     /// range doesn't fully exist (covers both a malformed/truncated file
@@ -38,7 +44,7 @@ impl Source for File {
         // `&[u8]` impl above already can't over-read for the same reason
         // (`get(..len)` on a buffer that's only as long as it is).
         let end = offset.checked_add(len)?;
-        if end > self.metadata().ok()?.len() {
+        if len > MAX_READ || end > self.metadata().ok()?.len() {
             return None;
         }
         self.seek(SeekFrom::Start(offset)).ok()?;
