@@ -312,6 +312,9 @@ impl AppImagePage {
                                 UpdateCheck::UnsupportedSource => {
                                     "Update manually — see upstream".to_string()
                                 }
+                                UpdateCheck::NoSource => {
+                                    "No update information — update manually".to_string()
+                                }
                                 UpdateCheck::CheckFailed(message) => message.clone(),
                             });
                             let is_github = matches!(

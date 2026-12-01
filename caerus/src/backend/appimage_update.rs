@@ -3,9 +3,6 @@
 //! reported as unsupported rather than faked.
 
 use crate::backend::appimage::{self, AppImageApp};
-use crate::backend::appimage_desktop::{
-    parse_desktop_entry, write_desktop_entry, DesktopEntryFields,
-};
 use crate::backend::appimage_update_source::{
     find_matching_asset, parse_update_source, UpdateSource,
 };
@@ -31,6 +28,9 @@ pub enum UpdateCheck {
         download_url: String,
     },
     UnsupportedSource,
+    /// The AppImage carries no update information at all, so there is
+    /// nothing to check against. Never reported as `UpToDate`.
+    NoSource,
     CheckFailed(String),
 }
 
@@ -44,6 +44,7 @@ impl UpdateCheck {
             | UpdateCheck::VersionUnknown { tag, download_url } => Some((tag, download_url)),
             UpdateCheck::UpToDate
             | UpdateCheck::UnsupportedSource
+            | UpdateCheck::NoSource
             | UpdateCheck::CheckFailed(_) => None,
         }
     }
@@ -121,11 +122,12 @@ fn check_github(
 /// query the GitHub releases API; any other source (a bare `zsync|<url>`
 /// embedded string, or any other transport) reports `UnsupportedSource`
 /// rather than a faked result — there is no mechanism yet to persist a
-/// prior-seen ETag/Last-Modified to diff against. A network or parse
-/// failure is always `CheckFailed`, never silently `UpToDate`.
+/// prior-seen ETag/Last-Modified to diff against. An app with no update
+/// information is `NoSource`. A network or parse failure is always
+/// `CheckFailed`; none of these is ever silently `UpToDate`.
 pub fn check_update(app: &AppImageApp) -> UpdateCheck {
     match parse_update_source(&app.update_source) {
-        UpdateSource::None => UpdateCheck::UpToDate,
+        UpdateSource::None => UpdateCheck::NoSource,
         UpdateSource::GitHub {
             owner,
             repo,
@@ -136,15 +138,13 @@ pub fn check_update(app: &AppImageApp) -> UpdateCheck {
     }
 }
 
-/// Downloads `download_url` and integrates it fresh (so a changed
-/// icon/name upstream is picked up) *before* touching the old
-/// installation — a corrupt download or a glob that matched the wrong
-/// asset must fail extraction here and leave the working install
-/// untouched. Only once the new copy is confirmed good is the old
-/// integration removed. Restores the app's originally configured
-/// `update_source` and sets `version` to `new_tag` on the result — update
-/// must never lose the configured source. Only ever called for a
-/// `GitHub`-sourced `Available` result; not re-checked here.
+/// Downloads `download_url` into disk-backed scratch space and replaces
+/// `app` in place with it (`appimage::replace`). The download is extracted
+/// and checked *before* the installed copy is touched, so a corrupt file or
+/// a glob that matched the wrong asset fails here and leaves the working
+/// install alone. The app keeps its desktop-file ID, install path and
+/// configured `update_source`; `version` becomes `new_tag`. Only ever
+/// called for a `GitHub`-sourced `Available` result; not re-checked here.
 pub fn apply_update(
     app: &AppImageApp,
     download_url: &str,
@@ -160,6 +160,7 @@ pub fn apply_update(
 
     let tmp_dir = appimage::unique_scratch_dir("caerus-appimage-update")
         .map_err(|e| format!("could not create a scratch directory: {e}"))?;
+    let _scratch = appimage::ScratchGuard(tmp_dir.clone());
     let tmp_path = tmp_dir.join(&file_name);
 
     let status = Command::new("curl")
@@ -180,70 +181,13 @@ pub fn apply_update(
         .arg(download_url)
         .status();
     if !matches!(status, Ok(s) if s.success()) {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(format!("could not download the update from {download_url}"));
     }
     #[cfg(unix)]
-    if let Err(e) = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755)) {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        return Err(format!(
-            "could not make the downloaded file executable: {e}"
-        ));
-    }
+    std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("could not make the downloaded file executable: {e}"))?;
 
-    let integrate_result = appimage::integrate(&tmp_path);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let new_app = integrate_result?;
-
-    let Ok(desktop_contents) = std::fs::read_to_string(&new_app.desktop_path) else {
-        // `new_app` is already integrated and listable at this point —
-        // leaving it in place on this failure would give the user two
-        // rows for the same app (this one, still at its old version, and
-        // the old install `apply_update` hasn't touched yet).
-        let _ = appimage::remove(&new_app);
-        return Err("could not re-read the new desktop entry".to_string());
-    };
-    let parsed = parse_desktop_entry(&desktop_contents);
-    let exec = parsed
-        .exec
-        .clone()
-        .unwrap_or_else(|| format!("\"{}\" %U", new_app.appimage_path.display()));
-    let appimage_path_str = new_app.appimage_path.to_string_lossy().into_owned();
-    let out = write_desktop_entry(&DesktopEntryFields {
-        name: &new_app.name,
-        comment: parsed.comment.as_deref(),
-        icon: parsed.icon.as_deref(),
-        categories: parsed.categories.as_deref(),
-        exec: &exec,
-        appimage_path: &appimage_path_str,
-        update_source: &app.update_source,
-        version: new_tag,
-    });
-    // Write to a temp name and rename into place rather than truncating
-    // `new_app.desktop_path` in place — that file lives in
-    // `~/.local/share/applications`, where a concurrent reader (a desktop
-    // menu, `list_integrated`) could otherwise see it empty or partial.
-    let tmp = new_app.desktop_path.with_extension("desktop.tmp");
-    if let Err(e) =
-        std::fs::write(&tmp, out).and_then(|()| std::fs::rename(&tmp, &new_app.desktop_path))
-    {
-        let _ = std::fs::remove_file(&tmp);
-        let _ = appimage::remove(&new_app);
-        return Err(format!("could not update the desktop entry: {e}"));
-    }
-
-    // The new entry now has its final contents (configured update_source,
-    // new_tag); only now remove the old install. A failure here must not
-    // be reported as a failed update — the new copy is already in place
-    // and listable — only as a cleanup problem.
-    appimage::remove(app)
-        .map_err(|e| format!("updated, but the old copy could not be removed: {e}"))?;
-
-    Ok(AppImageApp {
-        update_source: app.update_source.clone(),
-        version: new_tag.to_string(),
-        ..new_app
-    })
+    appimage::replace(app, &tmp_path, new_tag)
 }
 
 #[cfg(unix)]
@@ -364,9 +308,9 @@ printf '{"tag_name":"v1.0.0","assets":[{"name":"App-1.0.0.AppImage","browser_dow
     }
 
     #[test]
-    fn no_source_is_always_up_to_date() {
+    fn no_source_is_reported_as_uncheckable_not_up_to_date() {
         let app = AppImageApp::default();
-        assert_eq!(check_update(&app), UpdateCheck::UpToDate);
+        assert_eq!(check_update(&app), UpdateCheck::NoSource);
     }
 
     #[test]
@@ -407,6 +351,66 @@ printf '{"tag_name":"v1.0.0","assets":[{"name":"App-1.0.0.AppImage","browser_dow
         assert_eq!(updated.update_source, app.update_source);
 
         for (key, value) in [("HOME", prev_home), ("XDG_DATA_HOME", prev_xdg)] {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn apply_update_keeps_the_desktop_file_id_and_install_path() {
+        let root = std::env::temp_dir().join(format!(
+            "caerus-appimage-stable-id-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let saved: Vec<_> = ["HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]
+            .into_iter()
+            .map(|key| (key, std::env::var_os(key)))
+            .collect();
+        std::env::set_var("HOME", root.join("home"));
+        std::env::set_var("XDG_DATA_HOME", root.join("home/.local/share"));
+        std::env::set_var("XDG_CACHE_HOME", root.join("home/.cache"));
+
+        let write_fixture = |path: &std::path::Path, name: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                path,
+                format!("#!/bin/sh\nmkdir -p squashfs-root\nprintf '[Desktop Entry]\\nType=Application\\nName={name}\\nExec=AppRun\\n' > squashfs-root/app.desktop\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // Release assets usually keep one name across versions.
+        let original = root.join("downloads/App-x86_64.AppImage");
+        write_fixture(&original, "App 1");
+        let mut app = appimage::integrate(&original).unwrap();
+        app.update_source = "github:me/repo:App-*.AppImage".into();
+
+        let release = root.join("release/App-x86_64.AppImage");
+        write_fixture(&release, "App 2");
+        let first = apply_update(&app, &format!("file://{}", release.display()), "v2").unwrap();
+        let second = apply_update(&first, &format!("file://{}", release.display()), "v3").unwrap();
+
+        for updated in [&first, &second] {
+            assert_eq!(
+                updated.desktop_path, app.desktop_path,
+                "pinned launchers use this ID"
+            );
+            assert_eq!(updated.appimage_path, app.appimage_path);
+        }
+        assert_eq!(second.name, "App 2");
+        assert_eq!(second.version, "v3");
+        let listed = appimage::list_integrated();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].version, "v3");
+        assert_eq!(listed[0].update_source, app.update_source);
+
+        for (key, value) in saved {
             match value {
                 Some(value) => std::env::set_var(key, value),
                 None => std::env::remove_var(key),
