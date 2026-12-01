@@ -19,6 +19,7 @@ struct WindowState {
     window: gtk::ApplicationWindow,
     store: PackageStore,
     session: Transaction,
+    session_dyn: Rc<dyn crate::backend::session::Session>,
     sidebar: FilterSidebar,
     pkg_list: PackageList,
     detail_pane: DetailPane,
@@ -65,6 +66,7 @@ struct WindowState {
     auto_close_on_success: std::cell::Cell<bool>,
     color_scheme: Cell<ColorScheme>,
     theme: Cell<BuiltinTheme>,
+    flatpak_scope: Rc<Cell<crate::backend::flatpak_session::FlatpakScope>>,
     action_busy: Cell<bool>,
     /// A repository SYNC is in flight. Marks stay editable, but nothing may
     /// preview or run a transaction against the index it is about to replace.
@@ -85,6 +87,7 @@ struct WindowGeometry {
     discovery_visible: bool,
     color_scheme: ColorScheme,
     theme: BuiltinTheme,
+    flatpak_scope: crate::backend::flatpak_session::FlatpakScope,
 }
 
 const SECTION_KEYS: [&str; 4] = ["filters", "repositories", "maintenance", "tools"];
@@ -105,6 +108,7 @@ impl Default for WindowGeometry {
             discovery_visible: true,
             color_scheme: ColorScheme::System,
             theme: BuiltinTheme::System,
+            flatpak_scope: crate::backend::flatpak_session::FlatpakScope::User,
         }
     }
 }
@@ -169,6 +173,13 @@ impl WindowGeometry {
                 "theme" => {
                     if let Some(theme) = BuiltinTheme::parse(value) {
                         geometry.theme = theme;
+                    }
+                    continue;
+                }
+                "flatpak_scope" => {
+                    if let Some(scope) = crate::backend::flatpak_session::FlatpakScope::parse(value)
+                    {
+                        geometry.flatpak_scope = scope;
                     }
                     continue;
                 }
@@ -255,6 +266,7 @@ impl WindowGeometry {
             self.color_scheme.key(),
             self.theme.key()
         ));
+        contents.push_str(&format!("flatpak_scope={}\n", self.flatpak_scope.key()));
         contents
     }
 
@@ -368,6 +380,7 @@ fn build_window_state(
     window.set_titlebar(Some(&header));
 
     let session = Transaction::new();
+    let session_dyn: Rc<dyn crate::backend::session::Session> = Rc::new(session.clone());
 
     let sidebar = FilterSidebar::new();
     let pkg_list = PackageList::new(store.clone());
@@ -427,7 +440,17 @@ fn build_window_state(
     status_bar.add_css_class("statusbar");
     status_bar.append(&status_label);
 
-    let workflows = crate::ui::workflows::Workflows::new(&packages_page);
+    let flatpak_store = crate::backend::flatpak::flatpak_available()
+        .then(|| crate::backend::flatpak::FlatpakStore::new(geometry.flatpak_scope));
+    let flatpak_scope = Rc::new(Cell::new(geometry.flatpak_scope));
+    let appimage_store = crate::backend::appimage::AppImageStore::new();
+    let workflows = crate::ui::workflows::Workflows::new(
+        &packages_page,
+        flatpak_store,
+        session_dyn.clone(),
+        flatpak_scope.clone(),
+        appimage_store,
+    );
     let detail_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let details_back = gtk::Button::with_label("Back to packages");
     details_back.set_halign(gtk::Align::Start);
@@ -475,6 +498,7 @@ fn build_window_state(
         window: window.clone(),
         store,
         session,
+        session_dyn,
         sidebar,
         pkg_list,
         detail_pane,
@@ -516,6 +540,7 @@ fn build_window_state(
         auto_close_on_success: std::cell::Cell::new(geometry.auto_close_on_success),
         color_scheme: Cell::new(geometry.color_scheme),
         theme: Cell::new(geometry.theme),
+        flatpak_scope,
         action_busy: Cell::new(false),
         syncing: Cell::new(false),
     });
@@ -539,6 +564,7 @@ fn build_window_state(
         });
     }
     wire_workflows(&state);
+    wire_flatpak_guard(&state);
     wire_up(&state);
     wire_keyboard_shortcuts(&state);
 
@@ -1558,6 +1584,7 @@ fn wire_up(state: &Rc<WindowState>) {
                 discovery_visible: state.workflows.discover_button.get_visible(),
                 color_scheme: state.color_scheme.get(),
                 theme: state.theme.get(),
+                flatpak_scope: state.flatpak_scope.get(),
             }
             .save();
             state.session.shutdown();
@@ -1573,6 +1600,35 @@ const BLOCKED_MESSAGE: &str =
 /// package state, so no new action may start.
 fn actions_blocked(state: &WindowState) -> bool {
     state.action_busy.get() || state.store.is_loading() || state.syncing.get()
+}
+
+/// System-scope Flatpak actions share the privileged session with the
+/// window's own actions, so they obey the same busy rules: refused while a
+/// sync, reload or transaction runs, and blocking those while they run.
+fn wire_flatpak_guard(state: &Rc<WindowState>) {
+    let Some(page) = &state.workflows.flatpak_page else {
+        return;
+    };
+    let for_begin = Rc::downgrade(state);
+    let for_end = Rc::downgrade(state);
+    page.guard_system_actions(
+        move || {
+            let Some(state) = for_begin.upgrade() else {
+                return false;
+            };
+            if actions_blocked(&state) {
+                show_toast(&state, BLOCKED_MESSAGE);
+                return false;
+            }
+            set_action_busy(&state, true);
+            true
+        },
+        move || {
+            if let Some(state) = for_end.upgrade() {
+                set_action_busy(&state, false);
+            }
+        },
+    );
 }
 
 fn set_loading(state: &Rc<WindowState>, loading: bool) {
@@ -1667,7 +1723,7 @@ fn trigger_update(state: &Rc<WindowState>, sync_first: bool, silent: bool) {
             let state2 = state.clone();
             apply_dialog::run_recorded(
                 Some(state.window.upcast_ref()),
-                &state.session,
+                &state.session_dyn,
                 &commands,
                 "Syncing Repositories",
                 move |success| {
@@ -1884,7 +1940,7 @@ fn run_next_apply_step(state: &Rc<WindowState>, flow: &Rc<RefCell<ApplyFlow>>) {
                 let names = names_for_command.clone();
                 apply_dialog::run_recorded_until_closed(
                     Some(state_for_confirm.window.upcast_ref()),
-                    &state_for_confirm.session,
+                    &state_for_confirm.session_dyn,
                     std::slice::from_ref(&command),
                     "Applying Changes",
                     changes.clone(),
@@ -1989,7 +2045,7 @@ fn on_reinstall_requested(state: &Rc<WindowState>, pkgname: &str) {
                     let state_after_command = state_for_confirm.clone();
                     apply_dialog::run_recorded_until_closed(
                         Some(state_for_confirm.window.upcast_ref()),
-                        &state_for_confirm.session,
+                        &state_for_confirm.session_dyn,
                         std::slice::from_ref(&command),
                         "Reinstalling Package",
                         changes.clone(),
@@ -2054,7 +2110,7 @@ fn on_full_upgrade_clicked(state: &Rc<WindowState>) {
     let state_after_sync = state.clone();
     apply_dialog::run_recorded_until_closed(
         Some(state.window.upcast_ref()),
-        &state.session,
+        &state.session_dyn,
         &["SYNC".to_string()],
         "Syncing Repositories",
         String::new(),
@@ -2148,7 +2204,7 @@ fn preview_full_upgrade(state: &Rc<WindowState>) {
                     let state_after_upgrade = state_for_confirm.clone();
                     apply_dialog::run_recorded_until_closed(
                         Some(state_for_confirm.window.upcast_ref()),
-                        &state_for_confirm.session,
+                        &state_for_confirm.session_dyn,
                         &["UPGRADE".to_string()],
                         "Full System Upgrade",
                         changes.clone(),
@@ -2304,7 +2360,7 @@ fn run_maintenance_command(state: &Rc<WindowState>, cmd: &str, title: &str) {
     let state2 = state.clone();
     apply_dialog::run_recorded(
         Some(state.window.upcast_ref()),
-        &state.session,
+        &state.session_dyn,
         &[cmd.to_string()],
         title,
         move |success| {
@@ -2444,13 +2500,16 @@ fn dispatch_action(state: &Rc<WindowState>, action: crate::ui::filter_sidebar::S
         }
         SidebarAction::Reconfigure => on_reconfigure_all_clicked(state),
         SidebarAction::PurgeKernels => {
-            crate::ui::vkpurge_dialog::show(Some(state.window.upcast_ref()), &state.session);
+            crate::ui::vkpurge_dialog::show(Some(state.window.upcast_ref()), &state.session_dyn);
         }
         SidebarAction::FindOwner => {
             crate::ui::file_owner_dialog::show(Some(state.window.upcast_ref()));
         }
         SidebarAction::Alternatives => {
-            crate::ui::alternatives_dialog::show(Some(state.window.upcast_ref()), &state.session);
+            crate::ui::alternatives_dialog::show(
+                Some(state.window.upcast_ref()),
+                &state.session_dyn,
+            );
         }
         SidebarAction::History => {
             crate::ui::history_dialog::show(Some(state.window.upcast_ref()));
@@ -2459,7 +2518,7 @@ fn dispatch_action(state: &Rc<WindowState>, action: crate::ui::filter_sidebar::S
             let state_for_reload = state.clone();
             crate::ui::repo_manager::show(
                 Some(state.window.upcast_ref()),
-                &state.session,
+                &state.session_dyn,
                 move || do_reload(&state_for_reload),
             );
         }

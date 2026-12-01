@@ -1,4 +1,4 @@
-use crate::backend::transaction::Transaction;
+use crate::backend::session::Session;
 use crate::ui::dialog_util::{close_button, modal_window, present_focused};
 use gtk::prelude::*;
 use std::cell::RefCell;
@@ -49,7 +49,7 @@ fn parse_candidates(output: &std::process::Output) -> Vec<(String, bool)> {
 
 struct Inner {
     dlg: gtk::Window,
-    session: Transaction,
+    session: Rc<dyn Session>,
     groups_list: gtk::ListBox,
     providers_list: gtk::ListBox,
     providers_header: gtk::Label,
@@ -183,7 +183,7 @@ fn populate_providers(inner: &Rc<Inner>, group: &str, candidates: &[(String, boo
     }
 }
 
-pub fn show(parent: Option<&gtk::Window>, session: &Transaction) {
+pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
     let (dlg, outer) = modal_window("Alternatives", parent, true, (520, 420), 8);
 
     let split = gtk::Box::new(gtk::Orientation::Horizontal, 10);

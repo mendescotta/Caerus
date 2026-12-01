@@ -5,3 +5,4 @@ audit-report.json
 /docs/superpowers/
 DEVNOTES.md
 __pycache__/
+/.worktrees/
