@@ -14,9 +14,39 @@ use std::process::Command;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateCheck {
     UpToDate,
-    Available { tag: String, download_url: String },
+    Available {
+        tag: String,
+        download_url: String,
+    },
+    /// A release was found, but there's no recorded `current_version` to
+    /// compare it against (the app was integrated, never updated through
+    /// Caerus). Distinct from `UpToDate`: unlike that case, applying this
+    /// release is exactly how the gap gets closed, so the UI must still
+    /// offer Apply for it — treating this as `UpToDate` would mean a
+    /// freshly integrated GitHub-sourced app can never update, since
+    /// nothing else ever gives it a `version` to compare future checks
+    /// against.
+    VersionUnknown {
+        tag: String,
+        download_url: String,
+    },
     UnsupportedSource,
     CheckFailed(String),
+}
+
+impl UpdateCheck {
+    /// The release this check found, if any — `Available` and
+    /// `VersionUnknown` both carry one and are handled identically by the
+    /// UI (show Apply, apply this tag/url); only the status text differs.
+    pub fn release(&self) -> Option<(&str, &str)> {
+        match self {
+            UpdateCheck::Available { tag, download_url }
+            | UpdateCheck::VersionUnknown { tag, download_url } => Some((tag, download_url)),
+            UpdateCheck::UpToDate
+            | UpdateCheck::UnsupportedSource
+            | UpdateCheck::CheckFailed(_) => None,
+        }
+    }
 }
 
 fn check_github(
@@ -67,15 +97,17 @@ fn check_github(
     let Some((_, download_url)) = find_matching_asset(&assets, asset_glob) else {
         return UpdateCheck::CheckFailed(format!("no release asset matches pattern {asset_glob}"));
     };
-    if tag_name == current_version || current_version.is_empty() {
-        // An empty `current_version` only happens right after `integrate()`,
-        // before any update has been applied — there's no recorded version
-        // to compare against, so reporting `Available` would offer to
-        // "update" a release that may already be the one just installed.
-        // `apply_update` always sets a concrete tag, so this is a one-time,
-        // not a permanent, gap. The request above still runs so a real
-        // failure (network, API shape) is reported as `CheckFailed`, not
-        // silently folded into this.
+    if current_version.is_empty() {
+        // Happens right after `integrate()`, before any update has ever
+        // been applied — there's no recorded version to compare against.
+        // `apply_update` is the only thing that ever sets a concrete
+        // version, so without this variant a freshly integrated app would
+        // report `UpToDate` forever and never get a path to one.
+        UpdateCheck::VersionUnknown {
+            tag: tag_name.to_string(),
+            download_url: download_url.clone(),
+        }
+    } else if tag_name == current_version {
         UpdateCheck::UpToDate
     } else {
         UpdateCheck::Available {
@@ -163,8 +195,14 @@ pub fn apply_update(
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let new_app = integrate_result?;
 
-    let desktop_contents = std::fs::read_to_string(&new_app.desktop_path)
-        .map_err(|e| format!("could not re-read the new desktop entry: {e}"))?;
+    let Ok(desktop_contents) = std::fs::read_to_string(&new_app.desktop_path) else {
+        // `new_app` is already integrated and listable at this point —
+        // leaving it in place on this failure would give the user two
+        // rows for the same app (this one, still at its old version, and
+        // the old install `apply_update` hasn't touched yet).
+        let _ = appimage::remove(&new_app);
+        return Err("could not re-read the new desktop entry".to_string());
+    };
     let parsed = parse_desktop_entry(&desktop_contents);
     let exec = parsed
         .exec
@@ -181,8 +219,18 @@ pub fn apply_update(
         update_source: &app.update_source,
         version: new_tag,
     });
-    std::fs::write(&new_app.desktop_path, out)
-        .map_err(|e| format!("could not update the desktop entry: {e}"))?;
+    // Write to a temp name and rename into place rather than truncating
+    // `new_app.desktop_path` in place — that file lives in
+    // `~/.local/share/applications`, where a concurrent reader (a desktop
+    // menu, `list_integrated`) could otherwise see it empty or partial.
+    let tmp = new_app.desktop_path.with_extension("desktop.tmp");
+    if let Err(e) =
+        std::fs::write(&tmp, out).and_then(|()| std::fs::rename(&tmp, &new_app.desktop_path))
+    {
+        let _ = std::fs::remove_file(&tmp);
+        let _ = appimage::remove(&new_app);
+        return Err(format!("could not update the desktop entry: {e}"));
+    }
 
     // The new entry now has its final contents (configured update_source,
     // new_tag); only now remove the old install. A failure here must not
@@ -273,6 +321,26 @@ printf '{"tag_name":"v1.0.0","assets":[{"name":"App-1.0.0.AppImage","browser_dow
             ..Default::default()
         };
         assert_eq!(check_update(&app), UpdateCheck::UpToDate);
+    }
+
+    #[test]
+    #[ignore = "mutates PATH; run with --ignored --test-threads=1"]
+    fn github_source_reports_version_unknown_when_no_version_is_recorded() {
+        let _guard = PathGuard::with_fake_curl(
+            "versionunknown",
+            r#"#!/bin/sh
+printf '{"tag_name":"v1.0.0","assets":[{"name":"App-1.0.0.AppImage","browser_download_url":"https://example.com/App-1.0.0.AppImage"}]}'
+"#,
+        );
+        let app = AppImageApp {
+            update_source: "github:me/repo:App-*.AppImage".into(),
+            version: String::new(),
+            ..Default::default()
+        };
+        match check_update(&app) {
+            UpdateCheck::VersionUnknown { tag, .. } => assert_eq!(tag, "v1.0.0"),
+            other => panic!("expected VersionUnknown, got {other:?}"),
+        }
     }
 
     #[test]

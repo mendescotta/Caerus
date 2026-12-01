@@ -24,25 +24,45 @@ fn update_source_label(update_source: &str) -> String {
     }
 }
 
+/// Runs `work` off the GTK main thread and delivers its result to `on_done`
+/// on the main thread. `on_done` always runs exactly once: on a spawn
+/// failure or if the worker thread panics (dropping `tx` without sending),
+/// it gets `Err` instead of being skipped — every caller here disables a
+/// button before calling this and only re-enables it in `on_done`, so a
+/// silently-skipped completion would leave that button disabled forever.
 fn run_async<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
-    on_done: impl FnOnce(T) + 'static,
+    on_done: impl FnOnce(Result<T, String>) + 'static,
 ) {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(work());
-    });
+    // `Builder::spawn`, not `thread::spawn`: this runs on a GTK action
+    // callback (Add/Check/Apply/Remove), where a panic from OS
+    // thread-creation refusal would unwind across the C call boundary.
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.send(work());
+        })
+        .is_err()
+    {
+        on_done(Err("could not start a worker thread".to_string()));
+        return;
+    }
     let mut on_done = Some(on_done);
     glib::source::timeout_add_local(std::time::Duration::from_millis(50), move || {
         match rx.try_recv() {
             Ok(result) => {
                 if let Some(on_done) = on_done.take() {
-                    on_done(result);
+                    on_done(Ok(result));
                 }
                 glib::ControlFlow::Break
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if let Some(on_done) = on_done.take() {
+                    on_done(Err("the worker thread stopped unexpectedly".to_string()));
+                }
+                glib::ControlFlow::Break
+            }
         }
     });
 }
@@ -177,7 +197,7 @@ impl AppImagePage {
                         move || crate::backend::appimage::integrate(&path),
                         move |result| {
                             button_for_done.set_sensitive(true);
-                            match result {
+                            match result.and_then(|r| r) {
                                 Ok(_) => {
                                     error_label_for_done.set_visible(false);
                                     store_for_done.reload();
@@ -267,6 +287,9 @@ impl AppImagePage {
                         move || check_update(&app_for_check),
                         move |result| {
                             button.set_sensitive(true);
+                            // A spawn failure or a worker panic is reported
+                            // the same way a check that ran but failed is.
+                            let result = result.unwrap_or_else(UpdateCheck::CheckFailed);
                             // The row may have been recycled for a different
                             // item while this check was in flight (a reload
                             // triggered by another row's action, an add, a
@@ -283,6 +306,9 @@ impl AppImagePage {
                                 UpdateCheck::Available { tag, .. } => {
                                     format!("Update to {tag} available")
                                 }
+                                UpdateCheck::VersionUnknown { tag, .. } => {
+                                    format!("Latest release is {tag}")
+                                }
                                 UpdateCheck::UnsupportedSource => {
                                     "Update manually — see upstream".to_string()
                                 }
@@ -292,8 +318,7 @@ impl AppImagePage {
                                 parse_update_source(&app.update_source),
                                 UpdateSource::GitHub { .. }
                             );
-                            let show_apply =
-                                is_github && matches!(result, UpdateCheck::Available { .. });
+                            let show_apply = is_github && result.release().is_some();
                             apply_for_done.set_visible(show_apply);
                             // SAFETY: every reader/writer of the
                             // "pending-check" key on this row uses the
@@ -341,9 +366,10 @@ impl AppImagePage {
                     if owner_desktop_path != app.desktop_path {
                         return;
                     }
-                    let UpdateCheck::Available { tag, download_url } = check else {
+                    let Some((tag, download_url)) = check.release() else {
                         return;
                     };
+                    let (tag, download_url) = (tag.to_string(), download_url.to_string());
                     button.set_sensitive(false);
                     let button = button.clone();
                     let store_for_done = store_for_apply.clone();
@@ -362,7 +388,7 @@ impl AppImagePage {
                             // outcome to report through. Report on the
                             // page-level `error_label` instead, which
                             // isn't rebound.
-                            match result {
+                            match result.and_then(|r| r) {
                                 Ok(_) => error_label_for_done.set_visible(false),
                                 Err(message) => {
                                     error_label_for_done.set_text(&message);
@@ -395,7 +421,7 @@ impl AppImagePage {
                         run_async(
                             move || crate::backend::appimage::remove(&app),
                             move |result| {
-                                match result {
+                                match result.and_then(|r| r) {
                                     Ok(()) => error_label.set_visible(false),
                                     Err(message) => {
                                         error_label.set_text(&message);

@@ -277,6 +277,11 @@ impl Transaction {
             Ok(handle) => handle,
             Err(e) => {
                 self.emit_log(&format!("ERROR could not start helper reader thread: {e}"));
+                // `child` runs as root through pkexec, so this process
+                // can't signal it — `kill()` fails and `wait()` would
+                // then block forever. The helper only exits on stdin EOF,
+                // so that has to happen first.
+                drop(stdin);
                 let _ = child.kill();
                 let _ = child.wait();
                 return false;
@@ -294,9 +299,12 @@ impl Transaction {
             Ok(handle) => handle,
             Err(e) => {
                 self.emit_log(&format!("ERROR could not start helper reader thread: {e}"));
-                let _ = out_handle.join();
+                // Same ordering as above: the helper exits on stdin EOF,
+                // not on a signal this unprivileged process can send it.
+                drop(stdin);
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = out_handle.join();
                 return false;
             }
         };

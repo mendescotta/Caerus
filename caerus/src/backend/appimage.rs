@@ -280,19 +280,21 @@ pub fn integrate(source_path: &Path) -> Result<AppImageApp, String> {
     // apps through a `.desktop` file, so until that final rename, a
     // failure here leaves nothing for the UI to see (and nothing to clean
     // up next time) rather than a moved AppImage with no way to remove it.
-    std::fs::create_dir_all(applications_dir())
-        .map_err(|e| format!("could not create the applications directory: {e}"))?;
     let desktop_dest = applications_dir().join(format!("{id}.desktop"));
     let desktop_tmp = applications_dir().join(format!("{id}.desktop.tmp"));
-    std::fs::write(&desktop_tmp, &desktop_contents_out)
-        .map_err(|e| format!("could not write the desktop entry: {e}"))?;
-
     let cleanup_on_failure = || {
         let _ = std::fs::remove_file(&desktop_tmp);
         if let Some(icon_dest) = &icon_path {
             let _ = std::fs::remove_file(icon_dest);
         }
     };
+
+    if let Err(e) = std::fs::create_dir_all(applications_dir())
+        .and_then(|()| std::fs::write(&desktop_tmp, &desktop_contents_out))
+    {
+        cleanup_on_failure();
+        return Err(format!("could not write the desktop entry: {e}"));
+    }
 
     if let Err(e) = std::fs::create_dir_all(home_applications_dir()) {
         cleanup_on_failure();
@@ -364,15 +366,22 @@ fn trash_or_delete(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Ok(());
     }
-    let trashed = Command::new("gio")
-        .arg("trash")
-        .arg(path)
-        .status()
-        .is_ok_and(|s| s.success());
-    if trashed {
-        return Ok(());
+    // `confirm_remove`'s dialog tells the user this moves the file to the
+    // trash, so a permanent-delete fallback here would silently do
+    // something worse than what was agreed to on a system with no `gio`
+    // or no trash support (e.g. some removable media) — report the
+    // failure and leave the file in place instead.
+    match Command::new("gio").arg("trash").arg(path).status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!(
+            "could not move {} to the trash (gio exited with {status})",
+            path.display()
+        )),
+        Err(e) => Err(format!(
+            "could not move {} to the trash: {e}",
+            path.display()
+        )),
     }
-    std::fs::remove_file(path).map_err(|e| format!("failed to remove {}: {e}", path.display()))
 }
 
 /// Removes an integration: its desktop entry, the icon Caerus wrote (if

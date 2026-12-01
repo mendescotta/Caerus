@@ -30,6 +30,17 @@ impl Source for &[u8] {
 
 impl Source for File {
     fn read_range(&mut self, offset: u64, len: u64) -> Option<Vec<u8>> {
+        // `len` comes straight from a header field (`sh_size`) in a file
+        // that isn't trusted — bound it against the real file length
+        // before allocating, so a crafted or truncated file can't make
+        // `vec![0u8; len]` panic with a capacity overflow or abort the
+        // process trying to allocate more than available memory. The
+        // `&[u8]` impl above already can't over-read for the same reason
+        // (`get(..len)` on a buffer that's only as long as it is).
+        let end = offset.checked_add(len)?;
+        if end > self.metadata().ok()?.len() {
+            return None;
+        }
         self.seek(SeekFrom::Start(offset)).ok()?;
         let mut buf = vec![0u8; usize::try_from(len).ok()?];
         self.read_exact(&mut buf).ok()?;
