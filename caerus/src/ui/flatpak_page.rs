@@ -1,13 +1,15 @@
 //! Flatpak browsing page: a sibling of the native package list, bound to a
 //! `FlatpakStore`.
-use crate::backend::flatpak::{FlatpakApp, FlatpakAppObject, FlatpakStore};
+use crate::backend::flatpak::{
+    install_command, remove_command, update_command, FlatpakApp, FlatpakAppObject, FlatpakStore,
+};
 use crate::backend::flatpak_session::{FlatpakScope, FlatpakSession};
 use crate::backend::session::Session;
 use crate::ui::apply_dialog;
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 const FLATHUB_URL: &str = "https://flathub.org/repo/flathub.flatpakrepo";
@@ -70,22 +72,93 @@ pub fn scope_toggle_row(
     (row, user_btn, system_btn)
 }
 
+struct GuardHooks {
+    try_begin: Box<dyn Fn() -> bool>,
+    end: Box<dyn Fn()>,
+}
+
+/// Serializes system-scope Flatpak actions with the window's own package
+/// actions. Both run through the one shared privileged session, so a
+/// Flatpak action started during a sync (even the silent launch sync) or a
+/// transaction would queue behind it while its progress dialog showed the
+/// other job's output. The window installs hooks that refuse to start
+/// while it is busy and mark it busy while a system action runs.
+/// User-scope actions use their own unprivileged session and skip this.
+#[derive(Clone, Default)]
+pub struct SystemActionGuard {
+    hooks: Rc<RefCell<Option<GuardHooks>>>,
+}
+
+impl SystemActionGuard {
+    /// `try_begin` returns whether an action may start now (and, if so,
+    /// marks the window busy); `end` clears that busy state.
+    pub fn install(&self, try_begin: impl Fn() -> bool + 'static, end: impl Fn() + 'static) {
+        self.hooks.replace(Some(GuardHooks {
+            try_begin: Box::new(try_begin),
+            end: Box::new(end),
+        }));
+    }
+
+    fn begin(&self) -> bool {
+        self.hooks
+            .borrow()
+            .as_ref()
+            .is_none_or(|hooks| (hooks.try_begin)())
+    }
+
+    fn end(&self) {
+        if let Some(hooks) = self.hooks.borrow().as_ref() {
+            (hooks.end)();
+        }
+    }
+}
+
+/// Runs Flatpak `commands` in `scope` with a progress dialog. System scope
+/// goes through `guard` first and does nothing if the window is busy.
+pub fn run_flatpak(
+    parent: Option<&gtk::Window>,
+    scope: FlatpakScope,
+    system_session: &Rc<dyn Session>,
+    guard: &SystemActionGuard,
+    commands: &[String],
+    title: &str,
+    done: impl Fn(bool) + 'static,
+) {
+    let system = scope == FlatpakScope::System;
+    if system && !guard.begin() {
+        return;
+    }
+    let session = session_for_scope(scope, system_session);
+    let guard = guard.clone();
+    let ended = Cell::new(false);
+    apply_dialog::run_recorded(parent, &session, commands, title, move |success| {
+        if system && !ended.replace(true) {
+            guard.end();
+        }
+        done(success);
+    });
+}
+
 fn run_action(
     button: &gtk::Button,
     store: &FlatpakStore,
-    session: Rc<dyn Session>,
+    scope: FlatpakScope,
+    system_session: &Rc<dyn Session>,
+    guard: &SystemActionGuard,
     command: String,
     title: &str,
 ) {
     let parent = button.root().and_downcast::<gtk::Window>();
-    let store = store.clone();
-    apply_dialog::run_recorded(
+    let store = store.downgrade();
+    run_flatpak(
         parent.as_ref(),
-        &session,
+        scope,
+        system_session,
+        guard,
         &[command],
         title,
         move |success| {
-            if success {
+            if let Some(store) = store.upgrade().filter(|_| success) {
                 store.load_async();
             }
         },
@@ -94,6 +167,7 @@ fn run_action(
 
 struct Inner {
     widget: gtk::Box,
+    guard: SystemActionGuard,
     // Consumed by the row-action and remote-dialog tasks later in the plan.
     #[allow(dead_code)]
     store: FlatpakStore,
@@ -149,6 +223,7 @@ fn set_label_text(item: &gtk::ListItem, text: &str) {
 fn refresh_result_page(
     result_stack: &gtk::Stack,
     error_label: &gtk::Label,
+    warning_label: &gtk::Label,
     store: &FlatpakStore,
     list: &gio::ListStore,
 ) {
@@ -163,6 +238,12 @@ fn refresh_result_page(
         "list"
     };
     result_stack.set_visible_child_name(page);
+    let warnings = store.warnings();
+    warning_label.set_visible(matches!(page, "list" | "empty") && !warnings.is_empty());
+    warning_label.set_text(&format!(
+        "Some remotes could not be listed; their apps are missing below.\n{}",
+        warnings.join("\n")
+    ));
 }
 
 impl FlatpakPage {
@@ -193,6 +274,15 @@ impl FlatpakPage {
         let manage_remotes = gtk::Button::with_label("Manage Remotes");
         toolbar.append(&manage_remotes);
         widget.append(&toolbar);
+        let guard = SystemActionGuard::default();
+
+        let warning_label = gtk::Label::new(None);
+        warning_label.set_xalign(0.0);
+        warning_label.set_wrap(true);
+        warning_label.set_selectable(true);
+        warning_label.add_css_class("warning");
+        warning_label.set_visible(false);
+        widget.append(&warning_label);
 
         let result_stack = gtk::Stack::new();
         result_stack.set_vexpand(true);
@@ -261,6 +351,10 @@ impl FlatpakPage {
             let app = app_of(&item.item().unwrap());
             set_label_text(item, &app.version);
         }));
+        column_view.append_column(&make_col("Branch", |item| {
+            let app = app_of(&item.item().unwrap());
+            set_label_text(item, &app.branch);
+        }));
         column_view.append_column(&make_col("Remote", |item| {
             let app = app_of(&item.item().unwrap());
             set_label_text(item, &app.remote);
@@ -280,6 +374,7 @@ impl FlatpakPage {
             let store = store.clone();
             let scope = scope.clone();
             let system_session = system_session.clone();
+            let guard = guard.clone();
             let factory = gtk::SignalListItemFactory::new();
             factory.connect_setup(move |_, item| {
                 let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
@@ -296,46 +391,43 @@ impl FlatpakPage {
                 let store_for_primary = store.clone();
                 let scope_for_primary = scope.clone();
                 let system_session_for_primary = system_session.clone();
+                let guard_for_primary = guard.clone();
                 primary.connect_clicked(move |button| {
                     let Some(app) = li.item().map(|o| app_of(&o)) else {
                         return;
                     };
-                    let session =
-                        session_for_scope(scope_for_primary.get(), &system_session_for_primary);
-                    if app.installed {
-                        run_action(
-                            button,
-                            &store_for_primary,
-                            session,
-                            format!("FLATPAK_REMOVE {}", app.id),
-                            "Removing Flatpak App",
-                        );
+                    let (command, title) = if app.installed {
+                        (remove_command(&app), "Removing Flatpak App")
                     } else {
-                        run_action(
-                            button,
-                            &store_for_primary,
-                            session,
-                            format!("FLATPAK_INSTALL {}", app.id),
-                            "Installing Flatpak App",
-                        );
-                    }
+                        (install_command(&app), "Installing Flatpak App")
+                    };
+                    run_action(
+                        button,
+                        &store_for_primary,
+                        scope_for_primary.get(),
+                        &system_session_for_primary,
+                        &guard_for_primary,
+                        command,
+                        title,
+                    );
                 });
 
                 let li = item.clone();
                 let store_for_update = store.clone();
                 let scope_for_update = scope.clone();
                 let system_session_for_update = system_session.clone();
+                let guard_for_update = guard.clone();
                 update.connect_clicked(move |button| {
                     let Some(app) = li.item().map(|o| app_of(&o)) else {
                         return;
                     };
-                    let session =
-                        session_for_scope(scope_for_update.get(), &system_session_for_update);
                     run_action(
                         button,
                         &store_for_update,
-                        session,
-                        format!("FLATPAK_UPDATE {}", app.id),
+                        scope_for_update.get(),
+                        &system_session_for_update,
+                        &guard_for_update,
+                        update_command(&app),
                         "Updating Flatpak App",
                     );
                 });
@@ -370,7 +462,7 @@ impl FlatpakPage {
         let list = store.list();
         widget.append(&result_stack);
 
-        refresh_result_page(&result_stack, &error_label, &store, &list);
+        refresh_result_page(&result_stack, &error_label, &warning_label, &store, &list);
         {
             // Weak store *and* weak widgets: `list` lives inside the
             // store's `Inner`, so a strong store capture in a closure
@@ -384,17 +476,25 @@ impl FlatpakPage {
             // instead, so both sides of this closure must be weak.
             let result_stack_weak = result_stack.downgrade();
             let error_label_weak = error_label.downgrade();
+            let warning_label_weak = warning_label.downgrade();
             let store_weak = store.downgrade();
             let list_for_closure = list.clone();
             list.connect_items_changed(move |_, _, _, _| {
-                let (Some(result_stack), Some(error_label), Some(store)) = (
+                let (Some(result_stack), Some(error_label), Some(warning_label), Some(store)) = (
                     result_stack_weak.upgrade(),
                     error_label_weak.upgrade(),
+                    warning_label_weak.upgrade(),
                     store_weak.upgrade(),
                 ) else {
                     return;
                 };
-                refresh_result_page(&result_stack, &error_label, &store, &list_for_closure);
+                refresh_result_page(
+                    &result_stack,
+                    &error_label,
+                    &warning_label,
+                    &store,
+                    &list_for_closure,
+                );
             });
         }
         {
@@ -405,17 +505,19 @@ impl FlatpakPage {
             // actions reachable from `result_stack`.
             let result_stack_weak = result_stack.downgrade();
             let error_label_weak = error_label.downgrade();
+            let warning_label_weak = warning_label.downgrade();
             let store_weak = store.downgrade();
             let list = list.clone();
             store.connect_update(move || {
-                let (Some(result_stack), Some(error_label), Some(store)) = (
+                let (Some(result_stack), Some(error_label), Some(warning_label), Some(store)) = (
                     result_stack_weak.upgrade(),
                     error_label_weak.upgrade(),
+                    warning_label_weak.upgrade(),
                     store_weak.upgrade(),
                 ) else {
                     return;
                 };
-                refresh_result_page(&result_stack, &error_label, &store, &list);
+                refresh_result_page(&result_stack, &error_label, &warning_label, &store, &list);
             });
         }
 
@@ -423,12 +525,14 @@ impl FlatpakPage {
             let store = store.clone();
             let scope = scope.clone();
             let system_session = system_session.clone();
+            let guard = guard.clone();
             add_flathub_empty.connect_clicked(move |button| {
-                let session = session_for_scope(scope.get(), &system_session);
                 run_action(
                     button,
                     &store,
-                    session,
+                    scope.get(),
+                    &system_session,
+                    &guard,
                     format!("FLATPAK_REMOTE_ADD flathub {FLATHUB_URL}"),
                     "Adding Flathub",
                 );
@@ -440,30 +544,26 @@ impl FlatpakPage {
             let system_session = system_session.clone();
             let user_btn = user_btn.clone();
             let system_btn = system_btn.clone();
+            let guard = guard.clone();
             manage_remotes.connect_clicked(move |button| {
                 let parent = button.root().and_downcast::<gtk::Window>();
                 let store = store.clone();
-                let store_for_scope_change = store.clone();
                 let user_btn = user_btn.clone();
                 let system_btn = system_btn.clone();
                 crate::ui::flatpak_remotes::show(
                     parent.as_ref(),
                     system_session.clone(),
+                    guard.clone(),
                     scope.clone(),
                     move || {
                         store.load_async();
                     },
                     move |new_scope| {
                         // Scope was changed from inside the remote manager
-                        // dialog, via the same shared `scope` Cell that row
-                        // read at construction. Beyond the Cell, nothing
-                        // else following from it happens automatically:
-                        // the page's own query (store) and its own toggle
-                        // buttons are separate state that must be pushed
-                        // the new scope explicitly, or the page keeps
-                        // listing/acting on the old installation while
-                        // showing the old scope selected.
-                        store_for_scope_change.set_scope(new_scope);
+                        // dialog, via the same shared `scope` Cell. Only the
+                        // page's toggle buttons need syncing: their own
+                        // handler then calls `store.set_scope`. Calling it
+                        // here as well ran a second full catalogue load.
                         user_btn.set_active(new_scope == FlatpakScope::User);
                         system_btn.set_active(new_scope == FlatpakScope::System);
                     },
@@ -472,7 +572,11 @@ impl FlatpakPage {
         }
 
         Self {
-            inner: Rc::new(Inner { widget, store }),
+            inner: Rc::new(Inner {
+                widget,
+                guard,
+                store,
+            }),
         }
     }
 
@@ -480,8 +584,61 @@ impl FlatpakPage {
         self.inner.widget.upcast_ref()
     }
 
+    /// Installs the window's busy-state hooks for system-scope actions
+    /// (see `SystemActionGuard`).
+    pub fn guard_system_actions(
+        &self,
+        try_begin: impl Fn() -> bool + 'static,
+        end: impl Fn() + 'static,
+    ) {
+        self.inner.guard.install(try_begin, end);
+    }
+
     #[allow(dead_code)]
     pub fn store(&self) -> &FlatpakStore {
         &self.inner.store
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unhooked_guard_lets_actions_start() {
+        assert!(SystemActionGuard::default().begin());
+    }
+
+    #[test]
+    fn blocked_window_refuses_system_actions_and_never_ends_them() {
+        let guard = SystemActionGuard::default();
+        let ended = Rc::new(Cell::new(false));
+        {
+            let ended = ended.clone();
+            guard.install(|| false, move || ended.set(true));
+        }
+        assert!(!guard.begin());
+        assert!(!ended.get());
+    }
+
+    #[test]
+    fn started_system_action_marks_the_window_busy_until_it_ends() {
+        let guard = SystemActionGuard::default();
+        let busy = Rc::new(Cell::new(false));
+        {
+            let begin_busy = busy.clone();
+            let end_busy = busy.clone();
+            guard.install(
+                move || {
+                    begin_busy.set(true);
+                    true
+                },
+                move || end_busy.set(false),
+            );
+        }
+        assert!(guard.begin());
+        assert!(busy.get());
+        guard.end();
+        assert!(!busy.get());
     }
 }

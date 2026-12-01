@@ -2,6 +2,7 @@
 //! process per command, no persistent helper and no idle timer (unlike
 //! `Transaction`, which keeps one alive to amortize pkexec auth cost — a
 //! cost that doesn't exist for unprivileged flatpak calls).
+use crate::backend::flatpak_args;
 use crate::backend::flatpak_progress;
 pub use crate::backend::session::FlatpakScope;
 use crate::backend::session::Session;
@@ -26,51 +27,17 @@ impl FlatpakScopeExt for FlatpakScope {
     }
 }
 
+/// The `flatpak` arguments for one command line, built and validated by
+/// the same shared protocol module caerus-helper uses for system scope.
+/// `-v` is kept on transaction verbs for the progress parser.
 fn argv_for(verb: &str, rest: &str, scope: FlatpakScope) -> Option<Vec<String>> {
-    match verb {
-        "FLATPAK_INSTALL" | "FLATPAK_UPDATE" | "FLATPAK_REMOVE" => {
-            if rest.is_empty() {
-                return None;
-            }
-            let subcommand = match verb {
-                "FLATPAK_INSTALL" => "install",
-                "FLATPAK_UPDATE" => "update",
-                _ => "uninstall",
-            };
-            Some(vec![
-                subcommand.into(),
-                scope.flag().into(),
-                "--noninteractive".into(),
-                "-y".into(),
-                "-v".into(),
-                rest.into(),
-            ])
-        }
-        "FLATPAK_REMOTE_ADD" => {
-            let (name, url) = rest.split_once(' ')?;
-            if name.is_empty() || url.is_empty() {
-                return None;
-            }
-            Some(vec![
-                "remote-add".into(),
-                scope.flag().into(),
-                "--if-not-exists".into(),
-                name.into(),
-                url.into(),
-            ])
-        }
-        "FLATPAK_REMOTE_REMOVE" => {
-            if rest.is_empty() {
-                return None;
-            }
-            Some(vec![
-                "remote-delete".into(),
-                scope.flag().into(),
-                rest.into(),
-            ])
-        }
-        _ => None,
-    }
+    let command = flatpak_args::parse(verb, rest)?.ok()?;
+    Some(
+        flatpak_args::args(&command, scope.flag(), true)
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    )
 }
 
 enum WorkerMsg {
@@ -258,6 +225,7 @@ mod tests {
                 "remote-add".to_string(),
                 "--user".to_string(),
                 "--if-not-exists".to_string(),
+                "--".to_string(),
                 "flathub".to_string(),
                 "https://flathub.org/repo/flathub.flatpakrepo".to_string(),
             ])
@@ -267,12 +235,55 @@ mod tests {
             Some(vec![
                 "remote-delete".to_string(),
                 "--system".to_string(),
+                "--".to_string(),
                 "flathub".to_string(),
             ])
         );
         assert_eq!(
             argv_for("FLATPAK_REMOTE_ADD", "onlyname", FlatpakScope::User),
             None
+        );
+    }
+
+    #[test]
+    fn user_scope_rejects_option_like_and_malformed_arguments() {
+        for (verb, rest) in [
+            ("FLATPAK_REMOTE_ADD", "--from https://flathub.org/x"),
+            ("FLATPAK_REMOTE_ADD", "my remote https://flathub.org/x"),
+            ("FLATPAK_REMOTE_REMOVE", "-rf"),
+            ("FLATPAK_INSTALL", "flathub --reinstall"),
+            ("FLATPAK_REMOVE", "--all"),
+        ] {
+            assert_eq!(
+                argv_for(verb, rest, FlatpakScope::User),
+                None,
+                "{verb} {rest}"
+            );
+        }
+    }
+
+    #[test]
+    fn install_names_the_rows_remote_and_branch() {
+        assert_eq!(
+            argv_for(
+                "FLATPAK_INSTALL",
+                "flathub-beta org.example.App//beta",
+                FlatpakScope::User
+            ),
+            Some(
+                [
+                    "install",
+                    "--user",
+                    "--noninteractive",
+                    "-y",
+                    "-v",
+                    "--",
+                    "flathub-beta",
+                    "org.example.App//beta"
+                ]
+                .map(String::from)
+                .to_vec()
+            )
         );
     }
 
@@ -377,7 +388,7 @@ mod tests {
         {
             let finished = finished.clone();
             session.run_batch(
-                vec!["FLATPAK_INSTALL org.example.App".into()],
+                vec!["FLATPAK_INSTALL flathub org.example.App//stable".into()],
                 Box::new(move |ok| finished.set(Some(ok))),
             );
         }

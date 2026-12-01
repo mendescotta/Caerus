@@ -14,6 +14,9 @@ pub mod repo_names;
 pub mod transaction;
 pub mod transaction_preview;
 
+#[cfg(feature = "flatpak")]
+#[path = "../../../shared/flatpak_args.rs"]
+pub mod flatpak_args;
 #[path = "../../../shared/progress.rs"]
 pub mod progress;
 

@@ -1,3 +1,5 @@
+#[path = "../../shared/flatpak_args.rs"]
+mod flatpak_args;
 #[path = "../../shared/progress.rs"]
 mod progress;
 
@@ -143,107 +145,25 @@ fn argv_for(verb: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-fn argv_for_flatpak<'a>(verb: &str, rest: &'a str) -> Option<Vec<&'a str>> {
-    if matches!(
-        verb,
-        "FLATPAK_INSTALL" | "FLATPAK_UPDATE" | "FLATPAK_REMOVE"
-    ) && !valid_flatpak_ref(rest)
-    {
-        return None;
-    }
-    Some(match verb {
-        "FLATPAK_INSTALL" => vec![
-            "flatpak",
-            "install",
-            "--system",
-            "-y",
-            "--noninteractive",
-            "--",
-            rest,
-        ],
-        "FLATPAK_UPDATE" => vec![
-            "flatpak",
-            "update",
-            "--system",
-            "-y",
-            "--noninteractive",
-            "--",
-            rest,
-        ],
-        "FLATPAK_REMOVE" => vec![
-            "flatpak",
-            "uninstall",
-            "--system",
-            "-y",
-            "--noninteractive",
-            "--",
-            rest,
-        ],
-        "FLATPAK_REMOTE_ADD" => {
-            let (name, url) = rest.split_once(' ')?;
-            if !valid_flatpak_remote_name(name) || !valid_repo_url(url) {
-                return None;
-            }
-            vec![
-                "flatpak",
-                "remote-add",
-                "--system",
-                "--if-not-exists",
-                "--",
-                name,
-                url,
-            ]
-        }
-        "FLATPAK_REMOTE_REMOVE" => {
-            if !valid_flatpak_remote_name(rest) {
-                return None;
-            }
-            vec!["flatpak", "remote-delete", "--system", "--", rest]
-        }
-        _ => return None,
-    })
-}
-
-/// A Flatpak application ref or ID: starts with an ASCII alphanumeric, and
-/// otherwise restricted to ASCII alphanumerics plus `._-/`, so it can never
-/// contain a URL scheme (no `:`), a leading `-` (so flatpak never reads it
-/// as an option), or whitespace. Control characters are already rejected
-/// for every line in `main`'s read loop.
-///
-/// This also rules out the arguments `flatpak install` sniffs by content
-/// rather than by `--` position: a path ending in `.flatpak` (bundle), a
-/// URL ending in `.flatpakref`, or an `oci:`/`oci-archive:`/`docker://`
-/// reference — all of which the charset above already excludes via `:`,
-/// but the suffix checks are kept as a defence-in-depth belt-and-suspenders.
-/// Valid: `org.example.App`, `app/org.example.App/x86_64/stable`.
-fn valid_flatpak_ref(value: &str) -> bool {
-    value.len() <= 255
-        && value
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphanumeric())
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
-        && !value.ends_with(".flatpak")
-        && !value.ends_with(".flatpakref")
-}
-
-/// A Flatpak remote name: a `valid_flatpak_ref` with no path separator,
-/// since remote names are never hierarchical.
-fn valid_flatpak_remote_name(value: &str) -> bool {
-    valid_flatpak_ref(value) && !value.contains('/')
+/// The full `flatpak` argv for a FLATPAK_* line, always in the system
+/// installation. `None` if `verb` is not a Flatpak verb; `Some(Err(..))`
+/// if it is, but its arguments were rejected.
+fn flatpak_argv<'a>(verb: &str, rest: &'a str) -> Option<Result<Vec<&'a str>, &'static str>> {
+    Some(flatpak_args::parse(verb, rest)?.map(|command| {
+        let mut argv = vec!["flatpak"];
+        argv.extend(flatpak_args::args(&command, "--system", false));
+        argv
+    }))
 }
 
 fn handle_flatpak(verb: &str, rest: &str) -> bool {
-    let Some(argv) = argv_for_flatpak(verb, rest) else {
-        return false;
-    };
-    if rest.is_empty() {
-        reply("ERROR no argument specified");
-        return true;
+    match flatpak_argv(verb, rest) {
+        None => return false,
+        Some(Err(reason)) => reply(&format!("ERROR {reason}")),
+        Some(Ok(argv)) => {
+            respond_ok_or(run_command(&argv) == Some(0), "flatpak operation failed");
+        }
     }
-    respond_ok_or(run_command(&argv) == Some(0), "flatpak operation failed");
     true
 }
 
@@ -309,12 +229,7 @@ fn repo_dir_lock(dir: &str) -> Result<std::fs::File, String> {
     open_locked(&std::path::Path::new(dir).join(".caerus.lock"))
 }
 
-fn valid_repo_url(url: &str) -> bool {
-    !url.chars().any(|c| c.is_control() || c.is_whitespace())
-        && ["https://", "http://", "ftp://", "file://", "/"]
-            .iter()
-            .any(|scheme| url.starts_with(scheme))
-}
+use flatpak_args::valid_repo_url;
 
 fn add_repo(url: &str) -> Result<(), String> {
     if has_control_char(url) {
@@ -1146,88 +1061,45 @@ mod tests {
     #[test]
     fn flatpak_verbs_map_to_system_scope_argv() {
         assert_eq!(
-            argv_for_flatpak("FLATPAK_INSTALL", "org.example.App"),
-            Some(vec![
+            flatpak_argv("FLATPAK_INSTALL", "flathub org.example.App//stable"),
+            Some(Ok(vec![
                 "flatpak",
                 "install",
                 "--system",
-                "-y",
                 "--noninteractive",
-                "--",
-                "org.example.App"
-            ])
-        );
-        assert_eq!(
-            argv_for_flatpak("FLATPAK_UPDATE", "org.example.App"),
-            Some(vec![
-                "flatpak",
-                "update",
-                "--system",
                 "-y",
-                "--noninteractive",
-                "--",
-                "org.example.App"
-            ])
-        );
-        assert_eq!(
-            argv_for_flatpak("FLATPAK_REMOVE", "org.example.App"),
-            Some(vec![
-                "flatpak",
-                "uninstall",
-                "--system",
-                "-y",
-                "--noninteractive",
-                "--",
-                "org.example.App"
-            ])
-        );
-        assert_eq!(
-            argv_for_flatpak(
-                "FLATPAK_REMOTE_ADD",
-                "flathub https://flathub.org/repo/flathub.flatpakrepo"
-            ),
-            Some(vec![
-                "flatpak",
-                "remote-add",
-                "--system",
-                "--if-not-exists",
                 "--",
                 "flathub",
-                "https://flathub.org/repo/flathub.flatpakrepo"
-            ])
+                "org.example.App//stable"
+            ]))
         );
         assert_eq!(
-            argv_for_flatpak("FLATPAK_REMOTE_REMOVE", "flathub"),
-            Some(vec![
+            flatpak_argv("FLATPAK_REMOTE_REMOVE", "flathub"),
+            Some(Ok(vec![
                 "flatpak",
                 "remote-delete",
                 "--system",
                 "--",
                 "flathub"
-            ])
+            ]))
         );
-        assert_eq!(argv_for_flatpak("NOT_A_REAL_VERB", "x"), None);
+        assert_eq!(flatpak_argv("NOT_A_REAL_VERB", "x"), None);
     }
 
     #[test]
-    fn flatpak_verbs_reject_option_like_or_malformed_arguments() {
-        // A ref/remote name starting with '-' must never reach `flatpak` as
-        // a positional argument, where it could be read as an option.
-        assert_eq!(argv_for_flatpak("FLATPAK_INSTALL", "-rf"), None);
-        assert_eq!(argv_for_flatpak("FLATPAK_UPDATE", "-y"), None);
-        assert_eq!(argv_for_flatpak("FLATPAK_REMOVE", "--system"), None);
-        assert_eq!(argv_for_flatpak("FLATPAK_REMOTE_REMOVE", "-rf"), None);
+    fn rejected_flatpak_arguments_get_a_specific_error_not_unknown_command() {
         assert_eq!(
-            argv_for_flatpak("FLATPAK_REMOTE_ADD", "-rf https://flathub.org/x"),
-            None
+            flatpak_argv("FLATPAK_INSTALL", "flathub -x"),
+            Some(Err("invalid flatpak ref"))
         );
-        // A remote-add URL must use a scheme `valid_repo_url` accepts, same
-        // as XBPS repository URLs.
         assert_eq!(
-            argv_for_flatpak("FLATPAK_REMOTE_ADD", "flathub javascript:alert(1)"),
-            None
+            flatpak_argv("FLATPAK_REMOVE", ""),
+            Some(Err("invalid flatpak ref"))
         );
-        assert_eq!(argv_for_flatpak("FLATPAK_INSTALL", ""), None);
+        assert_eq!(
+            flatpak_argv("FLATPAK_REMOTE_ADD", "flathub javascript:alert(1)"),
+            Some(Err("invalid repository URL"))
+        );
     }
 
     #[test]
@@ -1328,29 +1200,6 @@ mod tests {
         assert!(!valid_apk_package_name("../payload"));
         assert!(!valid_apk_package_name("/tmp/payload.apk"));
         assert!(!valid_apk_package_name("payload.apk"));
-    }
-
-    #[test]
-    fn flatpak_refs_reject_bundles_and_url_schemes() {
-        assert!(valid_flatpak_ref("org.example.App"));
-        assert!(valid_flatpak_ref("app/org.example.App/x86_64/stable"));
-        assert!(!valid_flatpak_ref("/tmp/x.flatpak"));
-        assert!(!valid_flatpak_ref("x.flatpakref"));
-        assert!(!valid_flatpak_ref("https://host/x.flatpakref"));
-        assert!(!valid_flatpak_ref("docker://x"));
-        assert!(!valid_flatpak_ref("oci:x"));
-        assert!(!valid_flatpak_ref("oci-archive:x"));
-        assert!(!valid_flatpak_ref("-x"));
-        assert!(!valid_flatpak_ref(""));
-        assert!(!valid_flatpak_ref("../payload"));
-    }
-
-    #[test]
-    fn flatpak_remote_names_reject_path_separators() {
-        assert!(valid_flatpak_remote_name("flathub"));
-        assert!(!valid_flatpak_remote_name("app/org.example.App"));
-        assert!(!valid_flatpak_remote_name("docker://x"));
-        assert!(!valid_flatpak_remote_name("-x"));
     }
 
     #[test]

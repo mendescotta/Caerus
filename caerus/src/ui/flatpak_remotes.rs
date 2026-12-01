@@ -2,10 +2,11 @@
 //! shell, but with no fingerprint/key-trust step — Flatpak remotes use a
 //! different trust model (GPG signing baked into the repo itself), not the
 //! XBPS rpool fingerprint-confirmation flow.
+use crate::backend::flatpak_args::{valid_remote_name, valid_repo_url};
 use crate::backend::flatpak_session::FlatpakScope;
 use crate::backend::session::Session;
 use crate::ui::dialog_util::{cancel_button_row, close_button, modal_window, present_focused};
-use crate::ui::flatpak_page::{scope_toggle_row, session_for_scope};
+use crate::ui::flatpak_page::{run_flatpak, scope_toggle_row, SystemActionGuard};
 use gtk::glib;
 use gtk::prelude::*;
 use std::cell::Cell;
@@ -127,6 +128,7 @@ struct Inner {
     // keeps alive.
     dlg: glib::WeakRef<gtk::Window>,
     system_session: Rc<dyn Session>,
+    guard: SystemActionGuard,
     scope: Rc<Cell<FlatpakScope>>,
     remotes_list: gtk::ListBox,
     on_changed: Box<dyn Fn()>,
@@ -137,8 +139,30 @@ struct Inner {
     refresh_seq: Cell<u64>,
 }
 
-fn current_session(inner: &Inner) -> Rc<dyn Session> {
-    session_for_scope(inner.scope.get(), &inner.system_session)
+/// Runs `commands` in the dialog's current scope, through the same
+/// guarded path as the Flatpak page's own actions.
+fn run_in_scope(
+    inner: &Inner,
+    parent: &gtk::Window,
+    commands: &[String],
+    title: &str,
+    done: impl Fn(bool) + 'static,
+) {
+    run_flatpak(
+        Some(parent),
+        inner.scope.get(),
+        &inner.system_session,
+        &inner.guard,
+        commands,
+        title,
+        done,
+    );
+}
+
+/// Whether the add-remote form holds something the protocol will accept,
+/// so Add is only enabled when the command can actually be sent.
+fn valid_new_remote(name: &str, url: &str) -> bool {
+    valid_remote_name(name) && valid_repo_url(url)
 }
 
 /// Upgrades `inner.dlg`. `None` only if the dialog window itself has
@@ -320,10 +344,9 @@ fn render_remotes(inner: &Rc<Inner>, add_flathub: &gtk::Button, remotes: Vec<Fla
                 let inner_weak = Rc::downgrade(&inner3);
                 let add_flathub = add_flathub.clone();
                 let commands = vec![format!("FLATPAK_REMOTE_REMOVE {name2}")];
-                let session = current_session(&inner3);
-                crate::ui::apply_dialog::run_recorded(
-                    Some(&dlg),
-                    &session,
+                run_in_scope(
+                    &inner3,
+                    &dlg,
                     &commands,
                     "Removing Remote",
                     move |_success| {
@@ -348,6 +371,7 @@ fn render_remotes(inner: &Rc<Inner>, add_flathub: &gtk::Button, remotes: Vec<Fla
 pub fn show(
     parent: Option<&gtk::Window>,
     system_session: Rc<dyn Session>,
+    guard: SystemActionGuard,
     scope: Rc<Cell<FlatpakScope>>,
     on_changed: impl Fn() + 'static,
     on_scope_changed: impl Fn(FlatpakScope) + 'static,
@@ -384,10 +408,32 @@ pub fn show(
 
     close_button(&outer, &dlg, 4);
     dlg.set_default_widget(Some(&add_btn));
+    add_btn.set_sensitive(false);
+    add_btn.set_tooltip_text(Some(
+        "Name: letters, digits, '.', '_' or '-', starting with a letter or digit. \
+         URL: https://, http://, ftp://, file:// or an absolute path, no spaces.",
+    ));
+    {
+        let update_add = {
+            let add_btn = add_btn.clone();
+            let name_entry = name_entry.clone();
+            let url_entry = url_entry.clone();
+            move || {
+                add_btn.set_sensitive(valid_new_remote(
+                    name_entry.text().trim(),
+                    url_entry.text().trim(),
+                ));
+            }
+        };
+        let update_for_url = update_add.clone();
+        name_entry.connect_changed(move |_| update_add());
+        url_entry.connect_changed(move |_| update_for_url());
+    }
 
     let inner = Rc::new(Inner {
         dlg: dlg.downgrade(),
         system_session,
+        guard,
         scope: scope.clone(),
         remotes_list,
         on_changed: Box::new(on_changed),
@@ -416,17 +462,10 @@ pub fn show(
             let inner2 = inner.clone();
             let add_flathub2 = add_flathub_for_refresh.clone();
             let commands = vec![format!("FLATPAK_REMOTE_ADD flathub {FLATHUB_URL}")];
-            let session = current_session(&inner);
-            crate::ui::apply_dialog::run_recorded(
-                Some(&dlg),
-                &session,
-                &commands,
-                "Adding Flathub",
-                move |_success| {
-                    refresh(&inner2, &add_flathub2);
-                    (inner2.on_changed)();
-                },
-            );
+            run_in_scope(&inner, &dlg, &commands, "Adding Flathub", move |_success| {
+                refresh(&inner2, &add_flathub2);
+                (inner2.on_changed)();
+            });
         });
     }
     {
@@ -435,7 +474,7 @@ pub fn show(
         add_btn.connect_clicked(move |_| {
             let name = name_entry.text().trim().to_string();
             let url = url_entry.text().trim().to_string();
-            if name.is_empty() || url.is_empty() {
+            if !valid_new_remote(&name, &url) {
                 return;
             }
             let Some(dlg) = dlg_of(&inner) else {
@@ -446,17 +485,10 @@ pub fn show(
             let commands = vec![format!("FLATPAK_REMOTE_ADD {name} {url}")];
             name_entry.set_text("");
             url_entry.set_text("");
-            let session = current_session(&inner);
-            crate::ui::apply_dialog::run_recorded(
-                Some(&dlg),
-                &session,
-                &commands,
-                "Adding Remote",
-                move |_success| {
-                    refresh(&inner2, &add_flathub2);
-                    (inner2.on_changed)();
-                },
-            );
+            run_in_scope(&inner, &dlg, &commands, "Adding Remote", move |_success| {
+                refresh(&inner2, &add_flathub2);
+                (inner2.on_changed)();
+            });
         });
     }
 
@@ -479,6 +511,18 @@ mod tests {
                 url: "https://dl.flathub.org/repo/".into()
             }]
         );
+    }
+
+    #[test]
+    fn add_remote_form_rejects_names_and_urls_flatpak_would_misread() {
+        assert!(valid_new_remote(
+            "flathub",
+            "https://dl.flathub.org/repo/flathub.flatpakrepo"
+        ));
+        assert!(!valid_new_remote("my remote", "https://example.org/repo"));
+        assert!(!valid_new_remote("--from", "https://example.org/repo"));
+        assert!(!valid_new_remote("ok", "not a url"));
+        assert!(!valid_new_remote("", "https://example.org/repo"));
     }
 
     #[test]

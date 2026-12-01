@@ -25,6 +25,13 @@ impl FlatpakPage {
         }
     }
 
+    pub fn guard_system_actions(
+        &self,
+        _try_begin: impl Fn() -> bool + 'static,
+        _end: impl Fn() + 'static,
+    ) {
+    }
+
     pub fn widget(&self) -> &gtk::Widget {
         self.widget.upcast_ref()
     }

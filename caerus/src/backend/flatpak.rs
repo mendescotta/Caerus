@@ -135,15 +135,71 @@ fn query(args: &[&str]) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|error| format!("Invalid Flatpak output: {error}"))
 }
 
+/// An installed app hides every remote's offer of the same (id, branch):
+/// Flatpak can't install a ref twice in one installation. Offers of an app
+/// that isn't installed are deduplicated by (id, branch, remote) instead,
+/// so the same ID on two remotes (flathub and flathub-beta) or two
+/// branches stays two rows, and every action can name exactly which one it
+/// means.
 fn merge_apps(installed: Vec<FlatpakApp>, available: Vec<FlatpakApp>) -> Vec<FlatpakApp> {
+    let installed_refs: std::collections::BTreeSet<_> = installed
+        .iter()
+        .map(|app| (app.id.clone(), app.branch.clone()))
+        .collect();
     let mut apps = BTreeMap::new();
-    for app in installed.into_iter().chain(available) {
-        apps.entry(app.id.clone()).or_insert(app);
+    for app in installed.into_iter().chain(
+        available
+            .into_iter()
+            .filter(|app| !installed_refs.contains(&(app.id.clone(), app.branch.clone()))),
+    ) {
+        apps.entry((app.id.clone(), app.branch.clone(), app.remote.clone()))
+            .or_insert(app);
     }
     apps.into_values().collect()
 }
 
-fn load_apps(scope: FlatpakScope) -> Result<Vec<FlatpakApp>, String> {
+/// `<id>//<branch>`: a partial ref Flatpak resolves for the current arch.
+/// Naming the branch keeps install/update/remove unambiguous when more
+/// than one branch of an app is installed or offered.
+fn app_ref(app: &FlatpakApp) -> String {
+    if app.branch.is_empty() {
+        app.id.clone()
+    } else {
+        format!("{}//{}", app.id, app.branch)
+    }
+}
+
+pub fn install_command(app: &FlatpakApp) -> String {
+    format!("FLATPAK_INSTALL {} {}", app.remote, app_ref(app))
+}
+
+pub fn update_command(app: &FlatpakApp) -> String {
+    format!("FLATPAK_UPDATE {}", app_ref(app))
+}
+
+pub fn remove_command(app: &FlatpakApp) -> String {
+    format!("FLATPAK_REMOVE {}", app_ref(app))
+}
+
+/// One load's result. `warnings` lists the parts that failed without
+/// failing the whole load (an unreachable remote, say), so installed apps
+/// stay visible and manageable.
+#[derive(Debug, Default)]
+pub struct Catalogue {
+    pub apps: Vec<FlatpakApp>,
+    pub warnings: Vec<String>,
+}
+
+fn load_apps(scope: FlatpakScope) -> Result<Catalogue, String> {
+    load_apps_with(scope, query)
+}
+
+/// Only listing the installed apps is fatal; listing remotes, or any one
+/// remote's catalogue, failing becomes a warning instead.
+fn load_apps_with(
+    scope: FlatpakScope,
+    query: impl Fn(&[&str]) -> Result<String, String>,
+) -> Result<Catalogue, String> {
     let scope_flag = scope.flag();
     let installed = parse_flatpak_list(&query(&[
         "list",
@@ -151,23 +207,33 @@ fn load_apps(scope: FlatpakScope) -> Result<Vec<FlatpakApp>, String> {
         "--app",
         "--columns=application:full,name:full,version:full,branch:full,origin:full,size",
     ])?);
-    let remotes = query(&["remotes", scope_flag, "--columns=name:full"])?;
+    let mut warnings = Vec::new();
+    let remotes = query(&["remotes", scope_flag, "--columns=name:full"]).unwrap_or_else(|e| {
+        warnings.push(e);
+        String::new()
+    });
     let mut available = Vec::new();
     for remote in remotes.lines().filter(|name| !name.is_empty()) {
-        available.extend(parse_remote_ls(
+        match query(&[
+            "remote-ls",
+            scope_flag,
+            "--app",
+            "--cached",
+            "--columns=application:full,name:full,version:full,branch:full,installed-size",
+            "--",
             remote,
-            &query(&[
-                "remote-ls",
-                scope_flag,
-                "--app",
-                "--cached",
-                "--columns=application:full,name:full,version:full,branch:full,installed-size",
-                "--",
-                remote,
-            ])?,
-        ));
+        ]) {
+            Ok(output) => available.extend(parse_remote_ls(remote, &output)),
+            Err(e) => warnings.push(e),
+        }
     }
-    Ok(merge_apps(installed, available))
+    for warning in &warnings {
+        eprintln!("caerus: {warning}");
+    }
+    Ok(Catalogue {
+        apps: merge_apps(installed, available),
+        warnings,
+    })
 }
 
 /// Tracks exactly when a load request should be sent to the worker thread,
@@ -234,6 +300,7 @@ struct Inner {
     list: gio::ListStore,
     scheduler: RefCell<LoadScheduler>,
     error: RefCell<Option<String>>,
+    warnings: RefCell<Vec<String>>,
     scope: Cell<FlatpakScope>,
     reload: mpsc::Sender<FlatpakScope>,
     on_update: RefCell<Vec<Box<dyn Fn()>>>,
@@ -285,6 +352,7 @@ impl FlatpakStore {
             list: gio::ListStore::new::<FlatpakAppObject>(),
             scheduler: RefCell::new(LoadScheduler::default()),
             error: RefCell::new(None),
+            warnings: RefCell::new(Vec::new()),
             scope: Cell::new(initial_scope),
             reload,
             on_update: RefCell::new(Vec::new()),
@@ -301,14 +369,19 @@ impl FlatpakStore {
                     .reply(reply_scope == inner.scope.get());
                 if action.apply {
                     match result {
-                        Ok(apps) => {
+                        Ok(catalogue) => {
                             inner.error.replace(None);
-                            let objects: Vec<_> =
-                                apps.into_iter().map(FlatpakAppObject::new).collect();
+                            inner.warnings.replace(catalogue.warnings);
+                            let objects: Vec<_> = catalogue
+                                .apps
+                                .into_iter()
+                                .map(FlatpakAppObject::new)
+                                .collect();
                             inner.list.splice(0, inner.list.n_items(), &objects);
                         }
                         Err(error) => {
                             eprintln!("caerus: {error}");
+                            inner.warnings.replace(Vec::new());
                             inner.error.replace(Some(error));
                         }
                     }
@@ -359,6 +432,12 @@ impl FlatpakStore {
     /// scope, if it failed. Cleared on the next successful load.
     pub fn error(&self) -> Option<String> {
         self.inner.error.borrow().clone()
+    }
+
+    /// Parts of the most recent successful load that failed without
+    /// failing it (an unreachable remote's catalogue, say).
+    pub fn warnings(&self) -> Vec<String> {
+        self.inner.warnings.borrow().clone()
     }
 
     /// Registers a callback run after every state change (`loading()`,
@@ -454,6 +533,93 @@ mod tests {
         assert!(action.apply);
         assert!(!action.resend, "no request should be in flight anymore");
         assert!(sched.request(), "scheduler must be ready to send again");
+    }
+
+    /// A fake `flatpak` for `load_apps_with`: answers `list` with one
+    /// installed app, `remotes` with `remotes`, and `remote-ls` for each
+    /// remote from `listings` (a missing entry fails, like an unreachable
+    /// remote with no cache).
+    fn fake_query<'a>(
+        remotes: Result<&'a str, &'a str>,
+        listings: &'a [(&'a str, &'a str)],
+    ) -> impl Fn(&[&str]) -> Result<String, String> + 'a {
+        move |args: &[&str]| match args[0] {
+            "list" => Ok("org.example.Installed\tInstalled\t1\tstable\tflathub\t1\n".into()),
+            "remotes" => remotes.map(String::from).map_err(String::from),
+            "remote-ls" => {
+                let remote = *args.last().unwrap();
+                listings
+                    .iter()
+                    .find(|(name, _)| *name == remote)
+                    .map(|(_, out)| (*out).to_string())
+                    .ok_or_else(|| format!("flatpak remote-ls {remote} failed: unreachable"))
+            }
+            other => panic!("unexpected flatpak subcommand {other}"),
+        }
+    }
+
+    #[test]
+    fn one_unreachable_remote_keeps_installed_apps_and_other_remotes() {
+        let listings = [("flathub", "org.example.Other\tOther\t1\tstable\t3\n")];
+        let catalogue = load_apps_with(
+            FlatpakScope::User,
+            fake_query(Ok("flathub\nbroken\n"), &listings),
+        )
+        .expect("a partial failure must not fail the whole load");
+        let ids: Vec<_> = catalogue.apps.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["org.example.Installed", "org.example.Other"]);
+        assert_eq!(catalogue.warnings.len(), 1);
+        assert!(
+            catalogue.warnings[0].contains("broken"),
+            "{:?}",
+            catalogue.warnings
+        );
+    }
+
+    #[test]
+    fn failing_remote_listing_still_shows_installed_apps() {
+        let catalogue = load_apps_with(FlatpakScope::User, fake_query(Err("no remotes"), &[]))
+            .expect("installed apps must still load");
+        assert_eq!(catalogue.apps.len(), 1);
+        assert!(catalogue.apps[0].installed);
+        assert_eq!(catalogue.warnings.len(), 1);
+    }
+
+    #[test]
+    fn same_id_on_another_remote_or_branch_is_its_own_row() {
+        let installed = parse_flatpak_list("org.example.App\tApp\t1\tstable\tflathub\t1\n");
+        let mut available = parse_remote_ls("flathub", "org.example.App\tApp\t1\tstable\t1\n");
+        available.extend(parse_remote_ls(
+            "flathub-beta",
+            "org.example.App\tApp\t2\tbeta\t1\n",
+        ));
+        let apps = merge_apps(installed, available);
+        assert_eq!(apps.len(), 2, "{apps:?}");
+        assert!(apps.iter().any(|a| a.installed && a.remote == "flathub"));
+        assert!(apps
+            .iter()
+            .any(|a| !a.installed && a.remote == "flathub-beta" && a.branch == "beta"));
+    }
+
+    #[test]
+    fn commands_carry_the_rows_remote_and_branch() {
+        let app = FlatpakApp {
+            id: "org.example.App".into(),
+            branch: "beta".into(),
+            remote: "flathub-beta".into(),
+            ..FlatpakApp::default()
+        };
+        assert_eq!(
+            install_command(&app),
+            "FLATPAK_INSTALL flathub-beta org.example.App//beta"
+        );
+        assert_eq!(update_command(&app), "FLATPAK_UPDATE org.example.App//beta");
+        assert_eq!(remove_command(&app), "FLATPAK_REMOVE org.example.App//beta");
+        let no_branch = FlatpakApp {
+            branch: String::new(),
+            ..app
+        };
+        assert_eq!(remove_command(&no_branch), "FLATPAK_REMOVE org.example.App");
     }
 
     #[test]

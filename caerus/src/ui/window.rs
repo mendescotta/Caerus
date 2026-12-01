@@ -564,6 +564,7 @@ fn build_window_state(
         });
     }
     wire_workflows(&state);
+    wire_flatpak_guard(&state);
     wire_up(&state);
     wire_keyboard_shortcuts(&state);
 
@@ -1599,6 +1600,35 @@ const BLOCKED_MESSAGE: &str =
 /// package state, so no new action may start.
 fn actions_blocked(state: &WindowState) -> bool {
     state.action_busy.get() || state.store.is_loading() || state.syncing.get()
+}
+
+/// System-scope Flatpak actions share the privileged session with the
+/// window's own actions, so they obey the same busy rules: refused while a
+/// sync, reload or transaction runs, and blocking those while they run.
+fn wire_flatpak_guard(state: &Rc<WindowState>) {
+    let Some(page) = &state.workflows.flatpak_page else {
+        return;
+    };
+    let for_begin = Rc::downgrade(state);
+    let for_end = Rc::downgrade(state);
+    page.guard_system_actions(
+        move || {
+            let Some(state) = for_begin.upgrade() else {
+                return false;
+            };
+            if actions_blocked(&state) {
+                show_toast(&state, BLOCKED_MESSAGE);
+                return false;
+            }
+            set_action_busy(&state, true);
+            true
+        },
+        move || {
+            if let Some(state) = for_end.upgrade() {
+                set_action_busy(&state, false);
+            }
+        },
+    );
 }
 
 fn set_loading(state: &Rc<WindowState>, loading: bool) {
