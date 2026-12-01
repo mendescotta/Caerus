@@ -1,4 +1,4 @@
-use crate::backend::transaction::Transaction;
+use crate::backend::session::Session;
 use crate::ui::dialog_util::{cancel_button_row, close_button, modal_window, present_focused};
 use gtk::prelude::*;
 use std::cell::RefCell;
@@ -378,7 +378,7 @@ fn apk_repository_files() -> Vec<(std::path::PathBuf, bool)> {
 
 struct Inner {
     dlg: gtk::Window,
-    session: Transaction,
+    session: Rc<dyn Session>,
     repos_list: gtk::ListBox,
     on_changed: Box<dyn Fn()>,
 }
@@ -505,7 +505,11 @@ fn repo_row(row_box: gtk::Box) -> gtk::ListBoxRow {
     row
 }
 
-pub fn show(parent: Option<&gtk::Window>, session: &Transaction, on_changed: impl Fn() + 'static) {
+pub fn show(
+    parent: Option<&gtk::Window>,
+    session: &Rc<dyn Session>,
+    on_changed: impl Fn() + 'static,
+) {
     let (dlg, outer) = modal_window("Repositories", parent, true, (500, 380), 8);
 
     let repos_scroll = gtk::ScrolledWindow::new();
@@ -571,14 +575,14 @@ pub fn show(parent: Option<&gtk::Window>, session: &Transaction, on_changed: imp
                 let url3 = url_for_run.clone();
                 let commands = vec![format!("ADDREPO {}", url_for_run), "SYNC".to_string()];
                 let seen_fp: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-                let log_id = inner2.session.connect_log({
+                let log_id = inner2.session.connect_log(Box::new({
                     let seen_fp = seen_fp.clone();
                     move |line| {
                         if let Some(fp) = fingerprint_from_log(line) {
                             *seen_fp.borrow_mut() = Some(fp);
                         }
                     }
-                });
+                }));
                 crate::ui::apply_dialog::run_recorded(
                     Some(&inner2.dlg),
                     &inner2.session,

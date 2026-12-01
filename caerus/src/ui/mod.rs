@@ -1,4 +1,9 @@
 pub mod alternatives_dialog;
+#[cfg(feature = "appimage")]
+pub mod appimage_page;
+#[cfg(not(feature = "appimage"))]
+#[path = "appimage_page_stub.rs"]
+pub mod appimage_page;
 pub mod apply_confirm;
 pub mod apply_dialog;
 pub mod custom_filters_dialog;
@@ -7,6 +12,13 @@ pub mod detail_pane;
 pub mod dialog_util;
 pub mod file_owner_dialog;
 pub mod filter_sidebar;
+#[cfg(feature = "flatpak")]
+pub mod flatpak_page;
+#[cfg(not(feature = "flatpak"))]
+#[path = "flatpak_page_stub.rs"]
+pub mod flatpak_page;
+#[cfg(feature = "flatpak")]
+pub mod flatpak_remotes;
 pub mod history_dialog;
 pub mod package_list;
 pub mod remove_confirm;

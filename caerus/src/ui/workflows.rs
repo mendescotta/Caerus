@@ -1,11 +1,17 @@
 //! Task pages layered over the existing package store and privileged actions.
+use super::appimage_page::AppImagePage;
 use super::catalog::CATALOG;
 use super::discover::Discover;
+use super::flatpak_page::FlatpakPage;
 use super::updates_page::{UpdatesPage, UpgradeRequest};
+use crate::backend::appimage::AppImageStore;
+use crate::backend::flatpak::FlatpakStore;
+use crate::backend::flatpak_session::FlatpakScope;
 use crate::backend::package::Package;
+use crate::backend::session::Session;
 use gio::prelude::*;
 use gtk::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 type PackageCallback = Rc<RefCell<Option<Box<dyn Fn(&str)>>>>;
@@ -19,11 +25,22 @@ pub struct Workflows {
     pub history: gtk::Button,
     updates: UpdatesPage,
     pub discovery: Discover,
+    // Consumed by the row-action and remote-dialog tasks later in the plan.
+    #[allow(dead_code)]
+    pub flatpak_page: Option<FlatpakPage>,
+    #[allow(dead_code)]
+    pub appimage_page: AppImagePage,
     open_package: PackageCallback,
 }
 
 impl Workflows {
-    pub fn new(packages: &impl IsA<gtk::Widget>) -> Self {
+    pub fn new(
+        packages: &impl IsA<gtk::Widget>,
+        flatpak: Option<FlatpakStore>,
+        flatpak_system_session: Rc<dyn Session>,
+        flatpak_scope: Rc<Cell<FlatpakScope>>,
+        appimage: AppImageStore,
+    ) -> Self {
         let stack = gtk::Stack::new();
         stack.set_vexpand(true);
         stack.set_hhomogeneous(false);
@@ -39,11 +56,21 @@ impl Workflows {
         let mut first = None;
         let updates_button = gtk::ToggleButton::with_label("Updates");
         let discover_button = gtk::ToggleButton::with_label("Discover");
-        for (name, label) in [
+        let flatpak_page =
+            flatpak.map(|store| FlatpakPage::new(store, flatpak_system_session, flatpak_scope));
+        let appimage_page = AppImagePage::new(appimage);
+        let mut entries = vec![
             ("packages", "Packages"),
             ("updates", "Updates"),
             ("discover", "Discover"),
-        ] {
+        ];
+        if flatpak_page.is_some() {
+            entries.push(("flatpak", "Flatpak"));
+        }
+        if crate::backend::appimage::appimage_available() {
+            entries.push(("appimage", "AppImages"));
+        }
+        for (name, label) in entries {
             let button = match name {
                 "updates" => updates_button.clone(),
                 "discover" => discover_button.clone(),
@@ -92,6 +119,10 @@ impl Workflows {
         stack.add_named(updates.widget(), Some("updates"));
         let discovery = Discover::new(open_package.clone());
         stack.add_named(discovery.widget(), Some("discover"));
+        if let Some(page) = &flatpak_page {
+            stack.add_named(page.widget(), Some("flatpak"));
+        }
+        stack.add_named(appimage_page.widget(), Some("appimage"));
         Self {
             stack,
             navigation,
@@ -101,6 +132,8 @@ impl Workflows {
             history,
             updates,
             discovery,
+            flatpak_page,
+            appimage_page,
             open_package,
         }
     }
@@ -176,6 +209,25 @@ mod tests {
     use crate::ui::package_list::PackageList;
     use std::cell::Cell;
 
+    fn test_system_session() -> Rc<dyn Session> {
+        Rc::new(crate::backend::flatpak_session::FlatpakSession::new(
+            FlatpakScope::User,
+        ))
+    }
+
+    fn nav_has_button(navigation: &gtk::Box, label: &str) -> bool {
+        let mut child = navigation.first_child();
+        while let Some(widget) = child {
+            if let Some(button) = widget.downcast_ref::<gtk::ToggleButton>() {
+                if button.label().as_deref() == Some(label) {
+                    return true;
+                }
+            }
+            child = widget.next_sibling();
+        }
+        false
+    }
+
     #[test]
     #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
     fn task_pages_and_package_search_follow_available_backend_data() {
@@ -198,8 +250,19 @@ mod tests {
                 ..package("gimp", PkgState::Installed)
             },
         ];
-        let pages = Workflows::new(&gtk::Box::new(gtk::Orientation::Vertical, 0));
+        let pages = Workflows::new(
+            &gtk::Box::new(gtk::Orientation::Vertical, 0),
+            None,
+            test_system_session(),
+            Rc::new(Cell::new(FlatpakScope::User)),
+            AppImageStore::new(),
+        );
         pages.set_loading(false);
+        assert_eq!(
+            crate::backend::appimage::appimage_available(),
+            nav_has_button(&pages.navigation, "AppImages"),
+            "the AppImages nav button must appear iff the feature is compiled in"
+        );
         pages.refresh_packages(&packages);
         assert_eq!(pages.updates_button.label().as_deref(), Some("Updates (1)"));
         let probe = pages.updates.probe();
@@ -337,6 +400,18 @@ mod tests {
             count,
             "failed data must not start an upgrade"
         );
+
+        assert!(pages.flatpak_page.is_none());
+        assert!(pages.stack.child_by_name("flatpak").is_none());
+        let flatpak_pages = Workflows::new(
+            &gtk::Box::new(gtk::Orientation::Vertical, 0),
+            Some(FlatpakStore::new(FlatpakScope::User)),
+            test_system_session(),
+            Rc::new(Cell::new(FlatpakScope::User)),
+            AppImageStore::new(),
+        );
+        assert!(flatpak_pages.flatpak_page.is_some());
+        assert!(flatpak_pages.stack.child_by_name("flatpak").is_some());
 
         let store = PackageStore::new();
         let list = PackageList::new(store.clone());

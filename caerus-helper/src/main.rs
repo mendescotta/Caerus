@@ -1,3 +1,5 @@
+#[path = "../../shared/flatpak_args.rs"]
+mod flatpak_args;
 #[path = "../../shared/progress.rs"]
 mod progress;
 
@@ -143,6 +145,28 @@ fn argv_for(verb: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// The full `flatpak` argv for a FLATPAK_* line, always in the system
+/// installation. `None` if `verb` is not a Flatpak verb; `Some(Err(..))`
+/// if it is, but its arguments were rejected.
+fn flatpak_argv<'a>(verb: &str, rest: &'a str) -> Option<Result<Vec<&'a str>, &'static str>> {
+    Some(flatpak_args::parse(verb, rest)?.map(|command| {
+        let mut argv = vec!["flatpak"];
+        argv.extend(flatpak_args::args(&command, "--system", false));
+        argv
+    }))
+}
+
+fn handle_flatpak(verb: &str, rest: &str) -> bool {
+    match flatpak_argv(verb, rest) {
+        None => return false,
+        Some(Err(reason)) => reply(&format!("ERROR {reason}")),
+        Some(Ok(argv)) => {
+            respond_ok_or(run_command(&argv) == Some(0), "flatpak operation failed");
+        }
+    }
+    true
+}
+
 fn run_pkg_command(verb: &str, pkgs: &[String], err_msg: &str) {
     if uses_apk() && pkgs.iter().any(|name| !valid_apk_package_name(name)) {
         respond_ok_or(false, "invalid APK package name");
@@ -205,12 +229,7 @@ fn repo_dir_lock(dir: &str) -> Result<std::fs::File, String> {
     open_locked(&std::path::Path::new(dir).join(".caerus.lock"))
 }
 
-fn valid_repo_url(url: &str) -> bool {
-    !url.chars().any(|c| c.is_control() || c.is_whitespace())
-        && ["https://", "http://", "ftp://", "file://", "/"]
-            .iter()
-            .any(|scheme| url.starts_with(scheme))
-}
+use flatpak_args::valid_repo_url;
 
 fn add_repo(url: &str) -> Result<(), String> {
     if has_control_char(url) {
@@ -729,6 +748,7 @@ fn handle_line(line: &str) {
             reply("ERROR repository key pinning is not supported by the APK backend");
         }
         "SYNC_TRUST" => handle_sync_trust(rest),
+        _ if handle_flatpak(verb, rest) => {}
         _ if handle_repo(verb, rest) => {}
         _ => reply(&format!("ERROR unknown command: {line}")),
     }
@@ -1036,6 +1056,50 @@ mod tests {
     #[test]
     fn unknown_verb_has_no_mapping() {
         assert_eq!(argv_for("NOT_A_REAL_VERB"), None);
+    }
+
+    #[test]
+    fn flatpak_verbs_map_to_system_scope_argv() {
+        assert_eq!(
+            flatpak_argv("FLATPAK_INSTALL", "flathub org.example.App//stable"),
+            Some(Ok(vec![
+                "flatpak",
+                "install",
+                "--system",
+                "--noninteractive",
+                "-y",
+                "--",
+                "flathub",
+                "org.example.App//stable"
+            ]))
+        );
+        assert_eq!(
+            flatpak_argv("FLATPAK_REMOTE_REMOVE", "flathub"),
+            Some(Ok(vec![
+                "flatpak",
+                "remote-delete",
+                "--system",
+                "--",
+                "flathub"
+            ]))
+        );
+        assert_eq!(flatpak_argv("NOT_A_REAL_VERB", "x"), None);
+    }
+
+    #[test]
+    fn rejected_flatpak_arguments_get_a_specific_error_not_unknown_command() {
+        assert_eq!(
+            flatpak_argv("FLATPAK_INSTALL", "flathub -x"),
+            Some(Err("invalid flatpak ref"))
+        );
+        assert_eq!(
+            flatpak_argv("FLATPAK_REMOVE", ""),
+            Some(Err("invalid flatpak ref"))
+        );
+        assert_eq!(
+            flatpak_argv("FLATPAK_REMOTE_ADD", "flathub javascript:alert(1)"),
+            Some(Err("invalid repository URL"))
+        );
     }
 
     #[test]

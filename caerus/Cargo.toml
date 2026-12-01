@@ -26,7 +26,20 @@ serde = { version = "1", features = ["derive"], optional = true }
 # build-time choice (whoever builds Caerus picks one or the other), not
 # something a single binary detects per-machine at runtime.
 [features]
-default = ["xbps"]
+default = ["xbps", "flatpak", "appimage"]
+# On by default: a build with this feature still runs fine on a machine
+# with no `flatpak` binary installed — the Flatpak nav entry and page
+# simply don't exist, decided once at startup by probing PATH, not a
+# per-machine build choice like `adwaita` above. Disable with
+# `--no-default-features --features xbps` (or `apk`) only to build
+# Caerus without any Flatpak code at all.
+flatpak = []
+# On by default, same reasoning as `flatpak` above, but with no runtime
+# probe at all: this feature never shells out to an external AppImage
+# tool, it only ever acts on files the user explicitly picks. Reuses the
+# `serde_json` dependency already optional behind `apk` for GitHub API
+# parsing — no new crate.
+appimage = ["dep:serde_json"]
 xbps = ["dep:xbps-sys"]
 apk = ["dep:serde_json", "dep:serde"]
 adwaita = ["dep:adw"]

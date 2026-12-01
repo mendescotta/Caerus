@@ -614,6 +614,12 @@ fn build(inner: Rc<Inner>) {
                     };
                     on_checkbox_toggled(cb, &obj, &store, &on_marks_changed);
                 });
+                // SAFETY: this checkbox is created once here, in
+                // `connect_setup`, and this is the only place that sets
+                // "toggle-handler-id" on it — every other access (below,
+                // and in `revert_checkbox_if_still_bound`) only reads it
+                // as the same `glib::SignalHandlerId` type, for as long as
+                // this same checkbox widget exists.
                 unsafe {
                     cb.set_data("toggle-handler-id", handler_id);
                 }
@@ -640,8 +646,12 @@ fn build(inner: Rc<Inner>) {
                     pkg_state_tooltip(p.state, p.mark)
                 ))]);
 
+                // SAFETY: set with this exact type under this key, once,
+                // when this checkbox was created above; never cleared.
                 let handler_id = unsafe { cb.data::<glib::SignalHandlerId>("toggle-handler-id") };
                 if let Some(id) = handler_id {
+                    // SAFETY: `data()` just confirmed this pointer is
+                    // still valid for a `SignalHandlerId` on this widget.
                     let id_ref = unsafe { id.as_ref() };
                     cb.block_signal(id_ref);
                     cb.set_active(p.mark != PkgMark::None);
@@ -1341,8 +1351,13 @@ fn revert_checkbox_if_still_bound(
     if obj.name() != expected_name {
         return;
     }
+    // SAFETY: same key/type the checkbox's `connect_setup` closure set on
+    // it once and nothing else overwrites, confirmed still bound to `obj`
+    // above.
     let handler_id = unsafe { cb.data::<glib::SignalHandlerId>("toggle-handler-id") };
     if let Some(id) = handler_id {
+        // SAFETY: `data()` just confirmed this pointer is still valid for
+        // a `SignalHandlerId` on this widget.
         let id_ref = unsafe { id.as_ref() };
         cb.block_signal(id_ref);
         cb.set_active(false);

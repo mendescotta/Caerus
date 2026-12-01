@@ -14,5 +14,47 @@ pub mod repo_names;
 pub mod transaction;
 pub mod transaction_preview;
 
+#[cfg(feature = "flatpak")]
+#[path = "../../../shared/flatpak_args.rs"]
+pub mod flatpak_args;
 #[path = "../../../shared/progress.rs"]
 pub mod progress;
+
+pub mod session;
+
+#[cfg(feature = "flatpak")]
+#[allow(dead_code)]
+pub mod flatpak;
+#[cfg(not(feature = "flatpak"))]
+#[path = "flatpak_stub.rs"]
+pub mod flatpak;
+
+#[cfg(feature = "flatpak")]
+#[allow(dead_code)]
+pub mod flatpak_progress;
+
+#[cfg(feature = "flatpak")]
+#[allow(dead_code)]
+pub mod flatpak_session;
+#[cfg(not(feature = "flatpak"))]
+#[path = "flatpak_session_stub.rs"]
+pub mod flatpak_session;
+
+#[cfg(feature = "appimage")]
+#[allow(dead_code)]
+pub mod appimage;
+#[cfg(not(feature = "appimage"))]
+#[path = "appimage_stub.rs"]
+pub mod appimage;
+#[cfg(feature = "appimage")]
+#[allow(dead_code)]
+pub mod appimage_desktop;
+#[cfg(feature = "appimage")]
+#[allow(dead_code)]
+pub mod appimage_elf;
+#[cfg(feature = "appimage")]
+#[allow(dead_code)]
+pub mod appimage_update;
+#[cfg(feature = "appimage")]
+#[allow(dead_code)]
+pub mod appimage_update_source;
