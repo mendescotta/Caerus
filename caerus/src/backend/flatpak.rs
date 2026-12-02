@@ -11,6 +11,8 @@ pub struct FlatpakApp {
     pub remote: String,
     pub installed: bool,
     pub installed_size: u64,
+    /// Details from the remote's AppStream data, when it has any.
+    pub meta: Option<std::sync::Arc<crate::backend::flatpak_appstream::AppMeta>>,
 }
 
 // --columns is available in Flatpak 1.2+. Flags checked against 1.18.6.
@@ -42,6 +44,7 @@ fn parse_rows(output: &str, remote: Option<&str>) -> Vec<FlatpakApp> {
                 remote: remote.unwrap_or(fields[4]).into(),
                 installed: remote.is_none(),
                 installed_size: parse_size(fields[expected - 1]),
+                meta: None,
             })
         })
         .collect()
@@ -190,8 +193,93 @@ pub struct Catalogue {
     pub warnings: Vec<String>,
 }
 
-fn load_apps(scope: FlatpakScope) -> Result<Catalogue, String> {
-    load_apps_with(scope, query)
+/// A load's catalogue, plus the remotes whose AppStream data is missing or
+/// stale and worth refreshing afterwards.
+fn load_apps(scope: FlatpakScope) -> (Result<Catalogue, String>, Vec<String>) {
+    match load_apps_with(scope, query) {
+        Ok(mut catalogue) => {
+            let stale = attach_appstream(&mut catalogue.apps, scope, query);
+            (Ok(catalogue), stale)
+        }
+        Err(e) => (Err(e), Vec::new()),
+    }
+}
+
+/// Downloads `remotes`' AppStream data; true if any of it changed.
+fn refresh_appstream(scope: FlatpakScope, remotes: &[String]) -> bool {
+    let mut refreshed = false;
+    for remote in remotes {
+        match query(&["update", scope.flag(), "--appstream", "--", remote]) {
+            Ok(_) => refreshed = true,
+            Err(e) => eprintln!("caerus: could not refresh AppStream data for {remote}: {e}"),
+        }
+    }
+    refreshed
+}
+
+/// AppStream data older than this is refreshed (after the catalogue is
+/// shown, never before).
+const APPSTREAM_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// The directory of `scope`'s Flatpak installation.
+fn installation_dir(scope: FlatpakScope) -> Option<std::path::PathBuf> {
+    let (var, fallback) = match scope {
+        FlatpakScope::User => ("FLATPAK_USER_DIR", None),
+        FlatpakScope::System => ("FLATPAK_SYSTEM_DIR", Some("/var/lib/flatpak")),
+    };
+    std::env::var_os(var)
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| match fallback {
+            Some(path) => Some(path.into()),
+            None => crate::backend::user_dirs::xdg_home("XDG_DATA_HOME", ".local/share")
+                .map(|data| data.join("flatpak")),
+        })
+}
+
+/// Gives each app its remote's AppStream details (summary, icon,
+/// categories…) from the data already on disk; never touches the network.
+/// Returns the remotes whose data is missing or a week old, for the worker
+/// to refresh once the catalogue is shown. Best effort: a remote without
+/// usable data just leaves its apps without details, and is logged rather
+/// than reported as a catalogue warning, since every app is still listed
+/// and manageable.
+fn attach_appstream(
+    apps: &mut [FlatpakApp],
+    scope: FlatpakScope,
+    query: impl Fn(&[&str]) -> Result<String, String>,
+) -> Vec<String> {
+    use crate::backend::flatpak_appstream as appstream;
+    let Some(installation) = installation_dir(scope) else {
+        return Vec::new();
+    };
+    let arch = match query(&["--default-arch"]) {
+        Ok(arch) if !arch.trim().is_empty() => arch.trim().to_string(),
+        _ => return Vec::new(),
+    };
+    let mut stale = Vec::new();
+    let remotes: std::collections::BTreeSet<String> =
+        apps.iter().map(|app| app.remote.clone()).collect();
+    let mut details = std::collections::HashMap::new();
+    for remote in remotes.iter().filter(|r| !r.is_empty()) {
+        let dir = appstream::appstream_dir(&installation, remote, &arch);
+        if appstream::is_stale(&dir, APPSTREAM_MAX_AGE) {
+            stale.push(remote.clone());
+        }
+        match appstream::load(&dir) {
+            Ok(catalogue) => {
+                details.insert(remote.clone(), catalogue);
+            }
+            Err(e) => eprintln!("caerus: {e}"),
+        }
+    }
+    for app in apps {
+        app.meta = details
+            .get(&app.remote)
+            .and_then(|catalogue| catalogue.get(&app.id))
+            .cloned();
+    }
+    stale
 }
 
 /// Only listing the installed apps is fatal; listing remotes, or any one
@@ -286,6 +374,15 @@ impl LoadScheduler {
     }
 }
 
+/// What the worker sends back.
+enum Reply {
+    /// A load request's answer.
+    Loaded(FlatpakScope, Result<Catalogue, String>),
+    /// AppStream data for this scope was refreshed after a load; worth
+    /// loading again to pick up the new details.
+    Refreshed(FlatpakScope),
+}
+
 struct ReplyAction {
     /// Whether this reply's results answer the current scope and should be
     /// applied to the list/error state.
@@ -342,8 +439,24 @@ impl FlatpakStore {
         let _ = std::thread::Builder::new()
             .name("caerus-flatpak-worker".into())
             .spawn(move || {
+                // Remotes already refreshed (or tried) this session, so a
+                // failing download is not retried on every reload.
+                let mut tried = std::collections::HashSet::new();
                 while let Ok(scope) = requests.recv() {
-                    if results.send((scope, load_apps(scope))).is_err() {
+                    let (result, stale) = load_apps(scope);
+                    // The catalogue first: refreshing AppStream data goes
+                    // over the network and must not hold up the list.
+                    if results.send(Reply::Loaded(scope, result)).is_err() {
+                        break;
+                    }
+                    let stale: Vec<_> = stale
+                        .into_iter()
+                        .filter(|remote| tried.insert((scope, remote.clone())))
+                        .collect();
+                    if !stale.is_empty()
+                        && refresh_appstream(scope, &stale)
+                        && results.send(Reply::Refreshed(scope)).is_err()
+                    {
                         break;
                     }
                 }
@@ -362,7 +475,18 @@ impl FlatpakStore {
             let Some(inner) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            while let Ok((reply_scope, result)) = replies.try_recv() {
+            while let Ok(reply) = replies.try_recv() {
+                let (reply_scope, result) = match reply {
+                    Reply::Loaded(scope, result) => (scope, result),
+                    // New details on disk: reload the scope they are for,
+                    // through the scheduler like any other reload.
+                    Reply::Refreshed(scope) => {
+                        if scope == inner.scope.get() && inner.scheduler.borrow_mut().request() {
+                            send_load_request(&inner);
+                        }
+                        continue;
+                    }
+                };
                 let action = inner
                     .scheduler
                     .borrow_mut()
@@ -676,5 +800,25 @@ mod tests {
         assert_eq!(apps.len(), 1);
         assert!(!apps[0].installed);
         assert_eq!(apps[0].remote, "flathub");
+    }
+
+    /// Loads this machine's real user catalogue through the `flatpak` CLI.
+    /// Read-only: loading never refreshes AppStream data itself.
+    #[test]
+    #[ignore = "runs the real flatpak CLI against the user installation; run with --ignored"]
+    fn real_user_catalogue_gets_appstream_details() {
+        if !flatpak_available() {
+            return;
+        }
+        let (catalogue, _stale) = load_apps(FlatpakScope::User);
+        let catalogue = catalogue.unwrap();
+        let with_details = catalogue.apps.iter().filter(|a| a.meta.is_some()).count();
+        eprintln!("{} apps, {with_details} with details", catalogue.apps.len());
+        if !catalogue.apps.is_empty() {
+            assert!(
+                with_details * 2 > catalogue.apps.len(),
+                "most apps get details"
+            );
+        }
     }
 }

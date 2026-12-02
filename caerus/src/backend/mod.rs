@@ -36,6 +36,8 @@ pub mod flatpak;
 pub mod flatpak;
 
 #[cfg(feature = "flatpak")]
+pub mod flatpak_appstream;
+#[cfg(feature = "flatpak")]
 pub mod flatpak_progress;
 
 #[cfg(feature = "flatpak")]

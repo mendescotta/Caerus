@@ -188,30 +188,3 @@ pub fn label_cell(item: &gtk::ListItem) {
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     item.set_child(Some(&label));
 }
-
-/// A resizable text column whose cells are `label_cell`s filled by `bind`.
-#[cfg(feature = "flatpak")]
-pub fn text_column(title: &str, bind: impl Fn(&gtk::ListItem) + 'static) -> gtk::ColumnViewColumn {
-    let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(move |_, item| {
-        if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
-            label_cell(item);
-        }
-    });
-    factory.connect_bind(move |_, item| {
-        if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
-            bind(item);
-        }
-    });
-    let col = gtk::ColumnViewColumn::new(Some(title), Some(factory));
-    col.set_resizable(true);
-    col
-}
-
-/// Sets the text of a `label_cell`.
-#[cfg(feature = "flatpak")]
-pub fn set_label_text(item: &gtk::ListItem, text: &str) {
-    if let Some(label) = item.child().and_downcast::<gtk::Label>() {
-        label.set_text(text);
-    }
-}
