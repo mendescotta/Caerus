@@ -632,6 +632,7 @@ fn exec_capable_runner_dir(preferred: &Path) -> Result<(PathBuf, Option<ScratchG
 /// the whole image). Fails, touching nothing, if the file can't be
 /// extracted or carries no desktop entry.
 fn extract(source_path: &Path) -> Result<Extracted, String> {
+    use std::os::unix::fs::OpenOptionsExt;
     // Extraction runs the file itself, so never run one that isn't an
     // AppImage: an arbitrary program or script renamed `.AppImage` would
     // otherwise execute just by being added.
@@ -653,7 +654,6 @@ fn extract(source_path: &Path) -> Result<Extracted, String> {
         let (runner_dir, guard) = exec_capable_runner_dir(&tmp_dir)?;
         runner_scratch = guard;
         runner = runner_dir.join("runner.AppImage");
-        use std::os::unix::fs::OpenOptionsExt;
         let mut out = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
