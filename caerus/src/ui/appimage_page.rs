@@ -4,7 +4,9 @@
 //! Each integrated AppImage is a card in the style of Discover's app cards:
 //! its icon, name and version, a Launch button, and its update controls.
 use crate::backend::appimage::{AppImageApp, AppImageAppObject, AppImageStore};
-use crate::backend::appimage_update::{apply_update, check_update, UpdateCheck, UpdateProgress};
+use crate::backend::appimage_update::{
+    apply_update, check_update, Release, UpdateCheck, UpdateProgress,
+};
 use crate::backend::appimage_update_source::{parse_update_source, UpdateSource};
 use crate::ui::dialog_util::{cancel_button_row, modal_window, run_async};
 use gio::prelude::*;
@@ -54,15 +56,83 @@ impl BusyIds {
     }
 }
 
+/// Where an app's update check stands.
+#[derive(Clone, Debug, PartialEq)]
+enum CheckStatus {
+    /// Running; the number identifies this request.
+    Running(u64),
+    Done(UpdateCheck),
+}
+
+/// Update checks per installation. An entry belongs to the exact install
+/// it was started for (the whole `AppImageApp`, not only its desktop path,
+/// which a later install of the same name reuses), and a running check's
+/// result is accepted only while its entry is still the one it started:
+/// removing or updating the app forgets the entry, so a late result is
+/// dropped instead of being offered to whatever is installed by then.
+#[derive(Default)]
+struct Checks {
+    next_request: u64,
+    entries: HashMap<PathBuf, (AppImageApp, CheckStatus)>,
+}
+
+impl Checks {
+    /// Starts a check for `app`; returns its request number.
+    fn begin(&mut self, app: &AppImageApp) -> u64 {
+        self.next_request += 1;
+        let request = self.next_request;
+        self.entries.insert(
+            app.desktop_path.clone(),
+            (app.clone(), CheckStatus::Running(request)),
+        );
+        request
+    }
+
+    /// Records `result` for `request`; `false` (and nothing recorded) if
+    /// that check was superseded or its app forgotten meanwhile.
+    fn finish(&mut self, app: &AppImageApp, request: u64, result: UpdateCheck) -> bool {
+        match self.entries.get_mut(&app.desktop_path) {
+            Some((owner, status)) if owner == app && *status == CheckStatus::Running(request) => {
+                *status = CheckStatus::Done(result);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn forget(&mut self, id: &Path) {
+        self.entries.remove(id);
+    }
+
+    /// The check for exactly this install, if any.
+    fn status(&self, app: &AppImageApp) -> Option<CheckStatus> {
+        self.entries
+            .get(&app.desktop_path)
+            .filter(|(owner, _)| owner == app)
+            .map(|(_, status)| status.clone())
+    }
+
+    /// The release the finished check for this install offers.
+    fn release(&self, app: &AppImageApp) -> Option<Release> {
+        match self.status(app)? {
+            CheckStatus::Done(check) => check.release().cloned(),
+            CheckStatus::Running(_) => None,
+        }
+    }
+}
+
 /// Page-wide state the cards share. Holds no card widgets, so cards can
 /// capture it strongly without a reference cycle.
 struct State {
     store: AppImageStore,
     error_label: gtk::Label,
     busy: BusyIds,
-    /// The last update check per app, so a card rebuilt by a reload still
-    /// shows it (and still offers its release).
-    checks: RefCell<HashMap<PathBuf, UpdateCheck>>,
+    /// Update checks, kept here rather than on a card so a card rebuilt by
+    /// a reload still shows them.
+    checks: RefCell<Checks>,
+    /// The card currently showing each app. Cards are rebuilt on every
+    /// reload; work that finishes later reports to this one.
+    cards: RefCell<HashMap<PathBuf, (AppImageApp, WeakCardParts)>>,
 }
 
 impl State {
@@ -73,6 +143,31 @@ impl State {
 
     fn clear_error(&self) {
         self.error_label.set_visible(false);
+    }
+
+    /// The live card showing exactly this install, if any.
+    fn card_for(&self, app: &AppImageApp) -> Option<CardParts> {
+        let cards = self.cards.borrow();
+        let (owner, parts) = cards.get(&app.desktop_path)?;
+        (owner == app).then(|| parts.upgrade()).flatten()
+    }
+
+    /// Shows this install's check status on its current card.
+    fn render_check(&self, app: &AppImageApp) {
+        let (Some(parts), Some(status)) = (self.card_for(app), self.checks.borrow().status(app))
+        else {
+            return;
+        };
+        match status {
+            CheckStatus::Running(_) => {
+                parts.check.set_sensitive(false);
+                parts.set_detail("Checking for updates…");
+            }
+            CheckStatus::Done(check) => {
+                parts.check.set_sensitive(true);
+                parts.show_check(app, &check);
+            }
+        }
     }
 
     fn show_busy(&self, name: &str) {
@@ -186,6 +281,15 @@ impl CardParts {
         for button in [&self.update, &self.check, &self.remove] {
             button.set_sensitive(!busy);
         }
+    }
+
+    /// Busy, and also not launchable: removal trashes the AppImage before
+    /// its desktop entry. A failed removal's reload rebuilds the card with
+    /// Launch back.
+    fn set_removing(&self) {
+        self.set_busy(true);
+        self.launch.set_sensitive(false);
+        self.set_detail("Removing…");
     }
 
     /// Shows `progress` on this card until the update it belongs to ends
@@ -348,12 +452,17 @@ fn card(state: &Rc<State>, app: AppImageApp) -> gtk::Widget {
         parts.launch.set_visible(false);
         parts.check.set_visible(false);
         parts.set_detail("AppImage file is missing — Remove cleans up its launcher");
-    } else if let Some(check) = state.checks.borrow().get(&id) {
-        parts.show_check(&app, check);
+    }
+    state
+        .cards
+        .borrow_mut()
+        .insert(id.clone(), (app.clone(), parts.downgrade()));
+    if app.appimage_path.exists() {
+        state.render_check(&app);
     }
     match state.busy.get(&id) {
         Some(Busy::Updating(progress)) => parts.follow_progress(state, id.clone(), progress),
-        Some(Busy::Removing) => parts.set_busy(true),
+        Some(Busy::Removing) => parts.set_removing(),
         None => {}
     }
 
@@ -384,32 +493,25 @@ fn connect_launch(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
 
 fn connect_check(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
     let state = Rc::downgrade(state);
-    let weak_parts = parts.downgrade();
     let app = app.clone();
-    parts.check.connect_clicked(move |button| {
-        button.set_sensitive(false);
-        let state = state.clone();
-        let weak_parts = weak_parts.clone();
+    parts.check.connect_clicked(move |_| {
+        let Some(state) = state.upgrade() else { return };
+        let request = state.checks.borrow_mut().begin(&app);
+        state.render_check(&app);
+        let state = Rc::downgrade(&state);
         let app_for_check = app.clone();
         let app = app.clone();
         run_async(
             move || check_update(&app_for_check),
             move |result| {
+                let Some(state) = state.upgrade() else { return };
                 // A spawn failure or a worker panic is reported the same
                 // way a check that ran but failed is.
                 let result = result.unwrap_or_else(UpdateCheck::CheckFailed);
-                if let Some(state) = state.upgrade() {
-                    state
-                        .checks
-                        .borrow_mut()
-                        .insert(app.desktop_path.clone(), result.clone());
-                }
-                // The card may have been rebuilt (or the page closed) while
-                // the check ran; a rebuilt card picks the result up from
-                // `checks` the next time it is built.
-                if let Some(parts) = weak_parts.upgrade() {
-                    parts.check.set_sensitive(true);
-                    parts.show_check(&app, &result);
+                // Shown on whichever card shows this install now; dropped
+                // if the app was removed or updated meanwhile.
+                if state.checks.borrow_mut().finish(&app, request, result) {
+                    state.render_check(&app);
                 }
             },
         );
@@ -427,13 +529,8 @@ fn connect_update(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
         if !is_github(&app) {
             return;
         }
-        let Some(release) = state
-            .checks
-            .borrow()
-            .get(&app.desktop_path)
-            .and_then(UpdateCheck::release)
-            .cloned()
-        else {
+        // The release shown on this card: both come from the same entry.
+        let Some(release) = state.checks.borrow().release(&app) else {
             return;
         };
         let progress: SharedProgress = Arc::default();
@@ -465,7 +562,7 @@ fn connect_update(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
                 match result.and_then(|r| r) {
                     Ok(_) => {
                         // The check described the version just replaced.
-                        state.checks.borrow_mut().remove(&id);
+                        state.checks.borrow_mut().forget(&id);
                         state.clear_error();
                     }
                     Err(message) => state.show_error(&message),
@@ -497,9 +594,10 @@ fn connect_remove(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
                 state.show_busy(&app.name);
                 return;
             }
-            if let Some(parts) = weak_parts.upgrade() {
-                parts.set_busy(true);
-                parts.set_detail("Removing…");
+            // A running check's result would describe a removed app.
+            state.checks.borrow_mut().forget(&app.desktop_path);
+            if let Some(parts) = state.card_for(&app).or_else(|| weak_parts.upgrade()) {
+                parts.set_removing();
             }
             let app = app.clone();
             let id = app.desktop_path.clone();
@@ -514,7 +612,7 @@ fn connect_remove(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
                         return;
                     };
                     state.busy.release(&id);
-                    state.checks.borrow_mut().remove(&id);
+                    state.checks.borrow_mut().forget(&id);
                     match result.and_then(|r| r) {
                         Ok(()) => state.clear_error(),
                         Err(message) => state.show_error(&message),
@@ -598,6 +696,7 @@ impl AppImagePage {
             error_label,
             busy: BusyIds::default(),
             checks: RefCell::default(),
+            cards: RefCell::default(),
         });
 
         {
@@ -751,6 +850,66 @@ mod tests {
         });
     }
 
+    fn github_app(path: &str, version: &str) -> AppImageApp {
+        AppImageApp {
+            name: "App".into(),
+            desktop_path: "/apps/app-appimage.desktop".into(),
+            appimage_path: path.into(),
+            update_source: "github:me/app@latest:*.AppImage".into(),
+            version: version.into(),
+            ..Default::default()
+        }
+    }
+
+    fn found(tag: &str) -> UpdateCheck {
+        UpdateCheck::Available(Release {
+            tag: tag.into(),
+            download_url: format!("https://example.com/{tag}.AppImage"),
+            revision: String::new(),
+            sha256: None,
+            size: None,
+        })
+    }
+
+    #[test]
+    fn a_late_check_never_reaches_an_app_installed_under_the_same_name() {
+        let mut checks = Checks::default();
+        let old = github_app("/apps/app-appimage.appimage", "v1");
+        let request = checks.begin(&old);
+        // Removed while the check runs, then a same-named AppImage added:
+        // the same desktop path, a different install.
+        checks.forget(&old.desktop_path);
+        let new = github_app("/apps/app-appimage.appimage", "v5");
+        assert!(!checks.finish(&old, request, found("v2")));
+        assert_eq!(checks.status(&new), None);
+        assert_eq!(checks.release(&new), None, "no Update from the old result");
+    }
+
+    #[test]
+    fn a_result_is_offered_only_to_the_install_it_was_checked_for() {
+        let mut checks = Checks::default();
+        let app = github_app("/apps/a.appimage", "v1");
+        let request = checks.begin(&app);
+        assert_eq!(checks.status(&app), Some(CheckStatus::Running(request)));
+        assert_eq!(checks.release(&app), None, "no Update while checking");
+        assert!(checks.finish(&app, request, found("v2")));
+        assert_eq!(checks.release(&app).unwrap().tag, "v2");
+        // The same path now holding another version (updated elsewhere).
+        let other = github_app("/apps/a.appimage", "v2");
+        assert_eq!(checks.release(&other), None);
+    }
+
+    #[test]
+    fn only_the_newest_check_for_an_app_is_kept() {
+        let mut checks = Checks::default();
+        let app = github_app("/apps/a.appimage", "v1");
+        let first = checks.begin(&app);
+        let second = checks.begin(&app);
+        assert!(checks.finish(&app, second, found("v3")));
+        assert!(!checks.finish(&app, first, UpdateCheck::CheckFailed("x".into())));
+        assert_eq!(checks.release(&app).unwrap().tag, "v3");
+    }
+
     /// Renders the page with cards in each state to
     /// `$CAERUS_SCREENSHOT_DIR/appimage-page.png` for a visual check.
     #[test]
@@ -812,14 +971,14 @@ mod tests {
                     ..fixture("Gone App", "1.0", "", false)
                 },
             ];
-            state.checks.borrow_mut().insert(
-                apps[0].desktop_path.clone(),
-                UpdateCheck::Available(release.clone()),
-            );
-            state
-                .checks
-                .borrow_mut()
-                .insert(apps[2].desktop_path.clone(), UpdateCheck::NoSource);
+            for (app, check) in [
+                (&apps[0], UpdateCheck::Available(release.clone())),
+                (&apps[2], UpdateCheck::NoSource),
+            ] {
+                let mut checks = state.checks.borrow_mut();
+                let request = checks.begin(app);
+                checks.finish(app, request, check);
+            }
             let progress: SharedProgress =
                 Arc::new(Mutex::new(Some(UpdateProgress::Downloading {
                     downloaded: 48 << 20,
