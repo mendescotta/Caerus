@@ -7,6 +7,8 @@
 #
 # Usage: scripts/probe-libxbps.sh      (needs libxbps-devel and a C compiler;
 #                                       reads the local pkgdb, changes nothing)
+# Exits 2 if a check could not run (a walk failed or found nothing, a lookup
+# returned no object), so a broken probe never reads as a clean result.
 set -eu
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -22,22 +24,47 @@ static void note(void) {
 	if (!known && nseen < 256) seen[nseen++] = self;
 	pthread_mutex_unlock(&m);
 }
-static int pkgdb_cb(struct xbps_handle *x, xbps_object_t o, const char *k, void *a, bool *d) { note(); return 0; }
-static int repo_cb(struct xbps_repo *r, void *a, bool *d) { note(); return 0; }
-static const char *own(const void *a, const void *b) { return a == b ? "cached (borrowed: never release)" : "fresh (caller owns: release)"; }
+static int calls;
+static int pkgdb_cb(struct xbps_handle *x, xbps_object_t o, const char *k, void *a, bool *d) { note(); __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED); return 0; }
+static int repo_cb(struct xbps_repo *r, void *a, bool *d) { note(); __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED); return 0; }
+static int inconclusive;
+/* A walk that failed or never called back says nothing about threads. */
+static void walk(const char *what, int rc) {
+	if (rc != 0 || calls == 0) {
+		printf("%-36s INCONCLUSIVE (rc %d, %d callbacks)\n", what, rc, calls);
+		inconclusive = 1;
+	} else {
+		printf("%-36s %d thread(s), %d callbacks\n", what, nseen, calls);
+	}
+	nseen = 0; calls = 0;
+}
+/* Two calls returning the same address mean the object is cached on the
+ * handle (borrowed), new addresses mean a fresh object per call (caller
+ * owns it). Identity alone cannot tell a borrowed reference from a newly
+ * retained one; confirm ownership in the libxbps source for this version. */
+static void identity(const char *what, const void *a, const void *b) {
+	if (a == NULL || b == NULL) {
+		printf("%-28s INCONCLUSIVE (no object returned)\n", what);
+		inconclusive = 1;
+	} else {
+		printf("%-28s %s\n", what, a == b ? "same object on both calls (cached)" : "new object per call (fresh)");
+	}
+}
 int main(void) {
 	struct xbps_handle xh = {0}; xh.lock_fd = -1;
 	if (xbps_init(&xh) != 0) { fprintf(stderr, "xbps_init failed\n"); return 1; }
-	nseen = 0; xbps_pkgdb_foreach_cb(&xh, pkgdb_cb, NULL);       printf("xbps_pkgdb_foreach_cb threads:       %d\n", nseen);
-	nseen = 0; xbps_pkgdb_foreach_cb_multi(&xh, pkgdb_cb, NULL); printf("xbps_pkgdb_foreach_cb_multi threads: %d\n", nseen);
-	nseen = 0; xbps_rpool_foreach(&xh, repo_cb, NULL);           printf("xbps_rpool_foreach threads:          %d\n", nseen);
-	printf("xbps_pkgdb_get_pkg:         %s\n", own(xbps_pkgdb_get_pkg(&xh, "xbps"), xbps_pkgdb_get_pkg(&xh, "xbps")));
-	printf("xbps_rpool_get_pkg:         %s\n", own(xbps_rpool_get_pkg(&xh, "xbps"), xbps_rpool_get_pkg(&xh, "xbps")));
-	printf("xbps_pkgdb_get_pkg_revdeps: %s\n", own(xbps_pkgdb_get_pkg_revdeps(&xh, "glibc"), xbps_pkgdb_get_pkg_revdeps(&xh, "glibc")));
-	printf("xbps_pkgdb_get_pkg_files:   %s\n", own(xbps_pkgdb_get_pkg_files(&xh, "xbps"), xbps_pkgdb_get_pkg_files(&xh, "xbps")));
-	printf("xbps_find_pkg_orphans:      %s\n", own(xbps_find_pkg_orphans(&xh, NULL), xbps_find_pkg_orphans(&xh, NULL)));
+	walk("xbps_pkgdb_foreach_cb:", xbps_pkgdb_foreach_cb(&xh, pkgdb_cb, NULL));
+	walk("xbps_pkgdb_foreach_cb_multi:", xbps_pkgdb_foreach_cb_multi(&xh, pkgdb_cb, NULL));
+	walk("xbps_rpool_foreach:", xbps_rpool_foreach(&xh, repo_cb, NULL));
+	identity("xbps_pkgdb_get_pkg:", xbps_pkgdb_get_pkg(&xh, "xbps"), xbps_pkgdb_get_pkg(&xh, "xbps"));
+	identity("xbps_rpool_get_pkg:", xbps_rpool_get_pkg(&xh, "xbps"), xbps_rpool_get_pkg(&xh, "xbps"));
+	identity("xbps_pkgdb_get_pkg_revdeps:", xbps_pkgdb_get_pkg_revdeps(&xh, "glibc"), xbps_pkgdb_get_pkg_revdeps(&xh, "glibc"));
+	identity("xbps_pkgdb_get_pkg_files:", xbps_pkgdb_get_pkg_files(&xh, "xbps"), xbps_pkgdb_get_pkg_files(&xh, "xbps"));
+	identity("xbps_find_pkg_orphans:", xbps_find_pkg_orphans(&xh, NULL), xbps_find_pkg_orphans(&xh, NULL));
+	xbps_rpool_release(&xh);
 	xbps_end(&xh);
-	return 0;
+	if (inconclusive) fprintf(stderr, "some checks were inconclusive; see above\n");
+	return inconclusive ? 2 : 0;
 }
 C
 # Word splitting of the pkg-config flags is intended.

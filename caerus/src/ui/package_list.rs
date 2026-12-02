@@ -620,7 +620,7 @@ fn build(inner: Rc<Inner>) {
                     if cb.is_active() == (obj.pkg().mark != PkgMark::None) {
                         return;
                     }
-                    on_checkbox_toggled(cb, &obj, &store, &on_marks_changed);
+                    on_checkbox_toggled(cb, &li, &obj, &store, &on_marks_changed);
                 });
                 item.set_child(Some(&cb));
             },
@@ -1328,23 +1328,31 @@ fn show_context_menu(
     popover.popup();
 }
 
+/// Puts a checkbox back in step with its package's mark after a cancelled
+/// confirmation — but only if its row still shows that package. Rows are
+/// recycled while a dialog is open; a checkbox now showing another
+/// package must keep that package's state.
 fn revert_checkbox_if_still_bound(
+    li_weak: &glib::object::WeakRef<gtk::ListItem>,
     obj_weak: &glib::object::WeakRef<PackageObject>,
     cb_weak: &glib::object::WeakRef<gtk::CheckButton>,
-    expected_name: &str,
 ) {
-    let (Some(obj), Some(cb)) = (obj_weak.upgrade(), cb_weak.upgrade()) else {
+    let (Some(li), Some(obj), Some(cb)) =
+        (li_weak.upgrade(), obj_weak.upgrade(), cb_weak.upgrade())
+    else {
         return;
     };
-    if obj.name() != expected_name {
+    if li.item().as_ref() != Some(obj.upcast_ref::<glib::Object>()) {
         return;
     }
-    // The mark is None again, so the toggle handler sees no change to make.
-    cb.set_active(false);
+    // Matching the model's mark is a change the toggle handler ignores,
+    // so no mark action is dispatched.
+    cb.set_active(obj.pkg().mark != PkgMark::None);
 }
 
 fn on_checkbox_toggled(
     cb: &gtk::CheckButton,
+    li: &glib::object::WeakRef<gtk::ListItem>,
     obj: &PackageObject,
     store: &PackageStore,
     inner: &Rc<Inner>,
@@ -1365,12 +1373,12 @@ fn on_checkbox_toggled(
     }
 
     let root = cb.root().and_downcast::<gtk::Window>();
+    let li_weak = li.clone();
     let obj_weak = glib::object::ObjectExt::downgrade(obj);
     let cb_weak = glib::object::ObjectExt::downgrade(cb);
-    let name_for_revert = name.clone();
     let on_result = move |proceed: bool| {
         if !proceed {
-            revert_checkbox_if_still_bound(&obj_weak, &cb_weak, &name_for_revert);
+            revert_checkbox_if_still_bound(&li_weak, &obj_weak, &cb_weak);
         }
     };
     if state == PkgState::NotInstalled {

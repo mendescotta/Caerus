@@ -94,7 +94,13 @@ pub(super) fn worker_main(cmd_rx: mpsc::Receiver<Cmd>, result_tx: mpsc::Sender<L
 
     if inited {
         // SAFETY: `xh` was initialized by do_reload and is ended once here.
-        unsafe { xbps_sys::xbps_end(&mut xh) };
+        // `xbps_end` only releases pkgdb; the repository pool is released
+        // first, as every other teardown here does, so no queued pool
+        // entry outlives the handle it points at.
+        unsafe {
+            xbps_sys::xbps_rpool_release(&mut xh);
+            xbps_sys::xbps_end(&mut xh);
+        }
     }
 }
 
@@ -389,11 +395,16 @@ fn do_reload(xh: &mut xbps_sys::xbps_handle, inited: &mut bool) -> LoadResult {
         // walk is no slower here (well under a millisecond once pkgdb is
         // loaded).
         let pkgdb_rc = xbps_sys::xbps_pkgdb_foreach_cb(xh, Some(pkgdb_cb), ht_ptr(&mut ht));
-        if pkgdb_rc != 0 {
-            eprintln!(
-                "caerus: xbps_pkgdb_foreach_cb returned {pkgdb_rc} — installed-package \
-                 data may be incomplete"
-            );
+        // A missing pkgdb (a fresh root) is -ENOENT and correctly means
+        // nothing is installed. Any other failure happened before a single
+        // installed entry was read: publishing the repository-only rows
+        // would show every installed package as not installed, so keep the
+        // last good inventory and report the error instead.
+        if pkgdb_rc != 0 && pkgdb_rc != -libc::ENOENT {
+            return LoadResult::Err(format!(
+                "could not read the installed-package database: {}",
+                std::io::Error::from_raw_os_error(pkgdb_rc.abs())
+            ));
         }
 
         crate::startup::trace("installed package metadata read");
@@ -752,6 +763,12 @@ fn preview_transaction(ops: &[PreviewOp]) -> Result<TransactionPreview, Transact
             )));
         }
         let result = run_preview_ops(&mut xh, ops);
+        // `xbps_end` does not free the transaction a preview builds; the
+        // result above already owns copies of everything it read from it.
+        if !xh.transd.is_null() {
+            xbps_sys::xbps_object_release(xh.transd.cast());
+            xh.transd = std::ptr::null_mut();
+        }
         xbps_sys::xbps_rpool_release(&mut xh);
         xbps_sys::xbps_end(&mut xh);
         result
@@ -958,17 +975,23 @@ mod tests {
     fn read_only_handles_preserve_stdin_and_inotify() {
         const CHILD: &str = "CAERUS_TEST_XBPS_FDS";
         if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "backend::package_store::tests::read_only_handles_preserve_stdin_and_inotify",
+                    "backend::xbps_ffi::tests::read_only_handles_preserve_stdin_and_inotify",
                     "--nocapture",
                 ])
                 .env(CHILD, "1")
                 .stdin(std::process::Stdio::null())
-                .status()
+                .output()
                 .unwrap();
-            assert!(status.success());
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{stdout}");
+            // A stale filter matches nothing and "passes" with zero tests.
+            assert!(
+                stdout.contains("1 passed"),
+                "the child ran no test:\n{stdout}"
+            );
             return;
         }
         unsafe {
