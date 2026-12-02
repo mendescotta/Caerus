@@ -67,7 +67,7 @@ fn heading(text: &str) -> gtk::Label {
     label
 }
 
-fn grid(columns: u32) -> gtk::FlowBox {
+pub(super) fn grid(columns: u32) -> gtk::FlowBox {
     let grid = gtk::FlowBox::new();
     grid.set_selection_mode(gtk::SelectionMode::None);
     grid.set_homogeneous(true);

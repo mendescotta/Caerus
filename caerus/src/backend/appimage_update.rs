@@ -25,6 +25,62 @@ pub struct Release {
     /// checked against the download before anything is installed. `None`
     /// for assets uploaded before GitHub started recording digests.
     pub sha256: Option<String>,
+    /// The asset's size in bytes, when the API reported it; lets download
+    /// progress be shown as a fraction.
+    pub size: Option<u64>,
+}
+
+/// Where an `apply_update` is, reported as it goes so the UI can show it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum UpdateProgress {
+    /// `downloaded` bytes so far, of `total` when the size is known.
+    Downloading { downloaded: u64, total: Option<u64> },
+    /// Checking the download against its published digest.
+    Verifying,
+    /// Swapping the new AppImage, desktop entry and icon into place.
+    Installing,
+}
+
+impl UpdateProgress {
+    /// Completion as 0.0–1.0, or `None` while it can't be told (a download
+    /// of unknown size).
+    pub fn fraction(self) -> Option<f64> {
+        match self {
+            UpdateProgress::Downloading {
+                downloaded,
+                total: Some(total),
+            } if total > 0 => Some((downloaded as f64 / total as f64).min(1.0)),
+            UpdateProgress::Downloading { .. } => None,
+            UpdateProgress::Verifying | UpdateProgress::Installing => Some(1.0),
+        }
+    }
+
+    pub fn describe(self) -> String {
+        match self {
+            UpdateProgress::Downloading {
+                downloaded,
+                total: Some(total),
+            } => format!(
+                "Downloading… {} of {}",
+                human_size(downloaded),
+                human_size(total)
+            ),
+            UpdateProgress::Downloading { downloaded, .. } => {
+                format!("Downloading… {}", human_size(downloaded))
+            }
+            UpdateProgress::Verifying => "Verifying download…".to_string(),
+            UpdateProgress::Installing => "Installing…".to_string(),
+        }
+    }
+}
+
+fn human_size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +197,10 @@ fn check_github(
         download_url: download_url.clone(),
         revision: asset.map(asset_revision).unwrap_or_default(),
         sha256: asset.and_then(asset_sha256),
+        size: asset
+            .and_then(|a| a.get("size"))
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&size| size > 0),
     };
     if current_version.is_empty() {
         // Happens right after `integrate()`, before any update has ever
@@ -283,7 +343,11 @@ pub fn check_update(app: &AppImageApp) -> UpdateCheck {
 /// configured `update_source`; `version` and `revision` become the
 /// release's. Only ever called for a `GitHub`-sourced release a check
 /// found; not re-checked here.
-pub fn apply_update(app: &AppImageApp, release: &Release) -> Result<AppImageApp, String> {
+pub fn apply_update(
+    app: &AppImageApp,
+    release: &Release,
+    progress: &dyn Fn(UpdateProgress),
+) -> Result<AppImageApp, String> {
     let download_url = release.download_url.as_str();
     let file_name = download_url
         .rsplit('/')
@@ -298,7 +362,11 @@ pub fn apply_update(app: &AppImageApp, release: &Release) -> Result<AppImageApp,
     let _scratch = appimage::ScratchGuard(tmp_dir.clone());
     let tmp_path = tmp_dir.join(&file_name);
 
-    let status = Command::new("curl")
+    progress(UpdateProgress::Downloading {
+        downloaded: 0,
+        total: release.size,
+    });
+    let child = Command::new("curl")
         .args([
             "-fsSL",
             "--proto",
@@ -318,11 +386,37 @@ pub fn apply_update(app: &AppImageApp, release: &Release) -> Result<AppImageApp,
         ])
         .arg(&tmp_path)
         .arg(download_url)
-        .status();
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else {
+        return Err("could not run curl to download the update".to_string());
+    };
+    // curl's own stall timeout bounds this loop; the file's growing size
+    // is the progress.
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                let downloaded = std::fs::metadata(&tmp_path).map_or(0, |m| m.len());
+                progress(UpdateProgress::Downloading {
+                    downloaded,
+                    total: release.size,
+                });
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(e);
+            }
+        }
+    };
     if !matches!(status, Ok(s) if s.success()) {
         return Err(format!("could not download the update from {download_url}"));
     }
     if let Some(expected) = &release.sha256 {
+        progress(UpdateProgress::Verifying);
         let actual = sha256_file(&tmp_path)
             .map_err(|e| format!("could not check the downloaded update: {e}"))?;
         if &actual != expected {
@@ -337,6 +431,7 @@ pub fn apply_update(app: &AppImageApp, release: &Release) -> Result<AppImageApp,
     std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("could not make the downloaded file executable: {e}"))?;
 
+    progress(UpdateProgress::Installing);
     appimage::replace(app, &tmp_path, &release.tag, &release.revision)
 }
 
@@ -407,6 +502,7 @@ printf '{"tag_name":"continuous","assets":[{"id":7,"updated_at":"2026-01-01T00:0
             download_url: download_url.into(),
             revision: format!("1@{tag}"),
             sha256: None,
+            size: None,
         }
     }
 
@@ -579,6 +675,27 @@ printf '{"tag_name":"v1.0.0","assets":[{"name":"App-1.0.0.AppImage","browser_dow
     }
 
     #[test]
+    fn progress_fractions_and_text() {
+        let half = UpdateProgress::Downloading {
+            downloaded: 5 * 1024 * 1024,
+            total: Some(10 * 1024 * 1024),
+        };
+        assert_eq!(half.fraction(), Some(0.5));
+        assert_eq!(half.describe(), "Downloading… 5.0 MB of 10.0 MB");
+        let unknown = UpdateProgress::Downloading {
+            downloaded: 1500,
+            total: None,
+        };
+        assert_eq!(unknown.fraction(), None);
+        assert_eq!(unknown.describe(), "Downloading… 2 KB");
+        let overshoot = UpdateProgress::Downloading {
+            downloaded: 20,
+            total: Some(10),
+        };
+        assert_eq!(overshoot.fraction(), Some(1.0));
+    }
+
+    #[test]
     fn asset_digests_are_read_only_as_sha256_hex() {
         let hex = "ab".repeat(32);
         let asset = |digest: &str| serde_json::json!({ "digest": digest });
@@ -648,7 +765,25 @@ printf '{"tag_name":"v2","assets":[{"name":"App.AppImage","browser_download_url"
         write_fixture(&new_path);
         let download_url = format!("file://{}", new_path.display());
 
-        let updated = apply_update(&app, &release("v2.0.0", &download_url)).unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let updated = apply_update(&app, &release("v2.0.0", &download_url), &|p| {
+            seen.borrow_mut().push(p);
+        })
+        .unwrap();
+        let seen = seen.into_inner();
+        assert!(
+            matches!(seen.first(), Some(UpdateProgress::Downloading { .. })),
+            "{seen:?}"
+        );
+        assert_eq!(
+            seen.last(),
+            Some(&UpdateProgress::Installing),
+            "progress ends with the install step"
+        );
+        assert!(
+            !seen.contains(&UpdateProgress::Verifying),
+            "nothing is verified for a release without a digest"
+        );
         assert_eq!(updated.version, "v2.0.0");
         assert_eq!(updated.revision, "1@v2.0.0");
         assert_eq!(updated.update_source, app.update_source);
@@ -680,8 +815,8 @@ printf '{"tag_name":"v2","assets":[{"name":"App.AppImage","browser_download_url"
         let release = root.join("release/App-x86_64.AppImage");
         write_fixture(&release, "App 2");
         let url = format!("file://{}", release.display());
-        let first = apply_update(&app, &self::release("v2", &url)).unwrap();
-        let second = apply_update(&first, &self::release("v3", &url)).unwrap();
+        let first = apply_update(&app, &self::release("v2", &url), &|_| {}).unwrap();
+        let second = apply_update(&first, &self::release("v3", &url), &|_| {}).unwrap();
 
         for updated in [&first, &second] {
             assert_eq!(
@@ -718,13 +853,13 @@ printf '{"tag_name":"v2","assets":[{"name":"App.AppImage","browser_download_url"
 
         let mut wrong = release("v2", &url);
         wrong.sha256 = Some("0".repeat(64));
-        let error = apply_update(&app, &wrong).unwrap_err();
+        let error = apply_update(&app, &wrong, &|_| {}).unwrap_err();
         assert!(error.contains("SHA-256"), "{error}");
         assert_eq!(std::fs::read(&app.appimage_path).unwrap(), before);
 
         let mut right = release("v2", &url);
         right.sha256 = Some(sha256_file(&new).unwrap());
-        assert_eq!(apply_update(&app, &right).unwrap().version, "v2");
+        assert_eq!(apply_update(&app, &right, &|_| {}).unwrap().version, "v2");
     }
 
     #[test]
@@ -749,7 +884,7 @@ printf '{"tag_name":"v2","assets":[{"name":"App.AppImage","browser_download_url"
         std::fs::write(&bad_path, b"not an appimage").unwrap();
         let download_url = format!("file://{}", bad_path.display());
 
-        let result = apply_update(&app, &release("v2.0.0", &download_url));
+        let result = apply_update(&app, &release("v2.0.0", &download_url), &|_| {});
         assert!(result.is_err(), "a corrupt download must not succeed");
         assert!(
             app.desktop_path.exists(),
