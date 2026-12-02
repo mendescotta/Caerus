@@ -510,8 +510,8 @@ fn owner_is_trusted(owner: u32, current_user: u32, allow_user_owned: bool) -> bo
 
 fn helper_is_trusted(path: &Path, allow_user_owned: bool) -> bool {
     use std::os::unix::fs::MetadataExt;
-    // SAFETY: geteuid has no preconditions and only reads the process credentials.
-    let current_user = unsafe { libc::geteuid() };
+    // Unreadable IDs trust only root-owned helpers.
+    let current_user = crate::backend::proc_ids::uids().map_or(0, |(_, effective)| effective);
     let Ok(resolved) = std::fs::canonicalize(path) else {
         return false;
     };

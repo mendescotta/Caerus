@@ -1319,9 +1319,7 @@ mod tests {
         )
         .unwrap();
 
-        // SAFETY: geteuid has no preconditions and only reads the process
-        // credentials.
-        if unsafe { libc::geteuid() } == 0 {
+        if crate::backend::proc_ids::uids().is_some_and(|(_, effective)| effective == 0) {
             // Root bypasses the directory's write-permission check, so the
             // delete (or `gio trash`'s rename) succeeds anyway and the
             // injected failure this test relies on never happens — this CI

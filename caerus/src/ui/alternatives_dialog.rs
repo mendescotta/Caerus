@@ -54,6 +54,8 @@ struct Inner {
     providers_list: gtk::ListBox,
     providers_header: gtk::Label,
     selected_group: RefCell<Option<String>>,
+    /// The group each row of `groups_list` shows, by row index.
+    group_names: RefCell<Vec<String>>,
 }
 
 fn refresh_groups(inner: &Rc<Inner>) {
@@ -77,6 +79,7 @@ fn populate_groups(inner: &Rc<Inner>, overview: &[(String, String)]) {
         inner.groups_list.remove(&child);
     }
     let mut restore_row: Option<gtk::ListBoxRow> = None;
+    *inner.group_names.borrow_mut() = overview.iter().map(|(group, _)| group.clone()).collect();
     for (group, current) in overview {
         let l = gtk::Label::new(Some(&format!("{group}  ({current})")));
         l.set_xalign(0.0);
@@ -87,9 +90,6 @@ fn populate_groups(inner: &Rc<Inner>, overview: &[(String, String)]) {
         l.set_margin_bottom(5);
         let row = gtk::ListBoxRow::new();
         row.set_child(Some(&l));
-        unsafe {
-            row.set_data("group-name", group.clone());
-        }
         inner.groups_list.append(&row);
         if Some(group) == previously_selected.as_ref() {
             restore_row = Some(row);
@@ -230,13 +230,15 @@ pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
         providers_list,
         providers_header,
         selected_group: RefCell::new(None),
+        group_names: RefCell::new(Vec::new()),
     });
 
     {
         let inner = inner.clone();
         groups_list.connect_row_selected(move |_, row| {
-            let group: Option<String> = row.and_then(|r| unsafe {
-                r.data::<String>("group-name").map(|p| p.as_ref().clone())
+            let group: Option<String> = row.and_then(|r| {
+                let index = usize::try_from(r.index()).ok()?;
+                inner.group_names.borrow().get(index).cloned()
             });
             *inner.selected_group.borrow_mut() = group;
             refresh_providers(&inner);
