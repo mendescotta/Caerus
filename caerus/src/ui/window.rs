@@ -132,12 +132,7 @@ fn set_right_paned_position(right_paned: &gtk::Paned, available_width_hint: i32)
 }
 
 fn state_file_path() -> Option<std::path::PathBuf> {
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
-        })?;
-    Some(config_home.join("caerus").join("window-state.conf"))
+    crate::backend::user_dirs::config_file("window-state.conf")
 }
 
 impl WindowGeometry {
@@ -271,13 +266,7 @@ impl WindowGeometry {
     }
 
     fn save(&self) {
-        let Some(path) = state_file_path() else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, self.contents());
+        crate::backend::user_dirs::save_setting(state_file_path(), &self.contents());
     }
 }
 

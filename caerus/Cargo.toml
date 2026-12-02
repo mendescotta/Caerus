@@ -19,6 +19,7 @@ adw = { package = "libadwaita", version = "0.7", features = ["v1_4"], optional =
 xbps-sys = { path = "../xbps-sys", optional = true }
 serde_json = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
+sha2 = { version = "0.10", optional = true }
 
 # Off by default: plain GTK4 has no runtime dependency on libadwaita at
 # all. Enable with `--features adwaita` when building/packaging for a
@@ -38,8 +39,9 @@ flatpak = []
 # probe at all: this feature never shells out to an external AppImage
 # tool, it only ever acts on files the user explicitly picks. Reuses the
 # `serde_json` dependency already optional behind `apk` for GitHub API
-# parsing — no new crate.
-appimage = ["dep:serde_json"]
+# parsing, plus `sha2` to check a downloaded update against the SHA-256
+# digest GitHub publishes for each release asset.
+appimage = ["dep:serde_json", "dep:sha2"]
 xbps = ["dep:xbps-sys"]
 apk = ["dep:serde_json", "dep:serde"]
 adwaita = ["dep:adw"]

@@ -11,8 +11,6 @@ use gtk::glib;
 use gtk::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::mpsc;
-use std::time::Duration;
 
 const FLATHUB_URL: &str = "https://flathub.org/repo/flathub.flatpakrepo";
 
@@ -189,45 +187,21 @@ fn refresh(inner: &Rc<Inner>, add_flathub: &gtk::Button) {
     // can't reach the previous scope's remotes (or a remote of the same
     // name in the new scope) while this query is still in flight.
     render_loading(inner, add_flathub);
-    let (tx, rx) = mpsc::channel();
-    // `Builder::spawn`: this runs on a GTK action callback (scope toggle,
-    // dialog open, command completion), where a thread::spawn panic from
-    // OS thread-creation refusal would unwind across the C call boundary.
-    // On failure, render the same error a worker that started but failed
-    // would — there's no reply coming either way.
-    if std::thread::Builder::new()
-        .spawn(move || {
-            let _ = tx.send(list_remotes(requested_scope));
-        })
-        .is_err()
-    {
-        render_error(
-            inner,
-            add_flathub,
-            "Could not start the Flatpak remotes query",
-        );
-        return;
-    }
     let inner = inner.clone();
     let add_flathub = add_flathub.clone();
-    glib::source::timeout_add_local(Duration::from_millis(30), move || match rx.try_recv() {
-        Ok(result) => {
-            if inner.scope.get() == requested_scope && inner.refresh_seq.get() == seq {
-                match result {
-                    Ok(remotes) => render_remotes(&inner, &add_flathub, remotes),
-                    Err(error) => render_error(&inner, &add_flathub, &error),
-                }
+    crate::ui::dialog_util::run_async(
+        move || list_remotes(requested_scope),
+        move |result| {
+            // A newer query (or a scope switch) supersedes this one.
+            if inner.scope.get() != requested_scope || inner.refresh_seq.get() != seq {
+                return;
             }
-            glib::ControlFlow::Break
-        }
-        Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-        Err(mpsc::TryRecvError::Disconnected) => {
-            if inner.scope.get() == requested_scope && inner.refresh_seq.get() == seq {
-                render_error(&inner, &add_flathub, "Flatpak remotes query did not finish");
+            match result.and_then(|remotes| remotes) {
+                Ok(remotes) => render_remotes(&inner, &add_flathub, remotes),
+                Err(error) => render_error(&inner, &add_flathub, &error),
             }
-            glib::ControlFlow::Break
-        }
-    });
+        },
+    );
 }
 
 /// Replaces the remote list with a placeholder while a query is in flight.

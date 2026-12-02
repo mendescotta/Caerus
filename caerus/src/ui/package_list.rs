@@ -5,6 +5,7 @@ use crate::backend::package::{
 };
 use crate::backend::package_store::PackageStore;
 use crate::ui::deps_confirm;
+use crate::ui::dialog_util::label_cell;
 use crate::ui::remove_confirm;
 use gtk::glib;
 use gtk::prelude::*;
@@ -127,13 +128,6 @@ fn make_col(
     col.set_resizable(resizable);
     col.set_expand(expand);
     col
-}
-
-fn label_cell(item: &gtk::ListItem) {
-    let l = gtk::Label::new(None);
-    l.set_xalign(0.0);
-    l.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    item.set_child(Some(&l));
 }
 
 impl PackageList {
