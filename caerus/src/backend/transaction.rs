@@ -206,22 +206,27 @@ impl Transaction {
     fn find_helper_path() -> Option<PathBuf> {
         const INSTALL_PATH: &str = "/usr/libexec/caerus-helper";
 
+        // Development mode (explicit, or a debug build) lets a stated
+        // override win, so tests and checkouts can point at their own helper
+        // even on a machine that also has one installed. It may be owned by
+        // the current user.
+        if Self::dev_mode() {
+            if let Ok(over) = std::env::var("CAERUS_HELPER_PATH") {
+                let p = PathBuf::from(&over);
+                if is_executable(&p) && helper_is_trusted(&p, true) {
+                    return Some(p);
+                }
+            }
+        }
+
         // The installed helper is the one the polkit action names. It must be
-        // root-owned end to end. Everything below is for development only.
+        // root-owned end to end.
         let p = PathBuf::from(INSTALL_PATH);
         if is_executable(&p) && helper_is_trusted(&p, false) {
             return Some(p);
         }
         if !Self::dev_mode() {
             return None;
-        }
-
-        // Development overrides may be owned by the current user.
-        if let Ok(over) = std::env::var("CAERUS_HELPER_PATH") {
-            let p = PathBuf::from(&over);
-            if is_executable(&p) && helper_is_trusted(&p, true) {
-                return Some(p);
-            }
         }
 
         if let Ok(self_exe) = std::fs::read_link("/proc/self/exe") {
@@ -236,18 +241,16 @@ impl Transaction {
         which("caerus-helper").filter(|p| helper_is_trusted(p, false))
     }
 
-    /// `pkexec` at its fixed system location; `PATH` is consulted only in
-    /// development mode.
+    /// `pkexec` at its fixed system location. In development mode a `pkexec`
+    /// found in `PATH` comes first, which is how tests substitute a launcher.
     fn find_pkexec_path() -> Option<PathBuf> {
-        let fixed = PathBuf::from("/usr/bin/pkexec");
-        if is_executable(&fixed) && helper_is_trusted(&fixed, false) {
-            return Some(fixed);
-        }
         if Self::dev_mode() {
-            which("pkexec")
-        } else {
-            None
+            if let Some(found) = which("pkexec") {
+                return Some(found);
+            }
         }
+        let fixed = PathBuf::from("/usr/bin/pkexec");
+        (is_executable(&fixed) && helper_is_trusted(&fixed, false)).then_some(fixed)
     }
 
     fn spawn_helper(&self) -> bool {

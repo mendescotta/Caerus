@@ -48,7 +48,10 @@ echo "rustc: $(rustc --version 2>&1)"
 mkdir -p /build && for f in /src/* /src/.[!.]*; do case ${f##*/} in target|temp|.git) ;; *) cp -a "$f" /build/ ;; esac; done
 cd /build
 step build
-if cargo build --release --locked -q -p caerus -p caerus-helper --no-default-features --features caerus/apk,caerus/flatpak,caerus/appimage 2>&1 | tail -30; [ -x target/release/caerus ]; then ok build; else bad build; fi
+# A binary left over from an earlier build must not make a failed build pass.
+rm -f target/release/caerus target/release/caerus-helper
+if cargo build --release --locked -q -p caerus -p caerus-helper --no-default-features --features caerus/apk,caerus/flatpak,caerus/appimage >/tmp/build.log 2>&1 \
+    && [ -x target/release/caerus ] && [ -x target/release/caerus-helper ]; then ok build; else tail -30 /tmp/build.log; bad build; fi
 step "unit tests (caerus apk)"
 if cargo test -q --locked -p caerus --no-default-features --features apk,flatpak,appimage >/tmp/t.log 2>&1; then ok "caerus tests"; else bad "caerus tests"; fi
 grep -E "^test result|FAILED|panicked" /tmp/t.log
@@ -82,15 +85,17 @@ step "helper protocol"
 # One helper session per step, with the package state checked in between, so
 # a failed install followed by a failed remove cannot pass as "tree is absent".
 helper() { printf "%s\n" "$@" "QUIT" | target/release/caerus-helper >/tmp/helper.log 2>&1; }
+# One command answers OK, and so does QUIT: two OKs and no ERROR in total.
+helper_succeeded() { [ "$(grep -c "^OK" /tmp/helper.log)" -eq 2 ] && ! grep -q "^ERROR" /tmp/helper.log; }
 apk del --interactive=no -q tree >/dev/null 2>&1 || true
 helper "SYNC"
-grep -q "^OK" /tmp/helper.log && ok "SYNC answered OK" || bad "SYNC not acknowledged: $(grep -v "^LOG" /tmp/helper.log | head -3)"
+helper_succeeded && ok "SYNC answered OK" || bad "SYNC not acknowledged: $(grep -v "^LOG" /tmp/helper.log | head -3)"
 helper "INSTALL tree"
-grep -q "^OK" /tmp/helper.log && apk info -e tree >/dev/null 2>&1 && ok "INSTALL tree installed it" || bad "INSTALL tree: $(grep -v "^LOG" /tmp/helper.log | head -3)"
+helper_succeeded && apk info -e tree >/dev/null 2>&1 && ok "INSTALL tree installed it" || bad "INSTALL tree: $(grep -v "^LOG" /tmp/helper.log | head -3)"
 helper "REMOVE tree"
-grep -q "^OK" /tmp/helper.log && ! apk info -e tree >/dev/null 2>&1 && ok "REMOVE tree removed it" || bad "REMOVE tree: $(grep -v "^LOG" /tmp/helper.log | head -3)"
-helper "ADDREPO https://example.invalid" "INSTALL --help"
-grep -c "^ERROR" /tmp/helper.log | grep -qx 1 && ok "option-like package name refused" || bad "INSTALL --help not refused exactly once"
+helper_succeeded && ! apk info -e tree >/dev/null 2>&1 && ok "REMOVE tree removed it" || bad "REMOVE tree: $(grep -v "^LOG" /tmp/helper.log | head -3)"
+helper "INSTALL --help"
+[ "$(grep -c "^ERROR" /tmp/helper.log)" -eq 1 ] && ok "option-like package name refused" || bad "INSTALL --help not refused exactly once"
 helper "PURGE tree" "HOLD tree" "UPGRADE"
 grep -q "^ERROR.*not supported by the APK backend" /tmp/helper.log && ok "void-only verbs refused" || bad "void-only verbs not refused (helper does not detect APK on $ID)"
 

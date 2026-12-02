@@ -473,6 +473,62 @@ struct Extracted {
     entry: crate::backend::appimage_desktop::DesktopEntry,
     icon: Option<(PathBuf, String)>,
     _scratch: ScratchGuard,
+    /// A second private directory when the scratch one is on a `noexec` mount.
+    _runner_scratch: Option<ScratchGuard>,
+}
+
+/// Whether programs can be executed from `dir`'s filesystem, from the mount
+/// options in `/proc/self/mountinfo` (the longest matching mount point wins).
+/// Unreadable mount data counts as allowed; a real failure then surfaces
+/// when the copy is started.
+fn dir_allows_exec(dir: &Path) -> bool {
+    let Ok(dir) = dir.canonicalize() else {
+        return true;
+    };
+    let Ok(mounts) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return true;
+    };
+    let unescape = |field: &str| field.replace("\\040", " ");
+    mounts
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let mount_point = PathBuf::from(unescape(fields.nth(4)?));
+            let options = fields.next()?;
+            dir.starts_with(&mount_point)
+                .then(|| (mount_point.components().count(), options))
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .is_none_or(|(_, options)| !options.split(',').any(|o| o == "noexec"))
+}
+
+/// A private directory that can run programs: `preferred` when its mount
+/// allows it, otherwise a new 0700 directory under the runtime or temp dir.
+fn exec_capable_runner_dir(preferred: &Path) -> Result<(PathBuf, Option<ScratchGuard>), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    if dir_allows_exec(preferred) {
+        return Ok((preferred.to_path_buf(), None));
+    }
+    let bases = [
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        Some(std::env::temp_dir()),
+    ];
+    for base in bases.into_iter().flatten().filter(|b| dir_allows_exec(b)) {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = base.join(format!(
+            "caerus-runner-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        if std::fs::DirBuilder::new().mode(0o700).create(&dir).is_ok() {
+            return Ok((dir.clone(), Some(ScratchGuard(dir))));
+        }
+    }
+    Err(
+        "no private directory that allows running programs was found \
+         (the cache directory is mounted noexec)"
+            .to_string(),
+    )
 }
 
 /// Extracts only `source_path`'s root desktop entry and its icon (never
@@ -492,7 +548,8 @@ fn extract(source_path: &Path) -> Result<Extracted, String> {
     let tmp_dir = unique_scratch_dir("caerus-appimage-extract")
         .map_err(|e| format!("could not create a scratch directory: {e}"))?;
     let scratch = ScratchGuard(tmp_dir.clone());
-    let runner = tmp_dir.join("runner.AppImage");
+    let (runner_dir, runner_scratch) = exec_capable_runner_dir(&tmp_dir)?;
+    let runner = runner_dir.join("runner.AppImage");
     {
         use std::os::unix::fs::OpenOptionsExt;
         let mut out = std::fs::OpenOptions::new()
@@ -543,6 +600,7 @@ fn extract(source_path: &Path) -> Result<Extracted, String> {
         entry,
         icon,
         _scratch: scratch,
+        _runner_scratch: runner_scratch,
     })
 }
 
@@ -685,6 +743,7 @@ fn install(
     } else {
         move_file(source_path, &appimage_staged)
     };
+    let moved = staged.is_ok();
     // The user's file may be a 0644 download; the installed one must run.
     let staged = staged.and_then(|()| {
         use std::os::unix::fs::PermissionsExt;
@@ -695,8 +754,14 @@ fn install(
         )
     });
     if let Err(e) = staged {
-        let _ = std::fs::remove_file(&appimage_staged);
-        discard_staged(false);
+        // Whatever reached the staging path must go back (a moved source)
+        // or be removed (a copy), never just deleted.
+        if moved {
+            discard_staged(true);
+        } else {
+            let _ = std::fs::remove_file(&appimage_staged);
+            discard_staged(false);
+        }
         return Err(format!(
             "could not {} the AppImage into {}: {e}",
             if target.keep_source { "copy" } else { "move" },
@@ -1090,6 +1155,21 @@ impl Default for AppImageStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn noexec_mounts_are_detected_from_mountinfo() {
+        let proc_noexec = std::fs::read_to_string("/proc/self/mountinfo")
+            .ok()
+            .and_then(|m| {
+                m.lines()
+                    .find(|l| l.split_whitespace().nth(4) == Some("/proc"))
+                    .map(|l| l.contains("noexec"))
+            });
+        if let Some(noexec) = proc_noexec {
+            assert_eq!(!dir_allows_exec(Path::new("/proc")), noexec);
+        }
+        assert!(dir_allows_exec(Path::new("/nonexistent-caerus-dir")));
+    }
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
