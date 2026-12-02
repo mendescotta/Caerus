@@ -35,10 +35,12 @@ fn key(app: &FlatpakApp) -> (String, String, String) {
 }
 
 fn display_name(app: &FlatpakApp) -> &str {
-    if app.name.is_empty() {
-        &app.id
-    } else {
-        &app.name
+    if !app.name.is_empty() {
+        return &app.name;
+    }
+    match app.meta.as_deref().map(|m| m.name.as_str()) {
+        Some(name) if !name.is_empty() => name,
+        _ => &app.id,
     }
 }
 
@@ -782,13 +784,18 @@ fn fill_app(inner: &Inner, app: &FlatpakApp) {
     page.description.set_visible(!description.is_empty());
 
     clear_flow(&page.tiles);
-    let version = match meta.map(|m| m.release_version.as_str()) {
-        Some(v) if !v.is_empty() => v,
-        _ if !app.version.is_empty() => &app.version,
-        _ => "Unknown",
+    // An installed app shows the version it has, not the remote's newest.
+    let latest = meta
+        .map(|m| m.release_version.as_str())
+        .filter(|v| !v.is_empty());
+    let (version, caption) = match (app.installed, app.version.as_str(), latest) {
+        (true, installed, _) if !installed.is_empty() => (installed, "Installed version"),
+        (_, _, Some(latest)) => (latest, "Latest version"),
+        (_, listed, None) if !listed.is_empty() => (listed, "Version"),
+        _ => ("Unknown", "Version"),
     };
     page.tiles
-        .insert(&tile("package-x-generic-symbolic", version, "Version"), -1);
+        .insert(&tile("package-x-generic-symbolic", version, caption), -1);
     if app.installed_size > 0 {
         page.tiles.insert(
             &tile(
