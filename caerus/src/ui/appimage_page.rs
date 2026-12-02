@@ -300,11 +300,17 @@ impl AppImagePage {
                 row.append(&status);
                 item.set_child(Some(&row));
 
-                let li = item.clone();
-                let row_for_check = row.clone();
-                let apply_for_check = apply_btn.clone();
-                let status_for_check = status.clone();
+                // The row's handlers hold its list item and widgets weakly:
+                // the item owns the row, which owns these buttons and so
+                // their handlers, and a strong capture back up that chain
+                // is a cycle that keeps every row (and the model behind
+                // it) alive after the page is gone.
+                let li = item.downgrade();
+                let row_for_check = row.downgrade();
+                let apply_for_check = apply_btn.downgrade();
+                let status_for_check = status.downgrade();
                 check_btn.connect_clicked(move |button| {
+                    let Some(li) = li.upgrade() else { return };
                     let Some(app) = li.item().map(|o| app_of(&o)) else {
                         return;
                     };
@@ -312,13 +318,30 @@ impl AppImagePage {
                     let status_for_done = status_for_check.clone();
                     let apply_for_done = apply_for_check.clone();
                     let row_for_done = row_for_check.clone();
-                    let button = button.clone();
+                    let button = button.downgrade();
                     let app_for_check = app.clone();
                     let desktop_path = app.desktop_path.clone();
-                    let li_for_done = li.clone();
+                    let li_for_done = li.downgrade();
                     run_async(
                         move || check_update(&app_for_check),
                         move |result| {
+                            // The page may have gone while the check ran.
+                            let (
+                                Some(button),
+                                Some(li_for_done),
+                                Some(status_for_done),
+                                Some(apply_for_done),
+                                Some(row_for_done),
+                            ) = (
+                                button.upgrade(),
+                                li_for_done.upgrade(),
+                                status_for_done.upgrade(),
+                                apply_for_done.upgrade(),
+                                row_for_done.upgrade(),
+                            )
+                            else {
+                                return;
+                            };
                             button.set_sensitive(true);
                             // A spawn failure or a worker panic is reported
                             // the same way a check that ran but failed is.
@@ -336,11 +359,14 @@ impl AppImagePage {
                             }
                             status_for_done.set_text(&match &result {
                                 UpdateCheck::UpToDate => "Up to date".to_string(),
-                                UpdateCheck::Available { tag, .. } => {
-                                    format!("Update to {tag} available")
+                                UpdateCheck::Available(release) if release.tag == app.version => {
+                                    format!("A new {} build is available", release.tag)
                                 }
-                                UpdateCheck::VersionUnknown { tag, .. } => {
-                                    format!("Latest release is {tag}")
+                                UpdateCheck::Available(release) => {
+                                    format!("Update to {} available", release.tag)
+                                }
+                                UpdateCheck::VersionUnknown(release) => {
+                                    format!("Latest release is {}", release.tag)
                                 }
                                 UpdateCheck::UnsupportedSource => {
                                     "Update manually — see upstream".to_string()
@@ -369,12 +395,16 @@ impl AppImagePage {
                     );
                 });
 
-                let li = item.clone();
-                let row_for_apply = row.clone();
+                let li = item.downgrade();
+                let row_for_apply = row.downgrade();
                 let store_for_apply = store.clone();
                 let error_label_for_apply = error_label.clone();
                 let busy_for_apply = busy.clone();
                 apply_btn.connect_clicked(move |button| {
+                    let (Some(li), Some(row_for_apply)) = (li.upgrade(), row_for_apply.upgrade())
+                    else {
+                        return;
+                    };
                     let Some(app) = li.item().map(|o| app_of(&o)) else {
                         return;
                     };
@@ -403,10 +433,9 @@ impl AppImagePage {
                     if owner_desktop_path != app.desktop_path {
                         return;
                     }
-                    let Some((tag, download_url)) = check.release() else {
+                    let Some(release) = check.release().cloned() else {
                         return;
                     };
-                    let (tag, download_url) = (tag.to_string(), download_url.to_string());
                     if !busy_for_apply.claim(&app.desktop_path) {
                         show_busy(&error_label_for_apply, &app.name);
                         return;
@@ -418,7 +447,7 @@ impl AppImagePage {
                     let busy_for_done = busy_for_apply.clone();
                     let id = app.desktop_path.clone();
                     run_async(
-                        move || apply_update(&app, &download_url, &tag),
+                        move || apply_update(&app, &release),
                         move |result| {
                             busy_for_done.release(&id);
                             button.set_sensitive(true);
@@ -442,12 +471,13 @@ impl AppImagePage {
                     );
                 });
 
-                let li = item.clone();
+                let li = item.downgrade();
                 let store_for_remove = store.clone();
                 let error_label_for_remove = error_label.clone();
                 let busy_for_remove = busy.clone();
                 remove_btn.connect_clicked(move |button| {
-                    let Some(app) = li.item().map(|o| app_of(&o)) else {
+                    let Some(app) = li.upgrade().and_then(|li| li.item()).map(|o| app_of(&o))
+                    else {
                         return;
                     };
                     if busy_for_remove.is_busy(&app.desktop_path) {
@@ -541,8 +571,14 @@ impl AppImagePage {
         widget.append(&result_stack);
 
         {
-            let result_stack = result_stack.clone();
+            // Weak: the list owns this handler, and result_stack owns the
+            // ColumnView whose selection model owns the list — a strong
+            // capture would keep the whole page alive after it's dropped.
+            let result_stack = result_stack.downgrade();
             list.connect_items_changed(move |list, _, _, _| {
+                let Some(result_stack) = result_stack.upgrade() else {
+                    return;
+                };
                 result_stack.set_visible_child_name(if list.n_items() == 0 {
                     "empty"
                 } else {
@@ -558,5 +594,70 @@ impl AppImagePage {
 
     pub fn widget(&self) -> &gtk::Widget {
         self.inner.widget.upcast_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn dropping_the_page_releases_its_model_and_widgets() {
+        crate::ui::run_on_gtk_thread(|| {
+            let store = AppImageStore::new();
+            let list = store.list();
+            list.remove_all();
+            // A bound row, so the row handlers' captures are exercised too.
+            list.append(&AppImageAppObject::new(AppImageApp {
+                name: "Fixture".into(),
+                desktop_path: "/nonexistent/fixture.desktop".into(),
+                appimage_path: "/nonexistent/Fixture.AppImage".into(),
+                ..Default::default()
+            }));
+            let weak = list.downgrade();
+            let page = AppImagePage::new(store);
+            let window = gtk::Window::new();
+            window.set_default_size(600, 300);
+            window.set_child(Some(page.widget()));
+            window.present();
+            let context = glib::MainContext::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !has_button(page.widget(), "Check for Updates")
+                && std::time::Instant::now() < deadline
+            {
+                context.iteration(false);
+            }
+            assert!(
+                has_button(page.widget(), "Check for Updates"),
+                "the row was never set up, so its handlers weren't exercised"
+            );
+            window.destroy();
+            drop(window);
+            drop(page);
+            drop(list);
+            while context.iteration(false) {}
+            assert!(
+                weak.upgrade().is_none(),
+                "the AppImage page keeps its model and widget tree alive after drop"
+            );
+        });
+    }
+
+    fn has_button(widget: &gtk::Widget, label: &str) -> bool {
+        if widget
+            .downcast_ref::<gtk::Button>()
+            .is_some_and(|b| b.label().as_deref() == Some(label))
+        {
+            return true;
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            if has_button(&c, label) {
+                return true;
+            }
+            child = c.next_sibling();
+        }
+        false
     }
 }
