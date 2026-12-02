@@ -41,10 +41,7 @@ impl HistoryEntry {
 }
 
 fn data_file_path() -> Option<PathBuf> {
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
-    Some(data_home.join("caerus/history.log"))
+    crate::backend::user_dirs::data_file("history.log")
 }
 
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;

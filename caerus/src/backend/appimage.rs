@@ -36,18 +36,8 @@ pub fn appimage_available() -> bool {
     true
 }
 
-/// An XDG base-directory variable's value, if it is set to an absolute
-/// path. The spec says a relative (or empty) value must be ignored, as if
-/// unset — otherwise it would resolve against the working directory.
-fn xdg_dir(key: &str) -> Option<PathBuf> {
-    std::env::var_os(key)
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-}
-
 fn data_home() -> PathBuf {
-    xdg_dir("XDG_DATA_HOME")
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+    crate::backend::user_dirs::xdg_home("XDG_DATA_HOME", ".local/share")
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
@@ -77,7 +67,11 @@ fn scratch_base_from(
     cache_home
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| home.map(|h| PathBuf::from(h).join(".cache")))
+        .or_else(|| {
+            home.map(PathBuf::from)
+                .filter(|h| h.is_absolute())
+                .map(|h| h.join(".cache"))
+        })
         .map_or_else(std::env::temp_dir, |cache| cache.join("caerus"))
 }
 
@@ -161,7 +155,11 @@ fn vendor_key(contents: &str, key: &str) -> Option<String> {
 /// `.desktop` entry (from an interrupted previous integration, say) must
 /// still block reuse of that id, or it would be silently overwritten.
 fn allocate_id(file_name: &str, extension: &str) -> String {
-    let base = sanitize_id(file_name);
+    let mut base = sanitize_id(file_name);
+    if base.is_empty() {
+        // A name with no ASCII letters or digits at all.
+        base = "appimage".to_string();
+    }
     let mut candidate = base.clone();
     let mut n = 2;
     while applications_dir()
@@ -222,20 +220,69 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 /// unpacking only the matching paths into `dir/squashfs-root`. On failure
 /// the error carries the exit status and the runtime's last stderr line
 /// (a full disk, say), not a guess.
+///
+/// Bounded by `EXTRACT_TIMEOUT`: the runtime is the AppImage's own code, so
+/// one that never exits (or isn't a well-behaved runtime) is killed rather
+/// than leaving the integration, and the Add button, waiting forever.
 fn extract_matching(source: &Path, dir: &Path, pattern: &str) -> Result<(), String> {
-    let output = Command::new(source)
+    use std::io::Read;
+    let mut child = Command::new(source)
         .arg("--appimage-extract")
         .arg(pattern)
         .current_dir(dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
-        .output()
+        .spawn()
         .map_err(|e| format!("could not run {}: {e}", source.display()))?;
-    if output.status.success() {
+    // Drained on its own thread so a chatty runtime can't block on a full
+    // pipe; only the tail is kept, for the error message.
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    if let Some(mut pipe) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let mut tail = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+                tail.extend_from_slice(&chunk[..n]);
+                if tail.len() > 16 * 1024 {
+                    tail.drain(..tail.len() - 16 * 1024);
+                }
+            }
+            let _ = stderr_tx.send(tail);
+        });
+    }
+    let deadline = std::time::Instant::now() + EXTRACT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{} did not finish extracting within {} seconds",
+                    source.display(),
+                    EXTRACT_TIMEOUT.as_secs()
+                ));
+            }
+            Err(e) => {
+                // Never leave the runtime extracting unsupervised.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("could not wait for {}: {e}", source.display()));
+            }
+        }
+    };
+    if status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    // A runtime that left a child holding stderr open mustn't hang us here.
+    let stderr = stderr_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&stderr);
     let reason = stderr
         .lines()
         .rev()
@@ -243,10 +290,51 @@ fn extract_matching(source: &Path, dir: &Path, pattern: &str) -> Result<(), Stri
         .find(|line| !line.is_empty())
         .unwrap_or("it may not be an AppImage");
     Err(format!(
-        "could not extract {} ({}): {reason}",
-        source.display(),
-        output.status
+        "could not extract {} ({status}): {reason}",
+        source.display()
     ))
+}
+
+const EXTRACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Whether `path` starts like an AppImage: an ELF file whose header carries
+/// the AppImage magic `AI` and a type byte of 1 or 2 at offset 8. Test
+/// builds also accept `#!` scripts, which the test suite uses as stand-in
+/// runtimes.
+fn has_appimage_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let mut header = [0u8; 11];
+    let Ok(()) = std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)) else {
+        return false;
+    };
+    let elf = header[..4] == *b"\x7fELF";
+    let appimage = elf && header[8..10] == *b"AI" && matches!(header[10], 1 | 2);
+    appimage || (elf && is_legacy_type1(path)) || (cfg!(test) && header.starts_with(b"#!"))
+}
+
+/// Type-1 AppImages built before the `AI\x01` magic existed are an ELF
+/// runtime followed by an ISO 9660 image, whose `CD001` signature sits at
+/// byte 32769.
+fn is_legacy_type1(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut signature = [0u8; 5];
+    std::fs::File::open(path)
+        .and_then(|mut f| {
+            f.seek(SeekFrom::Start(32769))?;
+            f.read_exact(&mut signature)
+        })
+        .is_ok_and(|()| signature == *b"CD001")
+}
+
+/// `path`'s extension when it is a plain one (ASCII letters and digits,
+/// at most 16), otherwise `AppImage`: it becomes part of the installed
+/// file name and so of the launcher's `Exec=` line.
+fn safe_extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.len() <= 16 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or("AppImage")
+        .to_string()
 }
 
 /// The `--appimage-extract` pattern for an icon name, or `None` if the
@@ -363,6 +451,12 @@ struct Extracted {
 /// the whole image). Fails, touching nothing, if the file can't be
 /// extracted or carries no desktop entry.
 fn extract(source_path: &Path) -> Result<Extracted, String> {
+    // Extraction runs the file itself, so never run one that isn't an
+    // AppImage: an arbitrary program or script renamed `.AppImage` would
+    // otherwise execute just by being added.
+    if !has_appimage_magic(source_path) {
+        return Err(format!("{} is not an AppImage", source_path.display()));
+    }
     // Browser-downloaded AppImages are typically saved mode 0644; make sure
     // the file is executable before relying on it to run its own
     // `--appimage-extract` self-extraction.
@@ -451,13 +545,7 @@ fn install(
         .unwrap_or_else(|| id.to_string());
     let appimage_dest = match target.replacing {
         Some(old) => old.appimage_path.clone(),
-        None => {
-            let extension = source_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("AppImage");
-            home_applications_dir().join(format!("{id}.{extension}"))
-        }
+        None => home_applications_dir().join(format!("{id}.{}", safe_extension(source_path))),
     };
     let dest_dir = appimage_dest
         .parent()
@@ -504,8 +592,18 @@ fn install(
             .flatten(),
         _ => None,
     };
-    let exec = format!("\"{}\" %U", appimage_dest.display());
     let appimage_path_str = appimage_dest.to_string_lossy().into_owned();
+    if appimage_path_str.chars().any(char::is_control) {
+        discard_staged(false);
+        return Err(format!(
+            "cannot install to {}: the path contains control characters",
+            appimage_dest.display()
+        ));
+    }
+    let exec = format!(
+        "{} %U",
+        crate::backend::appimage_desktop::exec_argument(&appimage_path_str)
+    );
     let render = |icon: Option<&str>| {
         write_desktop_entry(&DesktopEntryFields {
             name: &name,
@@ -694,11 +792,7 @@ fn integrate_file(source_path: &Path, keep_source: bool) -> Result<AppImageApp, 
         .ok_or_else(|| "AppImage path has no file name".to_string())?
         .to_string();
     let extracted = extract(source_path)?;
-    let extension = Path::new(&file_name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("AppImage")
-        .to_string();
+    let extension = safe_extension(source_path);
     let id = allocate_id(&file_name, &extension);
     let update_source = read_upd_info_from_path(source_path)
         .map(|raw| format_update_source(&embedded_info_to_source(&raw)))
@@ -929,6 +1023,47 @@ impl Default for AppImageStore {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn only_files_with_the_appimage_magic_are_run() {
+        let dir = std::env::temp_dir().join(format!("caerus-magic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let mut appimage = b"\x7fELF\x02\x01\x01\x00AI\x02".to_vec();
+        appimage.resize(64, 0);
+        assert!(has_appimage_magic(&file("type2", &appimage)));
+        appimage[10] = 1;
+        assert!(has_appimage_magic(&file("type1", &appimage)));
+        let mut plain_elf = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00".to_vec();
+        plain_elf.resize(64, 0);
+        assert!(
+            !has_appimage_magic(&file("elf", &plain_elf)),
+            "an ordinary program"
+        );
+        let mut legacy = plain_elf.clone();
+        legacy.resize(32769 + 5, 0);
+        legacy[32769..].copy_from_slice(b"CD001");
+        assert!(
+            has_appimage_magic(&file("legacy", &legacy)),
+            "a type-1 AppImage from before the magic"
+        );
+        assert!(!has_appimage_magic(&file("short", b"\x7fELF")));
+        assert!(!has_appimage_magic(&dir.join("missing")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn installed_names_never_carry_odd_extensions_or_empty_ids() {
+        assert_eq!(safe_extension(Path::new("/d/App.AppImage")), "AppImage");
+        assert_eq!(safe_extension(Path::new("/d/App.appimage")), "appimage");
+        assert_eq!(safe_extension(Path::new("/d/App.App$(x)Image")), "AppImage");
+        assert_eq!(safe_extension(Path::new("/d/App")), "AppImage");
+        assert_eq!(sanitize_id("★★★"), "");
+    }
 
     #[test]
     fn scratch_dir_is_unique_exclusive_and_private() {
