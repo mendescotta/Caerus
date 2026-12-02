@@ -1,14 +1,10 @@
 //! Flatpak browsing page: a sibling of the native package list, bound to a
 //! `FlatpakStore`.
-use crate::backend::flatpak::{
-    install_command, remove_command, update_command, FlatpakApp, FlatpakAppObject, FlatpakStore,
-};
+use crate::backend::flatpak::FlatpakStore;
 use crate::backend::flatpak_session::{FlatpakScope, FlatpakSession};
 use crate::backend::session::Session;
 use crate::ui::apply_dialog;
-use crate::ui::dialog_util::{set_label_text, text_column};
 use gtk::gio;
-use gtk::glib;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -180,13 +176,6 @@ pub struct FlatpakPage {
     inner: Rc<Inner>,
 }
 
-fn app_of(obj: &glib::Object) -> FlatpakApp {
-    obj.clone()
-        .downcast::<FlatpakAppObject>()
-        .map(|o| o.app())
-        .unwrap_or_default()
-}
-
 /// Picks the result page from `store`'s current state rather than just the
 /// list's item count, so a failed load (e.g. the Flatpak worker erroring
 /// out, or a scope with no apps and no error) is shown as an explicit error
@@ -232,7 +221,8 @@ impl FlatpakPage {
 
         let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let search = gtk::SearchEntry::new();
-        search.set_placeholder_text(Some("Search Flatpak apps"));
+        search.set_placeholder_text(Some("Search Flatpak apps…"));
+        search.add_css_class("discover-search");
         search.set_hexpand(true);
         toolbar.append(&search);
         let (user_btn, system_btn) = {
@@ -296,145 +286,31 @@ impl FlatpakPage {
             retry.connect_clicked(move |_| store.load_async());
         }
 
-        let name_filter = gtk::CustomFilter::new({
-            let search = search.clone();
-            move |obj| {
-                let needle = search.text();
-                needle.is_empty()
-                    || app_of(obj)
-                        .name
-                        .to_lowercase()
-                        .contains(&needle.to_lowercase())
-            }
-        });
-        let filtered_list =
-            gtk::FilterListModel::new(Some(store.list()), Some(name_filter.clone()));
-        search.connect_search_changed(move |_| {
-            name_filter.changed(gtk::FilterChange::Different);
-        });
-
-        let selection = gtk::NoSelection::new(Some(filtered_list));
-        let column_view = gtk::ColumnView::new(Some(selection));
-        column_view.append_column(&text_column("Name", |item| {
-            let app = app_of(&item.item().unwrap());
-            set_label_text(item, &app.name);
-        }));
-        column_view.append_column(&text_column("Version", |item| {
-            let app = app_of(&item.item().unwrap());
-            set_label_text(item, &app.version);
-        }));
-        column_view.append_column(&text_column("Branch", |item| {
-            let app = app_of(&item.item().unwrap());
-            set_label_text(item, &app.branch);
-        }));
-        column_view.append_column(&text_column("Remote", |item| {
-            let app = app_of(&item.item().unwrap());
-            set_label_text(item, &app.remote);
-        }));
-        column_view.append_column(&text_column("Status", |item| {
-            let app = app_of(&item.item().unwrap());
-            set_label_text(
-                item,
-                if app.installed {
-                    "Installed"
-                } else {
-                    "Available"
-                },
-            );
-        }));
-        {
+        let action: crate::ui::flatpak_store::Action = {
             let store = store.clone();
             let scope = scope.clone();
             let system_session = system_session.clone();
             let guard = guard.clone();
-            let factory = gtk::SignalListItemFactory::new();
-            factory.connect_setup(move |_, item| {
-                let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
-                    return;
-                };
-                let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-                let primary = gtk::Button::new();
-                let update = gtk::Button::with_label("Update");
-                row.append(&primary);
-                row.append(&update);
-                item.set_child(Some(&row));
-
-                // Weak: the item owns the row, which owns these handlers.
-                let li = item.downgrade();
-                let store_for_primary = store.clone();
-                let scope_for_primary = scope.clone();
-                let system_session_for_primary = system_session.clone();
-                let guard_for_primary = guard.clone();
-                primary.connect_clicked(move |button| {
-                    let Some(app) = li.upgrade().and_then(|li| li.item()).map(|o| app_of(&o))
-                    else {
-                        return;
-                    };
-                    let (command, title) = if app.installed {
-                        (remove_command(&app), "Removing Flatpak App")
-                    } else {
-                        (install_command(&app), "Installing Flatpak App")
-                    };
+            Rc::new(
+                move |button: &gtk::Button, command: String, title: &'static str| {
                     run_action(
                         button,
-                        &store_for_primary,
-                        scope_for_primary.get(),
-                        &system_session_for_primary,
-                        &guard_for_primary,
+                        &store,
+                        scope.get(),
+                        &system_session,
+                        &guard,
                         command,
                         title,
                     );
-                });
-
-                // Weak: the item owns the row, which owns these handlers.
-                let li = item.downgrade();
-                let store_for_update = store.clone();
-                let scope_for_update = scope.clone();
-                let system_session_for_update = system_session.clone();
-                let guard_for_update = guard.clone();
-                update.connect_clicked(move |button| {
-                    let Some(app) = li.upgrade().and_then(|li| li.item()).map(|o| app_of(&o))
-                    else {
-                        return;
-                    };
-                    run_action(
-                        button,
-                        &store_for_update,
-                        scope_for_update.get(),
-                        &system_session_for_update,
-                        &guard_for_update,
-                        update_command(&app),
-                        "Updating Flatpak App",
-                    );
-                });
-            });
-            factory.connect_bind(move |_, item| {
-                let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
-                    return;
-                };
-                let Some(app) = item.item().map(|o| app_of(&o)) else {
-                    return;
-                };
-                let Some(row) = item.child().and_downcast::<gtk::Box>() else {
-                    return;
-                };
-                let Some(primary) = row.first_child().and_downcast::<gtk::Button>() else {
-                    return;
-                };
-                let Some(update) = primary
-                    .next_sibling()
-                    .and_then(|w| w.downcast::<gtk::Button>().ok())
-                else {
-                    return;
-                };
-                primary.set_label(if app.installed { "Remove" } else { "Install" });
-                update.set_visible(app.installed);
-            });
-            column_view.append_column(&gtk::ColumnViewColumn::new(Some("Actions"), Some(factory)));
+                },
+            )
+        };
+        let view = crate::ui::flatpak_store::StoreView::new(store.list(), action);
+        result_stack.add_named(view.widget(), Some("list"));
+        {
+            let view = view.clone();
+            search.connect_search_changed(move |search| view.set_query(&search.text()));
         }
-        let scroller = gtk::ScrolledWindow::new();
-        scroller.set_child(Some(&column_view));
-        result_stack.add_named(&scroller, Some("list"));
         let list = store.list();
         widget.append(&result_stack);
 
