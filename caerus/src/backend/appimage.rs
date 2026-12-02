@@ -204,12 +204,18 @@ fn resolve_icon(squashfs_root: &Path, icon_value: &str) -> Option<(PathBuf, Stri
     None
 }
 
+/// Moves `from` to `to`, copying across filesystems. On failure nothing is
+/// left at `to`: a copy whose source can't then be removed (a read-only
+/// folder) is deleted again rather than left behind as a stray duplicate.
 fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     if std::fs::rename(from, to).is_ok() {
         return Ok(());
     }
-    std::fs::copy(from, to)?;
-    std::fs::remove_file(from)
+    let result = std::fs::copy(from, to).and_then(|_| std::fs::remove_file(from));
+    if result.is_err() {
+        let _ = std::fs::remove_file(to);
+    }
+    result
 }
 
 /// Runs the AppImage's own `--appimage-extract <pattern>` in `dir`,
@@ -417,6 +423,8 @@ struct InstallTarget<'a> {
     update_source: &'a str,
     version: &'a str,
     revision: &'a str,
+    /// Copy `source_path` instead of moving it, leaving it where it is.
+    keep_source: bool,
     /// The integration this install replaces in place (an update), if any.
     replacing: Option<&'a AppImageApp>,
 }
@@ -478,7 +486,11 @@ fn install(
             let _ = std::fs::remove_file(staged);
         }
         if appimage_moved {
-            let _ = move_file(&appimage_staged, source_path);
+            if target.keep_source {
+                let _ = std::fs::remove_file(&appimage_staged);
+            } else {
+                let _ = move_file(&appimage_staged, source_path);
+            }
         }
     };
 
@@ -518,10 +530,17 @@ fn install(
         discard_staged(false);
         return Err(format!("could not create {}: {e}", dest_dir.display()));
     }
-    if let Err(e) = move_file(source_path, &appimage_staged) {
+    let staged = if target.keep_source {
+        std::fs::copy(source_path, &appimage_staged).map(|_| ())
+    } else {
+        move_file(source_path, &appimage_staged)
+    };
+    if let Err(e) = staged {
+        let _ = std::fs::remove_file(&appimage_staged);
         discard_staged(false);
         return Err(format!(
-            "could not move the AppImage into {}: {e}",
+            "could not {} the AppImage into {}: {e}",
+            if target.keep_source { "copy" } else { "move" },
             dest_dir.display()
         ));
     }
@@ -586,7 +605,9 @@ fn install(
                 let _ = std::fs::remove_file(icon);
             }
         }
-        if target.replacing.is_none() {
+        if target.replacing.is_none() && target.keep_source {
+            let _ = std::fs::remove_file(&appimage_dest);
+        } else if target.replacing.is_none() {
             if let Err(e) = move_file(&appimage_dest, source_path) {
                 failures.push(format!(
                     "could not move {} back: {e}",
@@ -640,41 +661,33 @@ fn extension_of(path: &Path) -> &str {
 /// file. Fails cleanly (nothing moved, nothing written) if extraction
 /// itself fails.
 ///
-/// A symlinked `source_path` integrates the file it resolves to: that file
-/// is what gets moved and named, since moving the link itself would carry a
-/// relative target into `~/Applications`, where it dangles. The link, which
-/// then points at nothing, is removed once the integration has committed.
+/// A symlinked `source_path` integrates a copy of the file it resolves to,
+/// leaving both the link and its target alone: moving the link would carry
+/// a relative target into `~/Applications`, where it dangles, and moving
+/// the target would pull it out from under whatever else uses it (or fail
+/// outright in a read-only folder). An AppImage that is already integrated,
+/// directly or through a link, is refused rather than moved to a new id,
+/// which would break the existing launcher.
 pub fn integrate(source_path: &Path) -> Result<AppImageApp, String> {
-    let link = source_path
-        .symlink_metadata()
-        .is_ok_and(|meta| meta.file_type().is_symlink())
-        .then_some(source_path);
-    let resolved;
-    let source_path = match link {
-        Some(link) => {
-            resolved = link
-                .canonicalize()
-                .map_err(|e| format!("could not resolve the link {}: {e}", link.display()))?;
-            if !resolved.is_file() {
-                return Err(format!(
-                    "{} does not point at an AppImage file",
-                    link.display()
-                ));
-            }
-            resolved.as_path()
-        }
-        None => source_path,
-    };
-    let installed = integrate_file(source_path)?;
-    if let Some(link) = link {
-        if !link.exists() {
-            let _ = std::fs::remove_file(link);
-        }
+    let resolved = source_path
+        .canonicalize()
+        .map_err(|e| format!("could not open {}: {e}", source_path.display()))?;
+    if !resolved.is_file() {
+        return Err(format!("{} is not an AppImage file", source_path.display()));
     }
-    Ok(installed)
+    if let Some(existing) = list_integrated()
+        .into_iter()
+        .find(|app| app.appimage_path.canonicalize().ok().as_ref() == Some(&resolved))
+    {
+        return Err(format!("{} is already integrated", existing.name));
+    }
+    let is_link = source_path
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink());
+    integrate_file(&resolved, is_link)
 }
 
-fn integrate_file(source_path: &Path) -> Result<AppImageApp, String> {
+fn integrate_file(source_path: &Path, keep_source: bool) -> Result<AppImageApp, String> {
     let file_name = source_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -698,6 +711,7 @@ fn integrate_file(source_path: &Path) -> Result<AppImageApp, String> {
             update_source: &update_source,
             version: "",
             revision: "",
+            keep_source,
             replacing: None,
         },
     )
@@ -727,6 +741,7 @@ pub(crate) fn replace(
             update_source: &app.update_source,
             version,
             revision,
+            keep_source: false,
             replacing: Some(app),
         },
     )
@@ -1091,7 +1106,7 @@ mod tests {
 
     #[test]
     #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
-    fn integrating_a_relative_symlink_installs_the_file_it_points_at() {
+    fn integrating_a_relative_symlink_installs_a_copy_of_its_target() {
         let env = TestEnv::new("symlink");
         let real = env.source_dir().join("Real.AppImage");
         write_fixture_appimage(&real, DESKTOP_WITHOUT_ICON);
@@ -1101,13 +1116,28 @@ mod tests {
         let meta = installed.appimage_path.symlink_metadata().unwrap();
         assert!(
             meta.is_file(),
-            "the installed AppImage must be the real file, not a link that dangles in ~/Applications"
+            "the installed AppImage must be a real file, not a link that dangles in ~/Applications"
         );
-        assert!(!real.exists(), "the real file is moved, not copied");
-        assert!(
-            link.symlink_metadata().is_err(),
-            "the link left pointing at nothing is cleaned up"
-        );
+        assert!(real.is_file(), "the link's target is left where it is");
+        assert!(link.is_file(), "the link still resolves");
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn an_already_integrated_appimage_is_refused_not_moved() {
+        let env = TestEnv::new("reintegrate");
+        let source = env.source_dir().join("App.AppImage");
+        write_fixture_appimage(&source, DESKTOP_WITHOUT_ICON);
+        let installed = integrate(&source).unwrap();
+        let link = env.source_dir().join("Shortcut.AppImage");
+        std::os::unix::fs::symlink(&installed.appimage_path, &link).unwrap();
+
+        for again in [&installed.appimage_path, &link] {
+            let error = integrate(again).unwrap_err();
+            assert!(error.contains("already integrated"), "{error}");
+        }
+        assert!(installed.appimage_path.is_file());
+        assert_eq!(list_integrated().len(), 1);
     }
 
     #[test]
