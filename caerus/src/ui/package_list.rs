@@ -605,24 +605,23 @@ fn build(inner: Rc<Inner>) {
                 let cb = gtk::CheckButton::new();
                 cb.set_halign(gtk::Align::Center);
 
-                let li = item.clone();
+                // Weak: the item owns the checkbox, which owns this handler.
+                let li = item.downgrade();
                 let store = store.clone();
                 let on_marks_changed = on_marks_changed.clone();
-                let handler_id = cb.connect_toggled(move |cb| {
-                    let Some(obj) = li.item().map(|o| pkg_of(&o)) else {
+                cb.connect_toggled(move |cb| {
+                    let Some(obj) = li.upgrade().and_then(|li| li.item()).map(|o| pkg_of(&o))
+                    else {
                         return;
                     };
-                    on_checkbox_toggled(cb, &obj, &store, &on_marks_changed);
+                    // Bind and revert set the box to match the model; a
+                    // toggle that already agrees with the mark is one of
+                    // those, not the user, and there is nothing to change.
+                    if cb.is_active() == (obj.pkg().mark != PkgMark::None) {
+                        return;
+                    }
+                    on_checkbox_toggled(cb, &li, &obj, &store, &on_marks_changed);
                 });
-                // SAFETY: this checkbox is created once here, in
-                // `connect_setup`, and this is the only place that sets
-                // "toggle-handler-id" on it — every other access (below,
-                // and in `revert_checkbox_if_still_bound`) only reads it
-                // as the same `glib::SignalHandlerId` type, for as long as
-                // this same checkbox widget exists.
-                unsafe {
-                    cb.set_data("toggle-handler-id", handler_id);
-                }
                 item.set_child(Some(&cb));
             },
             |item| {
@@ -646,25 +645,13 @@ fn build(inner: Rc<Inner>) {
                     pkg_state_tooltip(p.state, p.mark)
                 ))]);
 
-                // SAFETY: set with this exact type under this key, once,
-                // when this checkbox was created above; never cleared.
-                let handler_id = unsafe { cb.data::<glib::SignalHandlerId>("toggle-handler-id") };
-                if let Some(id) = handler_id {
-                    // SAFETY: `data()` just confirmed this pointer is
-                    // still valid for a `SignalHandlerId` on this widget.
-                    let id_ref = unsafe { id.as_ref() };
-                    cb.block_signal(id_ref);
-                    cb.set_active(p.mark != PkgMark::None);
-                    cb.set_sensitive(!blocked);
-                    cb.set_tooltip_text(if blocked {
-                        Some("Essential package — cannot be marked for removal")
-                    } else {
-                        None
-                    });
-                    cb.unblock_signal(id_ref);
+                cb.set_active(p.mark != PkgMark::None);
+                cb.set_sensitive(!blocked);
+                cb.set_tooltip_text(if blocked {
+                    Some("Essential package — cannot be marked for removal")
                 } else {
-                    cb.set_active(p.mark != PkgMark::None);
-                }
+                    None
+                });
             },
         );
         column_view.append_column(&col_check);
@@ -716,13 +703,14 @@ fn build(inner: Rc<Inner>) {
 
                 let gesture = gtk::GestureClick::new();
                 gesture.set_button(gtk::gdk::BUTTON_SECONDARY);
-                let li = item.clone();
+                // Weak: the item owns the label, which owns this gesture.
+                let li = item.downgrade();
                 let inner = inner.clone();
                 let selection = selection.clone();
                 gesture.connect_pressed(move |g, _n_press, x, y| {
-                    if li.item().is_none() {
+                    let Some(li) = li.upgrade().filter(|li| li.item().is_some()) else {
                         return;
-                    }
+                    };
                     let pos = li.position();
                     if !selection.is_selected(pos) || selection.selection().size() <= 1 {
                         selection.select_item(pos, true);
@@ -1340,35 +1328,31 @@ fn show_context_menu(
     popover.popup();
 }
 
+/// Puts a checkbox back in step with its package's mark after a cancelled
+/// confirmation — but only if its row still shows that package. Rows are
+/// recycled while a dialog is open; a checkbox now showing another
+/// package must keep that package's state.
 fn revert_checkbox_if_still_bound(
+    li_weak: &glib::object::WeakRef<gtk::ListItem>,
     obj_weak: &glib::object::WeakRef<PackageObject>,
     cb_weak: &glib::object::WeakRef<gtk::CheckButton>,
-    expected_name: &str,
 ) {
-    let (Some(obj), Some(cb)) = (obj_weak.upgrade(), cb_weak.upgrade()) else {
+    let (Some(li), Some(obj), Some(cb)) =
+        (li_weak.upgrade(), obj_weak.upgrade(), cb_weak.upgrade())
+    else {
         return;
     };
-    if obj.name() != expected_name {
+    if li.item().as_ref() != Some(obj.upcast_ref::<glib::Object>()) {
         return;
     }
-    // SAFETY: same key/type the checkbox's `connect_setup` closure set on
-    // it once and nothing else overwrites, confirmed still bound to `obj`
-    // above.
-    let handler_id = unsafe { cb.data::<glib::SignalHandlerId>("toggle-handler-id") };
-    if let Some(id) = handler_id {
-        // SAFETY: `data()` just confirmed this pointer is still valid for
-        // a `SignalHandlerId` on this widget.
-        let id_ref = unsafe { id.as_ref() };
-        cb.block_signal(id_ref);
-        cb.set_active(false);
-        cb.unblock_signal(id_ref);
-    } else {
-        cb.set_active(false);
-    }
+    // Matching the model's mark is a change the toggle handler ignores,
+    // so no mark action is dispatched.
+    cb.set_active(obj.pkg().mark != PkgMark::None);
 }
 
 fn on_checkbox_toggled(
     cb: &gtk::CheckButton,
+    li: &glib::object::WeakRef<gtk::ListItem>,
     obj: &PackageObject,
     store: &PackageStore,
     inner: &Rc<Inner>,
@@ -1389,12 +1373,12 @@ fn on_checkbox_toggled(
     }
 
     let root = cb.root().and_downcast::<gtk::Window>();
+    let li_weak = li.clone();
     let obj_weak = glib::object::ObjectExt::downgrade(obj);
     let cb_weak = glib::object::ObjectExt::downgrade(cb);
-    let name_for_revert = name.clone();
     let on_result = move |proceed: bool| {
         if !proceed {
-            revert_checkbox_if_still_bound(&obj_weak, &cb_weak, &name_for_revert);
+            revert_checkbox_if_still_bound(&li_weak, &obj_weak, &cb_weak);
         }
     };
     if state == PkgState::NotInstalled {

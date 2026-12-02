@@ -13,48 +13,46 @@ pub mod package_store;
 pub mod repo_names;
 pub mod transaction;
 pub mod transaction_preview;
+/// The only module allowed `unsafe`: Caerus's libxbps FFI.
+#[cfg(feature = "xbps")]
+#[allow(unsafe_code)]
+mod xbps_ffi;
 
 #[cfg(feature = "flatpak")]
 #[path = "../../../shared/flatpak_args.rs"]
 pub mod flatpak_args;
+#[path = "../../../shared/proc_ids.rs"]
+pub mod proc_ids;
 #[path = "../../../shared/progress.rs"]
 pub mod progress;
 
 pub mod session;
 
 #[cfg(feature = "flatpak")]
-#[allow(dead_code)]
 pub mod flatpak;
 #[cfg(not(feature = "flatpak"))]
 #[path = "flatpak_stub.rs"]
 pub mod flatpak;
 
 #[cfg(feature = "flatpak")]
-#[allow(dead_code)]
 pub mod flatpak_progress;
 
 #[cfg(feature = "flatpak")]
-#[allow(dead_code)]
 pub mod flatpak_session;
 #[cfg(not(feature = "flatpak"))]
 #[path = "flatpak_session_stub.rs"]
 pub mod flatpak_session;
 
 #[cfg(feature = "appimage")]
-#[allow(dead_code)]
 pub mod appimage;
 #[cfg(not(feature = "appimage"))]
 #[path = "appimage_stub.rs"]
 pub mod appimage;
 #[cfg(feature = "appimage")]
-#[allow(dead_code)]
 pub mod appimage_desktop;
 #[cfg(feature = "appimage")]
-#[allow(dead_code)]
 pub mod appimage_elf;
 #[cfg(feature = "appimage")]
-#[allow(dead_code)]
 pub mod appimage_update;
 #[cfg(feature = "appimage")]
-#[allow(dead_code)]
 pub mod appimage_update_source;

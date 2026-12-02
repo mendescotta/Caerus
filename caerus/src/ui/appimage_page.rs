@@ -136,6 +136,7 @@ fn confirm_remove(parent: Option<&gtk::Window>, name: &str, cb: impl Fn() + 'sta
 
 struct Inner {
     widget: gtk::Box,
+    // Never read: held so the store lives as long as the page.
     #[allow(dead_code)]
     store: AppImageStore,
 }
@@ -300,13 +301,26 @@ impl AppImagePage {
                 row.append(&status);
                 item.set_child(Some(&row));
 
+                // The last Check result, for Apply to act on, tagged with the
+                // app it was for. Cleared whenever the row is rebound, so a
+                // row recycled for another app never offers the previous
+                // app's release. Holds no widgets, so capturing it strongly
+                // in the row's handlers creates no cycle.
+                let pending: Rc<RefCell<Option<(PathBuf, UpdateCheck)>>> = Rc::default();
+                {
+                    let pending = pending.clone();
+                    item.connect_item_notify(move |_| {
+                        pending.borrow_mut().take();
+                    });
+                }
+
                 // The row's handlers hold its list item and widgets weakly:
                 // the item owns the row, which owns these buttons and so
                 // their handlers, and a strong capture back up that chain
                 // is a cycle that keeps every row (and the model behind
                 // it) alive after the page is gone.
                 let li = item.downgrade();
-                let row_for_check = row.downgrade();
+                let pending_for_check = pending.clone();
                 let apply_for_check = apply_btn.downgrade();
                 let status_for_check = status.downgrade();
                 check_btn.connect_clicked(move |button| {
@@ -317,7 +331,7 @@ impl AppImagePage {
                     button.set_sensitive(false);
                     let status_for_done = status_for_check.clone();
                     let apply_for_done = apply_for_check.clone();
-                    let row_for_done = row_for_check.clone();
+                    let pending_for_done = pending_for_check.clone();
                     let button = button.downgrade();
                     let app_for_check = app.clone();
                     let desktop_path = app.desktop_path.clone();
@@ -331,13 +345,11 @@ impl AppImagePage {
                                 Some(li_for_done),
                                 Some(status_for_done),
                                 Some(apply_for_done),
-                                Some(row_for_done),
                             ) = (
                                 button.upgrade(),
                                 li_for_done.upgrade(),
                                 status_for_done.upgrade(),
                                 apply_for_done.upgrade(),
-                                row_for_done.upgrade(),
                             )
                             else {
                                 return;
@@ -382,29 +394,18 @@ impl AppImagePage {
                             );
                             let show_apply = is_github && result.release().is_some();
                             apply_for_done.set_visible(show_apply);
-                            // SAFETY: every reader/writer of the
-                            // "pending-check" key on this row uses the
-                            // same type, `(PathBuf, UpdateCheck)` — here,
-                            // `apply_btn`'s handler below, and
-                            // `connect_bind`'s clear on rebind. No other
-                            // key collides with this name on this widget.
-                            unsafe {
-                                row_for_done.set_data("pending-check", (desktop_path, result));
-                            }
+                            *pending_for_done.borrow_mut() = Some((desktop_path, result));
                         },
                     );
                 });
 
                 let li = item.downgrade();
-                let row_for_apply = row.downgrade();
+                let pending_for_apply = pending.clone();
                 let store_for_apply = store.clone();
                 let error_label_for_apply = error_label.clone();
                 let busy_for_apply = busy.clone();
                 apply_btn.connect_clicked(move |button| {
-                    let (Some(li), Some(row_for_apply)) = (li.upgrade(), row_for_apply.upgrade())
-                    else {
-                        return;
-                    };
+                    let Some(li) = li.upgrade() else { return };
                     let Some(app) = li.item().map(|o| app_of(&o)) else {
                         return;
                     };
@@ -414,18 +415,10 @@ impl AppImagePage {
                     ) {
                         return;
                     }
-                    // SAFETY: matches the type Check's handler above
-                    // stores under this same key on this same row; see
-                    // its comment.
-                    let pending = unsafe {
-                        row_for_apply.data::<(std::path::PathBuf, UpdateCheck)>("pending-check")
+                    let Some((owner_desktop_path, check)) = pending_for_apply.borrow().clone()
+                    else {
+                        return;
                     };
-                    let Some(pending) = pending else { return };
-                    // SAFETY: `data()` just returned this pointer as
-                    // still valid for the row's `(PathBuf, UpdateCheck)`,
-                    // and nothing else writes to this row between that
-                    // call and this read.
-                    let (owner_desktop_path, check) = unsafe { pending.as_ref() }.clone();
                     // The pending result must belong to the app currently
                     // bound to this row — a row recycled for a different
                     // item in between Check and Apply must not apply a
@@ -528,14 +521,6 @@ impl AppImagePage {
                 let Some(row) = item.child().and_downcast::<gtk::Box>() else {
                     return;
                 };
-                // SAFETY: same type/key as Check's and Apply's handlers
-                // above; this takes and drops any pending result so a
-                // rebind for a different app can never see Check's result
-                // for the previous one.
-                unsafe {
-                    let _: Option<(std::path::PathBuf, UpdateCheck)> =
-                        row.steal_data("pending-check");
-                }
                 let check_btn = row.first_child();
                 if let Some(apply_btn) = check_btn
                     .as_ref()
