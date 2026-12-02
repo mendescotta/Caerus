@@ -93,6 +93,31 @@ pub fn read_upd_info_from_path(path: &Path) -> Option<String> {
     read_upd_info_from(&mut file)
 }
 
+/// Byte offset of the squashfs image appended to an AppImage's ELF runtime:
+/// the end of the ELF's section header table, which is how AppImage tooling
+/// locates it. `None` for a non-ELF file or an implausible header. Reads
+/// only the header; nothing is executed.
+pub fn squashfs_offset(path: &Path) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let source = &mut file;
+    let header = source.read_range(0, 20)?;
+    if header[0..4] != [0x7f, b'E', b'L', b'F'] {
+        return None;
+    }
+    let (word, little_endian) = match (header[4], header[5]) {
+        (1, 1) => (4usize, true),
+        (2, 1) => (8, true),
+        (1, 2) => (4, false),
+        (2, 2) => (8, false),
+        _ => return None,
+    };
+    let e_shoff = read_uint(source, (24 + 2 * word) as u64, word, little_endian)?;
+    let base = (24 + 3 * word + 4) as u64;
+    let e_shentsize = read_uint(source, base + 6, 2, little_endian)?;
+    let e_shnum = read_uint(source, base + 8, 2, little_endian)?;
+    e_shentsize.checked_mul(e_shnum)?.checked_add(e_shoff)
+}
+
 fn read_upd_info_from(source: &mut impl Source) -> Option<String> {
     let header = source.read_range(0, 20)?;
     if header[0..4] != [0x7f, b'E', b'L', b'F'] {

@@ -271,9 +271,19 @@ impl WindowGeometry {
 }
 
 pub fn build_window(app: &gtk::Application) -> gtk::ApplicationWindow {
-    build_window_state(app, WindowGeometry::load(), PackageStore::new(), true)
-        .window
-        .clone()
+    let state = build_window_state(app, WindowGeometry::load(), PackageStore::new(), true);
+    let window = state.window.clone();
+    let handler = Rc::new(Cell::new(None));
+    let connection = handler.clone();
+    let id = app.connect_window_removed(move |app, removed| {
+        if removed == state.window.upcast_ref::<gtk::Window>() {
+            if let Some(id) = connection.take() {
+                app.disconnect(id);
+            }
+        }
+    });
+    handler.set(Some(id));
+    window
 }
 
 fn build_window_state(
@@ -882,8 +892,9 @@ fn populate_menu_popover(state: &Rc<WindowState>) {
     ));
     sw_stale.set_active(state.sidebar.show_stale_repositories());
     {
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         sw_stale.connect_active_notify(move |sw| {
+            let Some(state) = weak.upgrade() else { return };
             state.sidebar.set_show_stale_repositories(sw.is_active());
         });
     }
@@ -930,8 +941,11 @@ fn populate_menu_popover(state: &Rc<WindowState>) {
     ));
     sw_sync.set_active(state.sync_at_launch.get());
     {
-        let state = state.clone();
-        sw_sync.connect_active_notify(move |sw| state.sync_at_launch.set(sw.is_active()));
+        let weak = Rc::downgrade(state);
+        sw_sync.connect_active_notify(move |sw| {
+            let Some(state) = weak.upgrade() else { return };
+            state.sync_at_launch.set(sw.is_active());
+        });
     }
     settings.append(&sync_row);
 
@@ -942,8 +956,9 @@ fn populate_menu_popover(state: &Rc<WindowState>) {
     ));
     sw_search.set_active(state.search_name_only_default.get());
     {
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         sw_search.connect_active_notify(move |sw| {
+            let Some(state) = weak.upgrade() else { return };
             state.search_name_only_default.set(sw.is_active());
         });
     }
@@ -958,8 +973,9 @@ fn populate_menu_popover(state: &Rc<WindowState>) {
     ));
     sw_auto_close.set_active(state.auto_close_on_success.get());
     {
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         sw_auto_close.connect_active_notify(move |sw| {
+            let Some(state) = weak.upgrade() else { return };
             let enabled = sw.is_active();
             state.auto_close_on_success.set(enabled);
             crate::ui::apply_dialog::set_auto_close_on_success(enabled);
@@ -975,7 +991,7 @@ fn populate_menu_popover(state: &Rc<WindowState>) {
     settings.append(&appearance);
     if theme::BUILTIN_THEME_SUPPORTED {
         let labels: Vec<&str> = BuiltinTheme::ALL.iter().map(|t| t.label()).collect();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         settings.append(&appearance_dropdown(
             "Theme",
             "System keeps the desktop's GTK theme. Caerus replaces it with a built-in \
@@ -983,6 +999,7 @@ fn populate_menu_popover(state: &Rc<WindowState>) {
             &labels,
             state.theme.get().index(),
             move |index| {
+                let Some(state) = weak.upgrade() else { return };
                 state.theme.set(BuiltinTheme::from_index(index));
                 theme::apply(state.color_scheme.get(), state.theme.get());
             },
@@ -990,13 +1007,14 @@ fn populate_menu_popover(state: &Rc<WindowState>) {
     }
     {
         let labels: Vec<&str> = ColorScheme::ALL.iter().map(|s| s.label()).collect();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         settings.append(&appearance_dropdown(
             "Color scheme",
             "System follows the desktop's light or dark preference.",
             &labels,
             state.color_scheme.get().index(),
             move |index| {
+                let Some(state) = weak.upgrade() else { return };
                 state.color_scheme.set(ColorScheme::from_index(index));
                 theme::apply(state.color_scheme.get(), state.theme.get());
             },
@@ -1170,8 +1188,11 @@ fn search_has_focus(state: &WindowState) -> bool {
 fn wire_keyboard_shortcuts(state: &Rc<WindowState>) {
     let controller = gtk::EventControllerKey::new();
     let window = state.window.clone();
-    let state = state.clone();
+    let weak = Rc::downgrade(state);
     controller.connect_key_pressed(move |_, key, _keycode, modifiers| {
+        let Some(state) = weak.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
         if state.action_busy.get() {
             return glib::Propagation::Stop;
         }
@@ -1246,10 +1267,12 @@ fn wire_keyboard_shortcuts(state: &Rc<WindowState>) {
 }
 
 fn wire_up(state: &Rc<WindowState>) {
+    use crate::ui::filter_sidebar::Section;
     {
         let store = state.store.clone();
-        let state = state.clone();
+        let state = Rc::downgrade(state);
         store.connect_load_started(move || {
+            let Some(state) = state.upgrade() else { return };
             set_loading(&state, true);
             state
                 .status_label
@@ -1258,8 +1281,9 @@ fn wire_up(state: &Rc<WindowState>) {
     }
     {
         let store = state.store.clone();
-        let state = state.clone();
+        let state = Rc::downgrade(state);
         store.connect_load_finished(move |n| {
+            let Some(state) = state.upgrade() else { return };
             set_loading(&state, false);
             if crate::startup::enabled() {
                 crate::startup::trace(format_args!(
@@ -1278,20 +1302,39 @@ fn wire_up(state: &Rc<WindowState>) {
             refresh_selected_package(&state);
             update_status_bar(&state);
             refresh_workflow_packages(&state);
-            state.sidebar.set_available_repositories(
-                state.pkg_list.available_repositories(),
-                &crate::ui::repo_manager::configured_repo_urls(),
-            );
+            let available = state.pkg_list.available_repositories();
+            if cfg!(feature = "apk") {
+                // `apk query` over every repository package: not on the GTK thread.
+                let state = state.clone();
+                crate::ui::dialog_util::run_async(
+                    crate::ui::repo_manager::configured_repo_urls,
+                    move |urls| {
+                        state
+                            .sidebar
+                            .set_available_repositories(available, &urls.unwrap_or_default());
+                    },
+                );
+            } else {
+                state.sidebar.set_available_repositories(
+                    available,
+                    &crate::ui::repo_manager::configured_repo_urls(),
+                );
+            }
         });
     }
     {
         let store = state.store.clone();
-        let state = state.clone();
+        let state = Rc::downgrade(state);
         store.connect_load_warning({
             let state = state.clone();
-            move |msg| show_toast(&state, msg)
+            move |msg| {
+                if let Some(state) = state.upgrade() {
+                    show_toast(&state, msg);
+                }
+            }
         });
         store.connect_load_error(move |msg| {
+            let Some(state) = state.upgrade() else { return };
             set_loading(&state, false);
             state.workflows.load_error(msg);
             state.pkg_list.set_error(msg);
@@ -1301,8 +1344,9 @@ fn wire_up(state: &Rc<WindowState>) {
 
     {
         let sidebar = state.sidebar.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         sidebar.connect_filter_changed(move |mode| {
+            let Some(state) = weak.upgrade() else { return };
             crate::ui::filter_sidebar::set_filter_button_label(
                 &state.filters_button,
                 &crate::ui::filter_sidebar::filter_label(&mode),
@@ -1314,8 +1358,9 @@ fn wire_up(state: &Rc<WindowState>) {
     }
     {
         let sidebar = state.sidebar.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         sidebar.connect_repository_changed(move |repo| {
+            let Some(state) = weak.upgrade() else { return };
             crate::ui::filter_sidebar::set_filter_button_label(
                 &state.repositories_button,
                 repo.as_deref()
@@ -1328,8 +1373,9 @@ fn wire_up(state: &Rc<WindowState>) {
     }
     {
         let pkg_list = state.pkg_list.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         pkg_list.connect_package_selected(move |pkg| {
+            let Some(state) = weak.upgrade() else { return };
             *state.selected_pkg.borrow_mut() = pkg.clone();
             state.detail_pane.show_package(pkg.as_ref());
             if pkg.is_some() && state.narrow.get() && state.btn_toggle_detail_pane.is_active() {
@@ -1339,8 +1385,9 @@ fn wire_up(state: &Rc<WindowState>) {
     }
     {
         let detail_pane = state.detail_pane.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         detail_pane.connect_jump_to_package(move |pkgname| {
+            let Some(state) = weak.upgrade() else { return };
             if state.pkg_list.select_package_by_name(&pkgname) {
                 return;
             }
@@ -1352,8 +1399,9 @@ fn wire_up(state: &Rc<WindowState>) {
     }
     {
         let pkg_list = state.pkg_list.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         pkg_list.connect_marks_changed(move || {
+            let Some(state) = weak.upgrade() else { return };
             update_status_bar(&state);
 
             let refreshed = {
@@ -1373,29 +1421,33 @@ fn wire_up(state: &Rc<WindowState>) {
     }
     {
         let detail_pane = state.detail_pane.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         detail_pane.connect_mark_changed(move || {
+            let Some(state) = weak.upgrade() else { return };
             update_status_bar(&state);
         });
     }
     {
         let detail_pane = state.detail_pane.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         detail_pane.connect_hold_requested(move |pkgname, want_hold| {
+            let Some(state) = weak.upgrade() else { return };
             on_hold_requested(&state, &pkgname, want_hold);
         });
     }
     {
         let detail_pane = state.detail_pane.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         detail_pane.connect_reinstall_requested(move |pkgname| {
+            let Some(state) = weak.upgrade() else { return };
             on_reinstall_requested(&state, &pkgname);
         });
     }
     {
         let detail_pane = state.detail_pane.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         detail_pane.connect_reconfigure_requested(move |pkgname| {
+            let Some(state) = weak.upgrade() else { return };
             run_maintenance_command(
                 &state,
                 &format!("RECONFIGURE {pkgname}"),
@@ -1405,8 +1457,9 @@ fn wire_up(state: &Rc<WindowState>) {
     }
     {
         let detail_pane = state.detail_pane.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         detail_pane.connect_download_requested(move |pkgname| {
+            let Some(state) = weak.upgrade() else { return };
             run_maintenance_command(
                 &state,
                 &format!("DOWNLOAD {pkgname}"),
@@ -1416,8 +1469,9 @@ fn wire_up(state: &Rc<WindowState>) {
     }
     {
         let detail_pane = state.detail_pane.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         detail_pane.connect_repolock_requested(move |pkgname, want_locked| {
+            let Some(state) = weak.upgrade() else { return };
             let cmd = if want_locked {
                 format!("REPOLOCK {pkgname}")
             } else {
@@ -1433,8 +1487,9 @@ fn wire_up(state: &Rc<WindowState>) {
     }
     {
         let detail_pane = state.detail_pane.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         detail_pane.connect_automatic_requested(move |pkgname, want_automatic| {
+            let Some(state) = weak.upgrade() else { return };
             let cmd = if want_automatic {
                 format!("MARKAUTO {pkgname}")
             } else {
@@ -1450,54 +1505,60 @@ fn wire_up(state: &Rc<WindowState>) {
     }
 
     {
-        let state = state.clone();
-        state
-            .clone()
-            .sidebar
-            .connect_action(move |action| dispatch_action(&state, action));
+        let weak = Rc::downgrade(state);
+        state.sidebar.connect_action(move |action| {
+            let Some(state) = weak.upgrade() else { return };
+            dispatch_action(&state, action);
+        });
     }
 
     {
         let session = state.session.clone();
-        let state = state.clone();
-        session.connect_disconnected(move |reason| match reason {
-            crate::backend::transaction::DisconnectReason::Expected => {}
-            crate::backend::transaction::DisconnectReason::Unexpected => {
-                show_toast(
-                    &state,
-                    "Privileged helper disconnected — the next action will re-authenticate.",
-                );
-            }
-            crate::backend::transaction::DisconnectReason::AuthFailed => {
-                show_toast(
-                    &state,
-                    "Could not authenticate as root — is a polkit authentication agent \
+        let weak = Rc::downgrade(state);
+        session.connect_disconnected(move |reason| {
+            let Some(state) = weak.upgrade() else { return };
+            match reason {
+                crate::backend::transaction::DisconnectReason::Expected => {}
+                crate::backend::transaction::DisconnectReason::Unexpected => {
+                    show_toast(
+                        &state,
+                        "Privileged helper disconnected — the next action will re-authenticate.",
+                    );
+                }
+                crate::backend::transaction::DisconnectReason::AuthFailed => {
+                    show_toast(
+                        &state,
+                        "Could not authenticate as root — is a polkit authentication agent \
                      running for this session? Most desktop environments start one \
                      automatically; a bare window manager setup may need one added to \
                      its startup (e.g. polkit-gnome, lxqt-policykit, polkit-mate).",
-                );
+                    );
+                }
             }
         });
     }
 
     {
         let btn_update = state.btn_update.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         btn_update.connect_clicked(move |_| {
+            let Some(state) = weak.upgrade() else { return };
             trigger_update(&state, true, false);
         });
     }
     {
         let btn_reload = state.btn_reload.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         btn_reload.connect_clicked(move |_| {
+            let Some(state) = weak.upgrade() else { return };
             trigger_update(&state, false, false);
         });
     }
     {
         let btn_mark_upgrades = state.btn_mark_upgrades.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         btn_mark_upgrades.connect_clicked(move |_| {
+            let Some(state) = weak.upgrade() else { return };
             let mut names = std::collections::HashSet::new();
             let list = state.store.list();
             let n = list.n_items();
@@ -1515,23 +1576,26 @@ fn wire_up(state: &Rc<WindowState>) {
     }
     {
         let btn_unmark_all = state.btn_unmark_all.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         btn_unmark_all.connect_clicked(move |_| {
+            let Some(state) = weak.upgrade() else { return };
             state.store.clear_all_marks();
             update_status_bar(&state);
         });
     }
     {
         let btn_apply = state.btn_apply.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         btn_apply.connect_clicked(move |_| {
+            let Some(state) = weak.upgrade() else { return };
             show_pending_changes(&state);
         });
     }
     {
         let search_entry = state.search_entry.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         search_entry.connect_search_changed(move |e| {
+            let Some(state) = weak.upgrade() else { return };
             if !e.text().trim().is_empty() {
                 state.workflows.stack.set_visible_child_name("packages");
             }
@@ -1541,8 +1605,9 @@ fn wire_up(state: &Rc<WindowState>) {
     }
     {
         let btn_search_name_only = state.btn_search_name_only.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         btn_search_name_only.connect_toggled(move |btn| {
+            let Some(state) = weak.upgrade() else { return };
             let name_only = btn.is_active();
             btn.set_tooltip_text(Some(if name_only {
                 "Searching by name only (click for name + description)"
@@ -1556,9 +1621,11 @@ fn wire_up(state: &Rc<WindowState>) {
 
     {
         let window = state.window.clone();
-        let state = state.clone();
+        let weak = Rc::downgrade(state);
         window.connect_close_request(move |win| {
-            use crate::ui::filter_sidebar::Section;
+            let Some(state) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
             if state.action_busy.get() {
                 return glib::Propagation::Stop;
             }
@@ -1650,12 +1717,9 @@ fn set_action_busy(state: &Rc<WindowState>, busy: bool) {
     state.btn_update.set_sensitive(available);
     state.btn_reload.set_sensitive(available);
     state.menu_button.set_sensitive(available);
-    state
-        .btn_apply
-        .set_sensitive(available && state.store.count_marked() > 0);
-    state
-        .btn_unmark_all
-        .set_sensitive(available && state.store.count_marked() > 0);
+    let has_marks = available && state.store.count_marked() > 0;
+    state.btn_apply.set_sensitive(has_marks);
+    state.btn_unmark_all.set_sensitive(has_marks);
     state
         .btn_mark_upgrades
         .set_sensitive(available && !state.store.upgradable_names().is_empty());
@@ -1883,6 +1947,50 @@ fn finish_apply(state: &Rc<WindowState>, flow: &Rc<RefCell<ApplyFlow>>, cancelle
     show_toast(state, message);
 }
 
+/// Carry every displayed action to the helper's transaction confirmation.
+fn reviewed_command(
+    command: &str,
+    preview: Option<
+        &Result<
+            crate::backend::transaction_preview::TransactionPreview,
+            crate::backend::transaction_preview::TransactionError,
+        >,
+    >,
+) -> String {
+    use crate::backend::transaction_preview::TransAction;
+    let entries = preview
+        .and_then(|result| result.as_ref().ok())
+        .map(|plan| {
+            plan.items
+                .iter()
+                .map(|item| {
+                    let action = match item.action {
+                        TransAction::Install => "install",
+                        TransAction::Update => "update",
+                        TransAction::Reinstall => "reinstall",
+                        TransAction::Remove => "remove",
+                        TransAction::Configure => "configure",
+                        TransAction::Hold => "hold",
+                        TransAction::Download => "download",
+                        #[cfg(feature = "xbps")]
+                        TransAction::Unknown => "unknown",
+                    };
+                    format!("{}-{}:{action}", item.pkgname, item.pkgver)
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    format!(
+        "{command} @EXPECT {}",
+        if entries.is_empty() {
+            "empty"
+        } else {
+            &entries
+        }
+    )
+}
+
 fn run_next_apply_step(state: &Rc<WindowState>, flow: &Rc<RefCell<ApplyFlow>>) {
     let next_step = flow.borrow_mut().next_step();
     let Some(step) = next_step else {
@@ -1895,7 +2003,7 @@ fn run_next_apply_step(state: &Rc<WindowState>, flow: &Rc<RefCell<ApplyFlow>>) {
     state.store.preview_transaction_async(ops, move |preview| {
         let state_for_confirm = state_for_preview.clone();
         let flow_for_confirm = flow_for_preview.clone();
-        let command = step.command.clone();
+        let command = reviewed_command(&step.command, preview.as_ref());
         let names_for_command = step.names.clone();
         let changes = preview.as_ref().and_then(|p| p.as_ref().ok()).map_or_else(
             String::new,
@@ -2021,7 +2129,7 @@ fn on_reinstall_requested(state: &Rc<WindowState>, pkgname: &str) {
                 crate::backend::transaction_preview::TransactionPreview::changes,
             );
             let state_for_confirm = state.clone();
-            let command = format!("REINSTALL {name}");
+            let command = reviewed_command(&format!("REINSTALL {name}"), preview.as_ref());
             apply_confirm::confirm(
                 Some(state.window.upcast_ref()),
                 std::slice::from_ref(&name),
@@ -2181,6 +2289,7 @@ fn preview_full_upgrade(state: &Rc<WindowState>) {
                     .set_text(&format!("Everything is already up to date.{held_note}"));
                 return;
             }
+            let command = reviewed_command("UPGRADE", preview.as_ref());
             apply_confirm::confirm(
                 Some(state_for_preview.window.upcast_ref()),
                 &[],
@@ -2198,7 +2307,7 @@ fn preview_full_upgrade(state: &Rc<WindowState>) {
                     apply_dialog::run_recorded_until_closed(
                         Some(state_for_confirm.window.upcast_ref()),
                         &state_for_confirm.session_dyn,
-                        &["UPGRADE".to_string()],
+                        std::slice::from_ref(&command),
                         "Full System Upgrade",
                         changes.clone(),
                         move |success| {
@@ -2235,7 +2344,12 @@ fn on_remove_orphans_clicked(state: &Rc<WindowState>) {
     for i in 0..n {
         if let Some(obj) = crate::backend::package_store::package_obj_at(&list, i) {
             if obj.pkg().is_orphan {
-                orphans.push(obj.name());
+                let pkg = obj.pkg();
+                let Some(version) = &pkg.version_installed else {
+                    show_toast(state, "Reload packages to review orphan versions.");
+                    return;
+                };
+                orphans.push(format!("{}-{version}", obj.name()));
             }
         }
     }
@@ -2310,7 +2424,14 @@ fn on_remove_orphans_clicked(state: &Rc<WindowState>) {
             // gained a dependent.
             run_maintenance_command(
                 &state,
-                &format!("REMOVE {}", approved.join(" ")),
+                &format!(
+                    "REMOVE_ORPHANS @EXPECT {}",
+                    approved
+                        .iter()
+                        .map(|pkg| format!("{pkg}:remove"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
                 "Removing Orphaned Packages",
             );
         });
