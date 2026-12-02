@@ -1,3 +1,6 @@
+// `unsafe` is confined to `backend::xbps_ffi`, the libxbps bindings,
+// which opts back in explicitly; nothing else in Caerus may use it.
+#![deny(unsafe_code)]
 mod backend;
 mod renderer;
 mod startup;

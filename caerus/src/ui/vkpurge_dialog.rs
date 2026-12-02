@@ -1,4 +1,4 @@
-use crate::backend::transaction::Transaction;
+use crate::backend::session::Session;
 use crate::ui::apply_dialog;
 use crate::ui::dialog_util::{close_button, modal_window, present_focused};
 use gio::prelude::*;
@@ -7,6 +7,7 @@ use gtk::glib;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::process::Command;
+use std::rc::Rc;
 
 mod imp {
     use super::*;
@@ -125,7 +126,7 @@ fn refresh(list_store: &gio::ListStore, status_label: &gtk::Label) {
     });
 }
 
-pub fn show(parent: Option<&gtk::Window>, session: &Transaction) {
+pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
     let (dlg, outer) = modal_window("Purge Old Kernels", parent, true, (460, 420), 8);
 
     let hint = gtk::Label::new(Some(
@@ -153,9 +154,10 @@ pub fn show(parent: Option<&gtk::Window>, session: &Transaction) {
             item.set_activatable(false);
             let cb = gtk::CheckButton::new();
             cb.set_halign(gtk::Align::Center);
-            let li = item.clone();
+            // Weak: the item owns the checkbox, which owns this handler.
+            let li = item.downgrade();
             cb.connect_toggled(move |cb| {
-                if let Some(obj) = li.item().map(|o| kernel_of(&o)) {
+                if let Some(obj) = li.upgrade().and_then(|li| li.item()).map(|o| kernel_of(&o)) {
                     obj.set_checked(cb.is_active());
                 }
             });

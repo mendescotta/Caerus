@@ -131,26 +131,60 @@ pub fn expect_item_child<T: IsA<gtk::Widget>>(item: &gtk::ListItem) -> Option<T>
     child
 }
 
+/// Runs `work` on a worker thread and hands its result to `on_done` back
+/// on the main thread. `on_done` always runs exactly once: if the thread
+/// can't be started, or panics (dropping its sender without a reply), it
+/// gets `Err` instead of being skipped. Callers typically disable a button
+/// until `on_done` runs, so a skipped completion would leave it disabled
+/// forever.
+pub fn run_async<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    on_done: impl FnOnce(Result<T, String>) + 'static,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    // `Builder::spawn`, not `thread::spawn`: this runs on GTK callbacks,
+    // where a panic from OS thread-creation refusal would unwind across
+    // the C call boundary.
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.send(work());
+        })
+        .is_err()
+    {
+        on_done(Err("could not start a worker thread".to_string()));
+        return;
+    }
+    let mut on_done = Some(on_done);
+    glib::source::timeout_add_local(std::time::Duration::from_millis(15), move || {
+        let result = match rx.try_recv() {
+            Ok(result) => Ok(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("the worker thread stopped unexpectedly".to_string())
+            }
+        };
+        if let Some(on_done) = on_done.take() {
+            on_done(result);
+        }
+        glib::ControlFlow::Break
+    });
+}
+
+/// Runs `cmd` to completion off the main thread (`run_async`).
 pub fn run_command_async(
     mut cmd: std::process::Command,
     on_done: impl FnOnce(Result<std::process::Output, String>) + 'static,
 ) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(cmd.output().map_err(|e| e.to_string()));
-    });
+    run_async(
+        move || cmd.output().map_err(|e| e.to_string()),
+        move |result| on_done(result.and_then(|output| output)),
+    );
+}
 
-    let mut on_done = Some(on_done);
-    glib::source::timeout_add_local(std::time::Duration::from_millis(15), move || {
-        match rx.try_recv() {
-            Ok(result) => {
-                if let Some(on_done) = on_done.take() {
-                    on_done(result);
-                }
-                glib::ControlFlow::Break
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
-        }
-    });
+/// A cell holding one left-aligned, ellipsized label.
+pub fn label_cell(item: &gtk::ListItem) {
+    let label = gtk::Label::new(None);
+    label.set_xalign(0.0);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    item.set_child(Some(&label));
 }

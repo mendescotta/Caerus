@@ -1,5 +1,8 @@
 use crate::backend::progress::{self, Event};
-use crate::backend::transaction::{DisconnectReason, Transaction};
+use crate::backend::session::Session;
+use crate::backend::transaction::DisconnectReason;
+#[cfg(test)]
+use crate::backend::transaction::Transaction;
 use crate::ui::dialog_util::modal_window;
 use crate::ui::widgets::{set_pill, status_pill, PillKind};
 use gtk::prelude::*;
@@ -120,15 +123,24 @@ fn phase_plan(commands: &[String]) -> Vec<&'static str> {
     let installs = |v: &&str| {
         matches!(
             *v,
-            "INSTALL" | "INSTALL_FORCE" | "UPDATE" | "UPGRADE" | "REINSTALL"
+            "INSTALL"
+                | "INSTALL_FORCE"
+                | "UPDATE"
+                | "UPGRADE"
+                | "REINSTALL"
+                | "FLATPAK_INSTALL"
+                | "FLATPAK_UPDATE"
         )
     };
     if verbs.iter().any(installs) {
         vec!["Download", "Install"]
     } else if !verbs.is_empty()
-        && verbs
-            .iter()
-            .all(|v| matches!(*v, "REMOVE" | "REMOVE_FORCE" | "PURGE" | "PURGE_FORCE"))
+        && verbs.iter().all(|v| {
+            matches!(
+                *v,
+                "REMOVE" | "REMOVE_FORCE" | "PURGE" | "PURGE_FORCE" | "FLATPAK_REMOVE"
+            )
+        })
     {
         vec!["Remove"]
     } else if !verbs.is_empty() && verbs.iter().all(|v| *v == "SYNC") {
@@ -233,14 +245,41 @@ fn requested_names(commands: &[String]) -> Vec<String> {
         .contains(&verb)
         {
             names.extend(rest.split_whitespace().map(str::to_owned));
+        } else if let Some(app) = flatpak_requested_app(verb, rest) {
+            names.insert(app);
         }
     }
     names.into_iter().collect()
 }
 
+/// The application a Flatpak transaction line acts on, named the way its
+/// progress events name it (`flatpak_progress::ref_id`). Parsed with the
+/// shared command protocol, so `FLATPAK_INSTALL <remote> <ref>`'s remote
+/// never becomes a package row and a branch-qualified ref
+/// (`org.example.App//stable`) doesn't get a row of its own beside the one
+/// its progress events report against. Remote management has no rows.
+#[cfg(feature = "flatpak")]
+fn flatpak_requested_app(verb: &str, rest: &str) -> Option<String> {
+    use crate::backend::flatpak_args::{parse, Command};
+    let app_ref = match parse(verb, rest)?.ok()? {
+        Command::Install { app_ref, .. }
+        | Command::Update { app_ref }
+        | Command::Remove { app_ref } => app_ref,
+        Command::RemoteAdd { .. } | Command::RemoteRemove { .. } => return None,
+    };
+    let id = crate::backend::flatpak_progress::ref_id(app_ref);
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// Without the Flatpak backend no `FLATPAK_*` line is ever submitted.
+#[cfg(not(feature = "flatpak"))]
+fn flatpak_requested_app(_verb: &str, _rest: &str) -> Option<String> {
+    None
+}
+
 fn run_inner(
     parent: Option<&gtk::Window>,
-    session: &Transaction,
+    session: &Rc<dyn Session>,
     commands: &[String],
     title: &str,
     changes: Option<String>,
@@ -470,7 +509,7 @@ fn run_inner(
         let log = log_text.clone();
         let text = text;
         let apply_event = apply_event.clone();
-        session.connect_log(move |line| {
+        session.connect_log(Box::new(move |line| {
             if let Some(event) = Event::parse(line) {
                 apply_event(event);
                 return;
@@ -493,16 +532,16 @@ fn run_inner(
                 let mut end = buffer.end_iter();
                 buffer.insert(&mut end, &format!("{raw}\n"));
             }
-        })
+        }))
     };
     let auth_failed = Rc::new(Cell::new(false));
     let disconnected_id = {
         let auth = auth_failed.clone();
-        session.connect_disconnected(move |reason| {
+        session.connect_disconnected(Box::new(move |reason| {
             if reason == DisconnectReason::AuthFailed {
                 auth.set(true);
             }
-        })
+        }))
     };
     let result_on_close = Rc::new(Cell::new(None));
     let done_cb = Rc::new(done_cb);
@@ -537,75 +576,78 @@ fn run_inner(
     let session_cleanup = session.clone();
     let commands = commands.to_vec();
     let recorded_commands = commands.clone();
-    session.run_batch(commands, move |success| {
-        busy.set(false);
-        let mut details = changes.clone().unwrap_or_default();
-        for (name, row) in rows.borrow_mut().iter_mut() {
-            row.state = row.state.finish(success);
-            row.show_final(name);
-            details.push_str(&format!("\n{name} · {}", row.state.label()));
-        }
-        refresh_overall();
-        let completed = rows
-            .borrow()
-            .values()
-            .filter(|row| row.state == ResultState::Completed)
-            .count();
-        if success {
-            progress.set_fraction(1.0);
-            pct.set_text("100%");
-            card.add_css_class("overall-ok");
-        } else if completed > 0 {
-            card.add_css_class("overall-warn");
-        } else {
-            card.add_css_class("overall-err");
-        }
-        for (i, chip) in chips.iter().enumerate() {
-            set_phase_chip(chip, final_chip_state(i, phase_index.get(), success));
-        }
-        phase.set_text(if success {
-            "Completed"
-        } else {
-            "Stopped — review the results and the output"
-        });
-        let message = if success {
-            "Finished successfully."
-        } else if auth_failed.get() {
-            "Authorization failed. Check that a polkit authentication agent is running."
-        } else {
-            "Failed or partially completed. Reload package state before trying again."
-        };
-        status.set_text(message);
-        status.update_property(&[gtk::accessible::Property::Description(message)]);
-        close.set_sensitive(true);
-        close.grab_focus();
-        if !success {
-            toggle_output.set_active(true);
-        }
-        if changes.is_some() {
-            crate::backend::history::record_detailed(
-                &recorded_commands,
-                success,
-                &details,
-                &log_text.borrow(),
-            );
-        }
-        session_cleanup.disconnect_log(log_id);
-        session_cleanup.disconnect_disconnected(disconnected_id);
-        if done_after_close {
-            result_on_close.set(Some(success));
-        } else {
-            done_cb(success);
-        }
-        if success && AUTO_CLOSE_ON_SUCCESS.get() {
-            close.emit_clicked();
-        }
-    });
+    session.run_batch(
+        commands,
+        Box::new(move |success| {
+            busy.set(false);
+            let mut details = changes.clone().unwrap_or_default();
+            for (name, row) in rows.borrow_mut().iter_mut() {
+                row.state = row.state.finish(success);
+                row.show_final(name);
+                details.push_str(&format!("\n{name} · {}", row.state.label()));
+            }
+            refresh_overall();
+            let completed = rows
+                .borrow()
+                .values()
+                .filter(|row| row.state == ResultState::Completed)
+                .count();
+            if success {
+                progress.set_fraction(1.0);
+                pct.set_text("100%");
+                card.add_css_class("overall-ok");
+            } else if completed > 0 {
+                card.add_css_class("overall-warn");
+            } else {
+                card.add_css_class("overall-err");
+            }
+            for (i, chip) in chips.iter().enumerate() {
+                set_phase_chip(chip, final_chip_state(i, phase_index.get(), success));
+            }
+            phase.set_text(if success {
+                "Completed"
+            } else {
+                "Stopped — review the results and the output"
+            });
+            let message = if success {
+                "Finished successfully."
+            } else if auth_failed.get() {
+                "Authorization failed. Check that a polkit authentication agent is running."
+            } else {
+                "Failed or partially completed. Reload package state before trying again."
+            };
+            status.set_text(message);
+            status.update_property(&[gtk::accessible::Property::Description(message)]);
+            close.set_sensitive(true);
+            close.grab_focus();
+            if !success {
+                toggle_output.set_active(true);
+            }
+            if changes.is_some() {
+                crate::backend::history::record_detailed(
+                    &recorded_commands,
+                    success,
+                    &details,
+                    &log_text.borrow(),
+                );
+            }
+            session_cleanup.disconnect_log(log_id);
+            session_cleanup.disconnect_disconnected(disconnected_id);
+            if done_after_close {
+                result_on_close.set(Some(success));
+            } else {
+                done_cb(success);
+            }
+            if success && AUTO_CLOSE_ON_SUCCESS.get() {
+                close.emit_clicked();
+            }
+        }),
+    );
 }
 
 pub fn run_recorded(
     parent: Option<&gtk::Window>,
-    session: &Transaction,
+    session: &Rc<dyn Session>,
     commands: &[String],
     title: &str,
     done_cb: impl Fn(bool) + 'static,
@@ -626,7 +668,7 @@ pub fn run_recorded(
 /// can be opened safely.
 pub fn run_recorded_until_closed(
     parent: Option<&gtk::Window>,
-    session: &Transaction,
+    session: &Rc<dyn Session>,
     commands: &[String],
     title: &str,
     changes: String,
@@ -707,11 +749,12 @@ done
     std::env::set_var("CAERUS_HELPER_PATH", &helper);
     std::env::set_var("XDG_DATA_HOME", root.join("data"));
     let transaction = Transaction::new();
+    let session: Rc<dyn Session> = Rc::new(transaction.clone());
     let finished = Rc::new(Cell::new(None));
     let result = finished.clone();
     run_inner(
         None,
-        &transaction,
+        &session,
         &["INSTALL foo bar".into()],
         "Fixture transaction",
         Some("foo · 1.0_1 → 2.0_1".into()),
@@ -796,6 +839,33 @@ mod tests {
             vec!["bar", "foo"]
         );
     }
+    #[cfg(feature = "flatpak")]
+    #[test]
+    fn flatpak_commands_contribute_their_package_name() {
+        assert_eq!(
+            requested_names(&[
+                "FLATPAK_INSTALL flathub org.example.App".into(),
+                "FLATPAK_UPDATE org.example.Other//stable".into(),
+                "FLATPAK_REMOVE app/org.example.App/x86_64/stable".into(),
+                "FLATPAK_REMOTE_REMOVE flathub".into(),
+            ]),
+            vec!["org.example.App", "org.example.Other"]
+        );
+    }
+    #[cfg(feature = "flatpak")]
+    #[test]
+    fn flatpak_install_names_only_the_app_not_its_remote_or_branch() {
+        // The real shape `flatpak::install_command` produces. The row must
+        // be the ID progress events report (`flatpak_progress::ref_id`).
+        assert_eq!(
+            requested_names(&["FLATPAK_INSTALL flathub org.example.App//stable".into()]),
+            vec!["org.example.App"]
+        );
+        assert!(
+            requested_names(&["FLATPAK_INSTALL flathub".into()]).is_empty(),
+            "a malformed line names no package"
+        );
+    }
     #[test]
     fn forced_commands_still_list_their_packages() {
         assert_eq!(
@@ -825,6 +895,15 @@ mod tests {
         assert_eq!(plan(&["DOWNLOAD foo"]), ["Download"]);
         assert_eq!(plan(&["CLEANCACHE"]), ["Run"]);
         assert_eq!(plan(&[]), ["Run"]);
+        assert_eq!(
+            plan(&["FLATPAK_INSTALL org.example.App"]),
+            ["Download", "Install"]
+        );
+        assert_eq!(
+            plan(&["FLATPAK_UPDATE org.example.App"]),
+            ["Download", "Install"]
+        );
+        assert_eq!(plan(&["FLATPAK_REMOVE org.example.App"]), ["Remove"]);
     }
 
     #[test]

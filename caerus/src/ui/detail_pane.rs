@@ -1012,12 +1012,11 @@ fn dependency_row(name: &str, snapshot: &HashMap<String, PackageObject>) -> gtk:
         } else {
             label.add_css_class("dim-label");
         }
-        unsafe {
-            row.set_data("dep-pkgname", name.to_string());
-        }
         wire_hover_tooltip(&row, pkg);
     } else {
+        // Not a known package: nothing to jump to.
         label.add_css_class("dim-label");
+        row.set_activatable(false);
     }
 
     row
@@ -1097,9 +1096,15 @@ fn wire_dependency_lists(inner: &Rc<Inner>) {
         let lb = lb.clone();
         let inner = inner.clone();
         lb.connect_row_activated(move |_, row| {
-            let name = unsafe { row.data::<String>("dep-pkgname") };
-            let Some(name) = name else { return };
-            let name = unsafe { name.as_ref() }.clone();
+            // Only rows naming a known package are activatable, and their
+            // label is exactly that name.
+            let Some(name) = row
+                .child()
+                .and_downcast::<gtk::Label>()
+                .map(|label| label.text().to_string())
+            else {
+                return;
+            };
             for f in inner.on_jump_to_package.borrow().iter() {
                 f(name.clone());
             }
