@@ -154,9 +154,10 @@ pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
             item.set_activatable(false);
             let cb = gtk::CheckButton::new();
             cb.set_halign(gtk::Align::Center);
-            let li = item.clone();
+            // Weak: the item owns the checkbox, which owns this handler.
+            let li = item.downgrade();
             cb.connect_toggled(move |cb| {
-                if let Some(obj) = li.item().map(|o| kernel_of(&o)) {
+                if let Some(obj) = li.upgrade().and_then(|li| li.item()).map(|o| kernel_of(&o)) {
                     obj.set_checked(cb.is_active());
                 }
             });

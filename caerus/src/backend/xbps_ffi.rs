@@ -1,0 +1,1068 @@
+//! Every call into libxbps, and so every `unsafe` block in Caerus: the rest
+//! of the crate is `#![deny(unsafe_code)]` and reaches XBPS only through
+//! the safe functions here, all run on `PackageStore`'s worker thread.
+//!
+//! Invariants the `unsafe` blocks below rely on:
+//! - A `xbps_handle` is used by one thread at a time: the worker owns its
+//!   handle, and `preview_transaction` makes and ends its own.
+//! - Handles start from `new_xbps_handle` (zeroed, `lock_fd = -1`), are
+//!   initialized with `xbps_init`, and ended with `xbps_end` exactly once.
+//! - Objects from `xbps_pkgdb_get_pkg`, `xbps_rpool_get_pkg`,
+//!   `xbps_pkgdb_get_pkg_revdeps` and `xbps_dictionary_get*` are borrowed
+//!   from the handle's caches and never released here. Objects libxbps
+//!   creates for the caller (`xbps_dictionary_all_keys`,
+//!   `xbps_find_pkg_orphans`, `xbps_pkgdb_get_pkg_files`) are released once
+//!   read. Ownership was confirmed against libxbps 0.60.7: two calls for
+//!   the same package return the same object only for the borrowed ones.
+//! - Strings handed back by `*_nocopy` getters are copied into Rust
+//!   `String`s before the object they belong to can be released.
+//! - proplib getters type-check their object and return NULL/false for a
+//!   NULL or mistyped one, so casting `xbps_object_t` to a dictionary or
+//!   array type before a getter is sound even if the plist is malformed.
+//! - Callbacks get their state through `arg` as a `*mut` to a `HashMap`
+//!   that outlives the foreach call; no other reference to that map is
+//!   used during the call. Only single-threaded foreach variants are used
+//!   (`xbps_pkgdb_foreach_cb_multi` runs the callback on one thread per
+//!   core, which would race on that map).
+
+use crate::backend::package::{Package, PackageExtraInfo, PkgMark, PkgState};
+use crate::backend::package_store::{Cmd, LoadResult};
+use crate::backend::transaction_preview::{
+    PreviewOp, TransAction, TransactionError, TransactionPreview, TransactionPreviewItem,
+};
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_int, c_void};
+use std::sync::mpsc;
+
+pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let ca = cstr(a);
+    let cb = cstr(b);
+    // SAFETY: both pointers are NUL-terminated strings that outlive the
+    // call; xbps_cmpver only reads them.
+    unsafe { xbps_sys::xbps_cmpver(ca.as_ptr(), cb.as_ptr()) }.cmp(&0)
+}
+
+// libxbps cleanup treats lock_fd >= 0 as an owned database lock descriptor.
+// A zeroed read-only handle otherwise closes stdin (or a watcher reusing fd 0).
+fn new_xbps_handle() -> xbps_sys::xbps_handle {
+    // SAFETY: xbps_handle is a bindgen C struct of integers, raw pointers,
+    // `Option<fn>` callbacks and char arrays, for all of which all-zero
+    // bytes are a valid value (null / None / empty); xbps_init fills in
+    // defaults for the zeroed fields.
+    let mut handle: xbps_sys::xbps_handle = unsafe { std::mem::zeroed() };
+    handle.lock_fd = -1;
+    handle
+}
+
+pub(super) fn worker_main(cmd_rx: mpsc::Receiver<Cmd>, result_tx: mpsc::Sender<LoadResult>) {
+    let mut xh = new_xbps_handle();
+    let mut inited = false;
+
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            Cmd::Reload => {
+                crate::startup::trace("XBPS cached metadata load started");
+                let result = do_reload(&mut xh, &mut inited);
+                crate::startup::trace("XBPS cached metadata load completed");
+                let _ = result_tx.send(result);
+            }
+            Cmd::GetDeps(name, reply) => {
+                let _ = reply.send(get_deps(&mut xh, inited, &name));
+            }
+            Cmd::GetRdeps(name, reply) => {
+                let _ = reply.send(get_rdeps(&mut xh, inited, &name));
+            }
+            Cmd::GetFiles(name, reply) => {
+                let _ = reply.send(get_files(&mut xh, inited, &name));
+            }
+            Cmd::GetExtraInfo(name, reply) => {
+                let _ = reply.send(get_extra_info(&mut xh, inited, &name));
+            }
+            Cmd::GetMissingDeps(name, snapshot, reply) => {
+                let _ = reply.send(get_missing_deps(&mut xh, inited, &name, &snapshot));
+            }
+            Cmd::GetRdepsTransitiveMany(names, reply) => {
+                let _ = reply.send(get_rdeps_transitive_many(&mut xh, inited, &names));
+            }
+            Cmd::PreviewTransaction(ops, reply) => {
+                let _ = reply.send(preview_transaction(&ops));
+            }
+            Cmd::Shutdown => break,
+        }
+    }
+
+    if inited {
+        // SAFETY: `xh` was initialized by do_reload and is ended once here.
+        // `xbps_end` only releases pkgdb; the repository pool is released
+        // first, as every other teardown here does, so no queued pool
+        // entry outlives the handle it points at.
+        unsafe {
+            xbps_sys::xbps_rpool_release(&mut xh);
+            xbps_sys::xbps_end(&mut xh);
+        }
+    }
+}
+
+fn cstr(s: &str) -> CString {
+    CString::new(s).unwrap_or_default()
+}
+
+/// The non-empty string `d[key]`, copied.
+///
+/// # Safety
+/// `d` is NULL or a live proplib object (see the module invariants).
+unsafe fn dict_str(d: xbps_sys::xbps_dictionary_t, key: &str) -> Option<String> {
+    if d.is_null() {
+        return None;
+    }
+    let ckey = cstr(key);
+    let mut val: *const c_char = std::ptr::null();
+    let _ = xbps_sys::xbps_dictionary_get_cstring_nocopy(d, ckey.as_ptr(), &mut val);
+    if val.is_null() {
+        return None;
+    }
+    let s = CStr::from_ptr(val).to_string_lossy().into_owned();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// `d[key]` as a string, or its string-array elements joined with ", ".
+///
+/// # Safety
+/// As `dict_str`.
+unsafe fn dict_str_or_array_joined(d: xbps_sys::xbps_dictionary_t, key: &str) -> Option<String> {
+    if d.is_null() {
+        return None;
+    }
+    if let Some(s) = dict_str(d, key) {
+        return Some(s);
+    }
+    let ckey = cstr(key);
+    let arr = xbps_sys::xbps_dictionary_get(d, ckey.as_ptr()) as xbps_sys::xbps_array_t;
+    if arr.is_null() {
+        return None;
+    }
+    let n = xbps_sys::xbps_array_count(arr);
+    if n == 0 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for i in 0..n {
+        let mut item: *const c_char = std::ptr::null();
+        let _ = xbps_sys::xbps_array_get_cstring_nocopy(arr, i, &mut item);
+        if item.is_null() {
+            continue;
+        }
+        parts.push(CStr::from_ptr(item).to_string_lossy().into_owned());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
+fn extract_version<'a>(pkgver: &'a str, pkgname: &str) -> &'a str {
+    if let Some(rest) = pkgver.strip_prefix(pkgname) {
+        if let Some(ver) = rest.strip_prefix('-') {
+            return ver;
+        }
+    }
+    pkgver
+}
+
+/// `xbps_rpool_foreach` callback: adds every package each repository
+/// index offers that isn't in the map yet.
+///
+/// # Safety
+/// Only called by libxbps with a live `repo` (or NULL) and `arg` pointing
+/// at the `HashMap<String, Package>` `do_reload` passed, with no other
+/// reference to it in use for the duration.
+unsafe extern "C" fn rpool_repo_cb(
+    repo: *mut xbps_sys::xbps_repo,
+    arg: *mut c_void,
+    _done: *mut bool,
+) -> c_int {
+    if repo.is_null() {
+        return 0;
+    }
+    let ht = &mut *arg.cast::<HashMap<String, Package>>();
+    let idx = (*repo).idx;
+    if idx.is_null() {
+        return 0;
+    }
+    let repo_uri = if (*repo).uri.is_null() {
+        None
+    } else {
+        Some(CStr::from_ptr((*repo).uri).to_string_lossy().into_owned())
+    };
+
+    let keys = xbps_sys::xbps_dictionary_all_keys(idx);
+    if keys.is_null() {
+        return 0;
+    }
+    let n = xbps_sys::xbps_array_count(keys);
+
+    for i in 0..n {
+        let keyobj = xbps_sys::xbps_array_get(keys, i);
+        if keyobj.is_null() {
+            continue;
+        }
+        let pkgname_ptr = xbps_sys::xbps_dictionary_keysym_cstring_nocopy(
+            keyobj as xbps_sys::xbps_dictionary_keysym_t,
+        );
+        if pkgname_ptr.is_null() {
+            continue;
+        }
+        let pkgname = CStr::from_ptr(pkgname_ptr).to_string_lossy().into_owned();
+        if pkgname.is_empty() || ht.contains_key(&pkgname) {
+            continue;
+        }
+
+        let pkgd = xbps_sys::xbps_dictionary_get(idx, pkgname_ptr) as xbps_sys::xbps_dictionary_t;
+        if pkgd.is_null() {
+            continue;
+        }
+
+        let pkgver = dict_str(pkgd, "pkgver");
+        let short_desc = dict_str(pkgd, "short_desc").unwrap_or_default();
+        let maintainer = dict_str(pkgd, "maintainer").unwrap_or_default();
+        let tags = dict_str_or_array_joined(pkgd, "tags").unwrap_or_default();
+        let arch = dict_str(pkgd, "architecture");
+
+        let ver = pkgver
+            .as_deref()
+            .map(|pv| extract_version(pv, &pkgname).to_string());
+
+        let mut isize_: u64 = 0;
+        xbps_sys::xbps_dictionary_get_uint64(pkgd, cstr("installed_size").as_ptr(), &mut isize_);
+        let mut dsize: u64 = 0;
+        xbps_sys::xbps_dictionary_get_uint64(pkgd, cstr("filename-size").as_ptr(), &mut dsize);
+
+        let version_available = ver.or_else(|| pkgver.clone()).unwrap_or_default();
+
+        ht.insert(
+            pkgname.clone(),
+            Package {
+                name: pkgname,
+                version_installed: None,
+                version_available: Some(version_available),
+                short_desc,
+                long_desc: None,
+                tags,
+                maintainer,
+                install_size: isize_,
+                download_size: dsize,
+                repository: repo_uri.clone(),
+                state: PkgState::NotInstalled,
+                mark: PkgMark::None,
+                essential: false,
+                arch,
+                is_orphan: false,
+                is_repolocked: false,
+            },
+        );
+    }
+
+    xbps_sys::xbps_object_release(keys as xbps_sys::xbps_object_t);
+    0
+}
+
+/// `xbps_pkgdb_foreach_cb` callback: records each installed package.
+///
+/// # Safety
+/// As `rpool_repo_cb`, with `obj` a pkgdb dictionary. Must never run on
+/// more than one thread at a time (never pass it to a `_multi` foreach).
+unsafe extern "C" fn pkgdb_cb(
+    _xh: *mut xbps_sys::xbps_handle,
+    obj: xbps_sys::xbps_object_t,
+    _key: *const c_char,
+    arg: *mut c_void,
+    _done: *mut bool,
+) -> c_int {
+    let ht = &mut *arg.cast::<HashMap<String, Package>>();
+    let dict = obj as xbps_sys::xbps_dictionary_t;
+
+    let Some(pkgname) = dict_str(dict, "pkgname") else {
+        return 0;
+    };
+    let pkgver = dict_str(dict, "pkgver");
+    let ver = pkgver
+        .as_deref()
+        .map(|pv| extract_version(pv, &pkgname).to_string())
+        .or_else(|| pkgver.clone())
+        .unwrap_or_default();
+
+    if !ht.contains_key(&pkgname) {
+        let tags = dict_str_or_array_joined(dict, "tags").unwrap_or_default();
+        let short_desc = dict_str(dict, "short_desc").unwrap_or_default();
+        ht.insert(
+            pkgname.clone(),
+            Package {
+                name: pkgname.clone(),
+                short_desc,
+                tags,
+                maintainer: String::new(),
+                mark: PkgMark::None,
+                ..Default::default()
+            },
+        );
+    }
+
+    let Some(p) = ht.get_mut(&pkgname) else {
+        eprintln!("caerus: expected package {pkgname} in hash table");
+        return 0;
+    };
+    p.version_installed = Some(ver.clone());
+    if let Some(repo) = dict_str(dict, "repository") {
+        p.repository = Some(repo);
+    }
+
+    p.is_repolocked = dict_str(dict, "repolock").as_deref() == Some("yes");
+
+    let mut essential: bool = false;
+    xbps_sys::xbps_dictionary_get_bool(dict, cstr("essential").as_ptr(), &mut essential);
+    p.essential = essential;
+
+    if let Some(arch) = dict_str(dict, "architecture") {
+        p.arch = Some(arch);
+    }
+
+    let hold = dict_str(dict, "hold");
+    if hold.as_deref() == Some("yes") {
+        p.state = PkgState::OnHold;
+        return 0;
+    }
+
+    if let Some(avail) = p.version_available.clone() {
+        if ver == avail {
+            p.state = PkgState::Installed;
+        } else {
+            let cver = cstr(&ver);
+            let cavail = cstr(&avail);
+            let cmp = xbps_sys::xbps_cmpver(cver.as_ptr(), cavail.as_ptr());
+            p.state = if cmp < 0 {
+                PkgState::Upgradable
+            } else {
+                PkgState::Installed
+            };
+        }
+    } else {
+        p.state = PkgState::Installed;
+    }
+
+    0
+}
+
+fn do_reload(xh: &mut xbps_sys::xbps_handle, inited: &mut bool) -> LoadResult {
+    // SAFETY: `xh` is owned by the worker thread; it is ended before being
+    // re-created, and the callbacks get a map that outlives each foreach.
+    unsafe {
+        if *inited {
+            xbps_sys::xbps_rpool_release(xh);
+            xbps_sys::xbps_end(xh);
+        }
+        *xh = new_xbps_handle();
+        let r = xbps_sys::xbps_init(xh);
+        if r != 0 {
+            *inited = false;
+            return LoadResult::Err(format!("xbps_init failed (errno {r})"));
+        }
+        *inited = true;
+
+        let mut ht: HashMap<String, Package> = HashMap::new();
+        // A fresh pointer for each foreach call: `ht` is used directly in
+        // between, which would invalidate an earlier one.
+        let ht_ptr = |ht: &mut HashMap<String, Package>| std::ptr::from_mut(ht).cast::<c_void>();
+
+        let rpool_rc = xbps_sys::xbps_rpool_foreach(xh, Some(rpool_repo_cb), ht_ptr(&mut ht));
+        if rpool_rc != 0 {
+            eprintln!(
+                "caerus: xbps_rpool_foreach returned {rpool_rc} — one or more \
+                 repositories may have failed to load, package list may be incomplete"
+            );
+        }
+        crate::startup::trace(format_args!(
+            "repositories read: {} package names",
+            ht.len()
+        ));
+        // Not `xbps_pkgdb_foreach_cb_multi`: that runs `pkgdb_cb` on one
+        // thread per core, all mutating `ht` at once. The single-threaded
+        // walk is no slower here (well under a millisecond once pkgdb is
+        // loaded).
+        let pkgdb_rc = xbps_sys::xbps_pkgdb_foreach_cb(xh, Some(pkgdb_cb), ht_ptr(&mut ht));
+        // A missing pkgdb (a fresh root) is -ENOENT and correctly means
+        // nothing is installed. Any other failure happened before a single
+        // installed entry was read: publishing the repository-only rows
+        // would show every installed package as not installed, so keep the
+        // last good inventory and report the error instead.
+        if pkgdb_rc != 0 && pkgdb_rc != -libc::ENOENT {
+            return LoadResult::Err(format!(
+                "could not read the installed-package database: {}",
+                std::io::Error::from_raw_os_error(pkgdb_rc.abs())
+            ));
+        }
+
+        crate::startup::trace("installed package metadata read");
+        let orphans = xbps_sys::xbps_find_pkg_orphans(xh, std::ptr::null_mut());
+        if !orphans.is_null() {
+            let n = xbps_sys::xbps_array_count(orphans);
+            for i in 0..n {
+                let d = xbps_sys::xbps_array_get(orphans, i) as xbps_sys::xbps_dictionary_t;
+                if let Some(name) = dict_str(d, "pkgname") {
+                    if let Some(p) = ht.get_mut(&name) {
+                        p.is_orphan = true;
+                    }
+                }
+            }
+            // Created for us by xbps_find_pkg_orphans.
+            xbps_sys::xbps_object_release(orphans.cast());
+        }
+
+        LoadResult::Ok(ht.into_values().collect())
+    }
+}
+
+fn get_deps(xh: &mut xbps_sys::xbps_handle, inited: bool, pkgname: &str) -> Option<Vec<String>> {
+    if !inited || pkgname.is_empty() {
+        return None;
+    }
+    // SAFETY: `xh` is initialized (checked above) and worker-owned; the
+    // package dictionary and its array are borrowed from its caches.
+    unsafe {
+        let cname = cstr(pkgname);
+        let mut d = xbps_sys::xbps_pkgdb_get_pkg(xh, cname.as_ptr());
+        if d.is_null() {
+            d = xbps_sys::xbps_rpool_get_pkg(xh, cname.as_ptr());
+        }
+        if d.is_null() {
+            return None;
+        }
+        let deps = xbps_sys::xbps_dictionary_get(d, cstr("run_depends").as_ptr())
+            as xbps_sys::xbps_array_t;
+        if deps.is_null() {
+            return None;
+        }
+        let n = xbps_sys::xbps_array_count(deps);
+        if n == 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let mut s: *const c_char = std::ptr::null();
+            xbps_sys::xbps_array_get_cstring_nocopy(deps, i, &mut s);
+            out.push(if s.is_null() {
+                String::new()
+            } else {
+                bare_pkgname_from_dep(&CStr::from_ptr(s).to_string_lossy())
+            });
+        }
+        Some(out)
+    }
+}
+
+fn get_rdeps(xh: &mut xbps_sys::xbps_handle, inited: bool, pkgname: &str) -> Option<Vec<String>> {
+    if !inited || pkgname.is_empty() {
+        return None;
+    }
+    // SAFETY: as `get_deps`; the revdeps array is cached by the handle.
+    unsafe {
+        let cname = cstr(pkgname);
+        let rdeps = xbps_sys::xbps_pkgdb_get_pkg_revdeps(xh, cname.as_ptr());
+        if rdeps.is_null() {
+            return None;
+        }
+        let n = xbps_sys::xbps_array_count(rdeps);
+        if n == 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let mut s: *const c_char = std::ptr::null();
+            xbps_sys::xbps_array_get_cstring_nocopy(rdeps, i, &mut s);
+            out.push(if s.is_null() {
+                String::new()
+            } else {
+                bare_pkgname_from_pkgver(&CStr::from_ptr(s).to_string_lossy())
+            });
+        }
+        Some(out)
+    }
+}
+
+fn get_rdeps_transitive_many(
+    xh: &mut xbps_sys::xbps_handle,
+    inited: bool,
+    pkgnames: &[String],
+) -> Option<Vec<(String, String)>> {
+    if !inited || pkgnames.is_empty() {
+        return None;
+    }
+    let mut visited: HashSet<String> = pkgnames.iter().cloned().collect();
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut frontier: Vec<String> = pkgnames.to_vec();
+
+    while let Some(current) = frontier.pop() {
+        let Some(rdeps) = get_rdeps(xh, inited, &current) else {
+            continue;
+        };
+        for name in rdeps {
+            if visited.contains(&name) {
+                continue;
+            }
+            visited.insert(name.clone());
+            out.push((name.clone(), current.clone()));
+            frontier.push(name);
+        }
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn get_files(xh: &mut xbps_sys::xbps_handle, inited: bool, pkgname: &str) -> Option<Vec<String>> {
+    if !inited || pkgname.is_empty() {
+        return None;
+    }
+    // SAFETY: as `get_deps`; the files dictionary is ours and released
+    // once read.
+    unsafe {
+        let cname = cstr(pkgname);
+        let fd = xbps_sys::xbps_pkgdb_get_pkg_files(xh, cname.as_ptr());
+        if fd.is_null() {
+            return None;
+        }
+        let mut out = Vec::new();
+
+        let files =
+            xbps_sys::xbps_dictionary_get(fd, cstr("files").as_ptr()) as xbps_sys::xbps_array_t;
+        if !files.is_null() {
+            let n = xbps_sys::xbps_array_count(files);
+            for i in 0..n {
+                let e = xbps_sys::xbps_array_get(files, i) as xbps_sys::xbps_dictionary_t;
+                if let Some(f) = dict_str(e, "file") {
+                    out.push(f);
+                }
+            }
+        }
+        let links =
+            xbps_sys::xbps_dictionary_get(fd, cstr("links").as_ptr()) as xbps_sys::xbps_array_t;
+        if !links.is_null() {
+            let n = xbps_sys::xbps_array_count(links);
+            for i in 0..n {
+                let e = xbps_sys::xbps_array_get(links, i) as xbps_sys::xbps_dictionary_t;
+                if let Some(f) = dict_str(e, "file") {
+                    let t = dict_str(e, "target").unwrap_or_else(|| "?".to_string());
+                    out.push(format!("{f} -> {t}"));
+                }
+            }
+        }
+        let dirs =
+            xbps_sys::xbps_dictionary_get(fd, cstr("dirs").as_ptr()) as xbps_sys::xbps_array_t;
+        if !dirs.is_null() {
+            let n = xbps_sys::xbps_array_count(dirs);
+            for i in 0..n {
+                let e = xbps_sys::xbps_array_get(dirs, i) as xbps_sys::xbps_dictionary_t;
+                if let Some(f) = dict_str(e, "file") {
+                    out.push(format!("{f}/"));
+                }
+            }
+        }
+
+        // Loaded from disk for us by xbps_pkgdb_get_pkg_files; every
+        // string read from it was copied above.
+        xbps_sys::xbps_object_release(fd.cast());
+
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+}
+
+fn get_extra_info(
+    xh: &mut xbps_sys::xbps_handle,
+    inited: bool,
+    pkgname: &str,
+) -> Option<PackageExtraInfo> {
+    if !inited || pkgname.is_empty() {
+        return None;
+    }
+    // SAFETY: as `get_deps`.
+    unsafe {
+        let cname = cstr(pkgname);
+        let mut d = xbps_sys::xbps_pkgdb_get_pkg(xh, cname.as_ptr());
+        let installed = !d.is_null();
+        if d.is_null() {
+            d = xbps_sys::xbps_rpool_get_pkg(xh, cname.as_ptr());
+        }
+        if d.is_null() {
+            return None;
+        }
+
+        let homepage = dict_str(d, "homepage");
+        let license = dict_str(d, "license");
+        let repository = dict_str(d, "repository");
+
+        let mut install_date = None;
+        let mut has_automatic_install = false;
+        let mut automatic_install = false;
+        if installed {
+            install_date = dict_str(d, "install-date");
+            let mut v = false;
+            has_automatic_install =
+                xbps_sys::xbps_dictionary_get_bool(d, cstr("automatic-install").as_ptr(), &mut v);
+            automatic_install = v;
+        }
+
+        let mut download_size: u64 = 0;
+        xbps_sys::xbps_dictionary_get_uint64(d, cstr("filename-size").as_ptr(), &mut download_size);
+
+        let provides = read_string_array(d, "provides");
+        let conflicts = read_string_array(d, "conflicts");
+        let replaces = read_string_array(d, "replaces");
+        let shlib_requires = read_string_array(d, "shlib-requires");
+        let shlib_provides = read_string_array(d, "shlib-provides");
+
+        Some(PackageExtraInfo {
+            homepage,
+            license,
+            repository,
+            install_date,
+            apk_world_root: None,
+            automatic_install,
+            has_automatic_install,
+            download_size,
+            provides,
+            conflicts,
+            replaces,
+            shlib_requires,
+            shlib_provides,
+        })
+    }
+}
+
+fn bare_pkgname_from_dep(dep: &str) -> String {
+    // SAFETY: `buf` is writable for `buf.len()` bytes and xbps NUL-terminates
+    // it on success; `cdep` outlives the call.
+    unsafe {
+        let cdep = cstr(dep);
+        let mut buf = [0 as c_char; 256];
+        let ok = xbps_sys::xbps_pkgpattern_name(buf.as_mut_ptr(), buf.len(), cdep.as_ptr());
+        if ok {
+            CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
+        } else {
+            dep.to_string()
+        }
+    }
+}
+
+fn bare_pkgname_from_pkgver(pkgver: &str) -> String {
+    // SAFETY: as `bare_pkgname_from_dep`.
+    unsafe {
+        let c = cstr(pkgver);
+        let mut buf = [0 as c_char; 256];
+        let ok = xbps_sys::xbps_pkg_name(buf.as_mut_ptr(), buf.len(), c.as_ptr());
+        if ok {
+            CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
+        } else {
+            pkgver.to_string()
+        }
+    }
+}
+
+fn process_deps_of(
+    xh: &mut xbps_sys::xbps_handle,
+    inited: bool,
+    by_name: &HashMap<String, PkgState>,
+    pkgname: &str,
+    visited: &mut HashSet<String>,
+    missing: &mut Vec<String>,
+) {
+    let Some(deps) = get_deps(xh, inited, pkgname) else {
+        return;
+    };
+    for dep in deps {
+        let dep_name = bare_pkgname_from_dep(&dep);
+        if visited.contains(&dep_name) {
+            continue;
+        }
+        let already_installed = matches!(
+            by_name.get(&dep_name),
+            Some(PkgState::Installed | PkgState::Upgradable | PkgState::OnHold | PkgState::Broken)
+        );
+        visited.insert(dep_name.clone());
+        if !already_installed {
+            missing.push(dep_name.clone());
+            process_deps_of(xh, inited, by_name, &dep_name, visited, missing);
+        }
+    }
+}
+
+fn get_missing_deps(
+    xh: &mut xbps_sys::xbps_handle,
+    inited: bool,
+    pkgname: &str,
+    by_name: &HashMap<String, PkgState>,
+) -> Option<Vec<String>> {
+    if pkgname.is_empty() {
+        return None;
+    }
+    let mut visited = HashSet::new();
+    visited.insert(pkgname.to_string());
+    let mut missing = Vec::new();
+    process_deps_of(xh, inited, by_name, pkgname, &mut visited, &mut missing);
+    if missing.is_empty() {
+        None
+    } else {
+        Some(missing)
+    }
+}
+
+use libc::{EAGAIN, EBUSY, EEXIST, ENODEV, ENOEXEC, ENOSPC};
+
+/// The string elements of the array `dict[key]`, copied.
+///
+/// # Safety
+/// As `dict_str`.
+unsafe fn read_string_array(dict: xbps_sys::xbps_dictionary_t, key: &str) -> Vec<String> {
+    let arr = xbps_sys::xbps_dictionary_get(dict, cstr(key).as_ptr()) as xbps_sys::xbps_array_t;
+    if arr.is_null() {
+        return Vec::new();
+    }
+    let n = xbps_sys::xbps_array_count(arr);
+    let mut out = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let mut s: *const c_char = std::ptr::null();
+        xbps_sys::xbps_array_get_cstring_nocopy(arr, i, &mut s);
+        if !s.is_null() {
+            out.push(CStr::from_ptr(s).to_string_lossy().into_owned());
+        }
+    }
+    out
+}
+
+fn preview_transaction(ops: &[PreviewOp]) -> Result<TransactionPreview, TransactionError> {
+    // SAFETY: a handle private to this call, initialized before use and
+    // ended exactly once.
+    unsafe {
+        let mut xh = new_xbps_handle();
+        let r = xbps_sys::xbps_init(&mut xh);
+        if r != 0 {
+            return Err(TransactionError::Other(format!(
+                "xbps_init failed: {}",
+                std::io::Error::from_raw_os_error(r)
+            )));
+        }
+        let result = run_preview_ops(&mut xh, ops);
+        // `xbps_end` does not free the transaction a preview builds; the
+        // result above already owns copies of everything it read from it.
+        if !xh.transd.is_null() {
+            xbps_sys::xbps_object_release(xh.transd.cast());
+            xh.transd = std::ptr::null_mut();
+        }
+        xbps_sys::xbps_rpool_release(&mut xh);
+        xbps_sys::xbps_end(&mut xh);
+        result
+    }
+}
+
+/// Enqueues `ops` on `xh`'s transaction and reads back the prepared plan.
+///
+/// # Safety
+/// `xh` is initialized and used only by this thread.
+unsafe fn run_preview_ops(
+    xh: &mut xbps_sys::xbps_handle,
+    ops: &[PreviewOp],
+) -> Result<TransactionPreview, TransactionError> {
+    let mut op_errors = Vec::new();
+    for op in ops {
+        let (name, code) = match op {
+            PreviewOp::UpdateAll => (
+                "full system upgrade",
+                xbps_sys::xbps_transaction_update_packages(xh),
+            ),
+            PreviewOp::Install(name) | PreviewOp::Update(name) => (
+                name.as_str(),
+                xbps_sys::xbps_transaction_install_pkg(xh, cstr(name).as_ptr(), false),
+            ),
+            PreviewOp::Reinstall(name) => (
+                name.as_str(),
+                xbps_sys::xbps_transaction_install_pkg(xh, cstr(name).as_ptr(), true),
+            ),
+            PreviewOp::Remove(name) => (
+                name.as_str(),
+                xbps_sys::xbps_transaction_remove_pkg(xh, cstr(name).as_ptr(), false),
+            ),
+            PreviewOp::Purge(name) => (
+                name.as_str(),
+                xbps_sys::xbps_transaction_remove_pkg(xh, cstr(name).as_ptr(), true),
+            ),
+        };
+        if !preview_enqueue_succeeded(op, code) {
+            op_errors.push(format!(
+                "{}: {}",
+                name,
+                std::io::Error::from_raw_os_error(code)
+            ));
+        }
+    }
+    if !op_errors.is_empty() {
+        return Err(TransactionError::Other(op_errors.join("; ")));
+    }
+
+    let r = xbps_sys::xbps_transaction_prepare(xh);
+    if r != 0 {
+        return Err(match r {
+            ENODEV => TransactionError::MissingDeps(read_string_array(xh.transd, "missing_deps")),
+            ENOEXEC => {
+                TransactionError::MissingShlibs(read_string_array(xh.transd, "missing_shlibs"))
+            }
+            EAGAIN => TransactionError::Conflicts(read_string_array(xh.transd, "conflicts")),
+            ENOSPC => {
+                let mut need: u64 = 0;
+                let mut free: u64 = 0;
+                xbps_sys::xbps_dictionary_get_uint64(
+                    xh.transd,
+                    cstr("total-installed-size").as_ptr(),
+                    &mut need,
+                );
+                xbps_sys::xbps_dictionary_get_uint64(
+                    xh.transd,
+                    cstr("disk-free-size").as_ptr(),
+                    &mut free,
+                );
+                TransactionError::NotEnoughSpace { need, free }
+            }
+            _ => TransactionError::Other(format!("{}", std::io::Error::from_raw_os_error(r))),
+        });
+    }
+
+    let transd = xh.transd;
+    let mut preview = TransactionPreview::default();
+    xbps_sys::xbps_dictionary_get_uint64(
+        transd,
+        cstr("total-download-size").as_ptr(),
+        &mut preview.total_download_size,
+    );
+    xbps_sys::xbps_dictionary_get_uint64(
+        transd,
+        cstr("total-installed-size").as_ptr(),
+        &mut preview.total_installed_size,
+    );
+    xbps_sys::xbps_dictionary_get_uint64(
+        transd,
+        cstr("total-removed-size").as_ptr(),
+        &mut preview.total_removed_size,
+    );
+    xbps_sys::xbps_dictionary_get_uint32(
+        transd,
+        cstr("total-download-pkgs").as_ptr(),
+        &mut preview.download_pkgs,
+    );
+    xbps_sys::xbps_dictionary_get_uint32(
+        transd,
+        cstr("total-install-pkgs").as_ptr(),
+        &mut preview.install_pkgs,
+    );
+    xbps_sys::xbps_dictionary_get_uint32(
+        transd,
+        cstr("total-update-pkgs").as_ptr(),
+        &mut preview.update_pkgs,
+    );
+    xbps_sys::xbps_dictionary_get_uint32(
+        transd,
+        cstr("total-remove-pkgs").as_ptr(),
+        &mut preview.remove_pkgs,
+    );
+    xbps_sys::xbps_dictionary_get_uint32(
+        transd,
+        cstr("total-hold-pkgs").as_ptr(),
+        &mut preview.hold_pkgs,
+    );
+
+    let packages =
+        xbps_sys::xbps_dictionary_get(transd, cstr("packages").as_ptr()) as xbps_sys::xbps_array_t;
+    if !packages.is_null() {
+        let n = xbps_sys::xbps_array_count(packages);
+        for i in 0..n {
+            let pkgd = xbps_sys::xbps_array_get(packages, i) as xbps_sys::xbps_dictionary_t;
+            if pkgd.is_null() {
+                continue;
+            }
+            let pkgname = dict_str(pkgd, "pkgname").unwrap_or_default();
+            let pkgver = dict_str(pkgd, "pkgver").unwrap_or_default();
+            let mut ttype: u8 = 0;
+            xbps_sys::xbps_dictionary_get_uint8(pkgd, cstr("transaction").as_ptr(), &mut ttype);
+            let mut installed_size: u64 = 0;
+            xbps_sys::xbps_dictionary_get_uint64(
+                pkgd,
+                cstr("installed_size").as_ptr(),
+                &mut installed_size,
+            );
+            let mut download_size: u64 = 0;
+            xbps_sys::xbps_dictionary_get_uint64(
+                pkgd,
+                cstr("filename-size").as_ptr(),
+                &mut download_size,
+            );
+            let installed = xbps_sys::xbps_pkgdb_get_pkg(xh, cstr(&pkgname).as_ptr());
+            let previous_version = if installed.is_null() {
+                None
+            } else {
+                dict_str(installed, "pkgver").map(|v| extract_version(&v, &pkgname).to_owned())
+            };
+            let previous_size = if installed.is_null() {
+                None
+            } else {
+                let mut size = 0;
+                xbps_sys::xbps_dictionary_get_uint64(
+                    installed,
+                    cstr("installed_size").as_ptr(),
+                    &mut size,
+                )
+                .then_some(size)
+            };
+            preview.disk_size_change += crate::backend::transaction_preview::installed_delta(
+                TransAction::from_raw(ttype),
+                previous_size,
+                installed_size,
+            );
+            let requested = ops.iter().any(|op| match op {
+                PreviewOp::UpdateAll => TransAction::from_raw(ttype) != TransAction::Install,
+                PreviewOp::Install(n)
+                | PreviewOp::Update(n)
+                | PreviewOp::Reinstall(n)
+                | PreviewOp::Remove(n)
+                | PreviewOp::Purge(n) => n == &pkgname,
+            });
+            let version = extract_version(&pkgver, &pkgname).to_owned();
+            preview.items.push(TransactionPreviewItem {
+                previous_version,
+                requested,
+                pkgname,
+                pkgver: version,
+                action: TransAction::from_raw(ttype),
+                installed_size,
+                download_size,
+            });
+        }
+    }
+
+    Ok(preview)
+}
+
+fn preview_enqueue_succeeded(op: &PreviewOp, code: c_int) -> bool {
+    // update-all can leave an xbps self-update transaction ready while
+    // reporting that the remaining packages need a later pass.
+    code == 0 || code == EEXIST || (matches!(op, PreviewOp::UpdateAll) && code == EBUSY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Run in a child: a regression must never close the test runner's stdin.
+    #[test]
+    fn read_only_handles_preserve_stdin_and_inotify() {
+        const CHILD: &str = "CAERUS_TEST_XBPS_FDS";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "backend::xbps_ffi::tests::read_only_handles_preserve_stdin_and_inotify",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{stdout}");
+            // A stale filter matches nothing and "passes" with zero tests.
+            assert!(
+                stdout.contains("1 passed"),
+                "the child ran no test:\n{stdout}"
+            );
+            return;
+        }
+        unsafe {
+            assert!(libc::fcntl(0, libc::F_GETFD) >= 0);
+            for _ in 0..3 {
+                let mut handle = new_xbps_handle();
+                assert_eq!(xbps_sys::xbps_init(&mut handle), 0);
+                xbps_sys::xbps_end(&mut handle);
+                assert!(libc::fcntl(0, libc::F_GETFD) >= 0, "XBPS closed stdin");
+            }
+            let watcher = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
+            assert!(watcher >= 0);
+            assert_eq!(libc::dup2(watcher, 0), 0);
+            if watcher != 0 {
+                libc::close(watcher);
+            }
+            for _ in 0..3 {
+                let _ = preview_transaction(&[]);
+                let path = cstr("/tmp");
+                assert!(
+                    libc::inotify_add_watch(0, path.as_ptr(), libc::IN_CREATE) >= 0,
+                    "transaction preview closed the inotify descriptor"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "reads installed XBPS metadata; run explicitly with --ignored --test-threads=1"]
+    fn installed_metadata_selection_stress() {
+        let mut handle = new_xbps_handle();
+        let mut inited = false;
+        let LoadResult::Ok(packages) = do_reload(&mut handle, &mut inited) else {
+            panic!("cannot load the installed package inventory");
+        };
+        let installed: Vec<_> = packages
+            .into_iter()
+            .filter(|p| p.state != PkgState::NotInstalled)
+            .take(20)
+            .collect();
+        assert!(!installed.is_empty());
+        for _ in 0..5 {
+            for pkg in &installed {
+                assert!(get_extra_info(&mut handle, inited, &pkg.name).is_some());
+                let _ = get_deps(&mut handle, inited, &pkg.name);
+                let _ = get_rdeps(&mut handle, inited, &pkg.name);
+                let _ = get_files(&mut handle, inited, &pkg.name);
+            }
+        }
+        unsafe {
+            xbps_sys::xbps_rpool_release(&mut handle);
+            xbps_sys::xbps_end(&mut handle);
+        }
+    }
+
+    #[test]
+    fn version_comparison_is_numeric_not_lexicographic() {
+        use std::cmp::Ordering;
+        assert_eq!(compare_versions("1.9_1", "1.10_1"), Ordering::Less);
+        assert_eq!(compare_versions("1.10_1", "1.9_1"), Ordering::Greater);
+        assert_eq!(compare_versions("2.0_1", "2.0_1"), Ordering::Equal);
+        assert_eq!(compare_versions("1.0_2", "1.0_10"), Ordering::Less);
+    }
+
+    #[test]
+    fn only_full_upgrade_accepts_self_update_prepare_boundary() {
+        assert!(preview_enqueue_succeeded(&PreviewOp::UpdateAll, EBUSY));
+        assert!(!preview_enqueue_succeeded(
+            &PreviewOp::Install("xbps".into()),
+            EBUSY
+        ));
+        assert!(preview_enqueue_succeeded(&PreviewOp::UpdateAll, EEXIST));
+    }
+}

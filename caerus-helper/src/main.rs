@@ -1,30 +1,23 @@
+#![forbid(unsafe_code)]
 #[path = "../../shared/flatpak_args.rs"]
 mod flatpak_args;
+#[path = "../../shared/proc_ids.rs"]
+mod proc_ids;
 #[path = "../../shared/progress.rs"]
 mod progress;
 
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::io::AsRawFd;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 
 fn assert_root() {
-    let uid = unsafe { libc_getuid() };
-    if uid != 0 {
+    // Fails closed: unreadable IDs are treated as not root.
+    if !matches!(proc_ids::uids(), Some((0, _))) {
         eprintln!("caerus-helper: must run as root");
         std::process::exit(1);
     }
 }
-
-extern "C" {
-    #[link_name = "getuid"]
-    fn libc_getuid() -> u32;
-    #[link_name = "flock"]
-    fn libc_flock(fd: i32, operation: i32) -> i32;
-}
-
-const LOCK_EX: i32 = 2;
 
 fn run_command(argv: &[&str]) -> Option<i32> {
     let mut child = match Command::new(argv[0])
@@ -218,9 +211,7 @@ fn open_locked(path: &std::path::Path) -> Result<std::fs::File, String> {
         .truncate(false)
         .open(path)
         .map_err(|e| e.to_string())?;
-    if unsafe { libc_flock(file.as_raw_fd(), LOCK_EX) } != 0 {
-        return Err(io::Error::last_os_error().to_string());
-    }
+    file.lock().map_err(|e| e.to_string())?;
     Ok(file)
 }
 
@@ -283,7 +274,7 @@ fn open_locked_existing(path: &std::path::Path) -> Option<std::fs::File> {
         .write(true)
         .open(path)
         .ok()?;
-    (unsafe { libc_flock(file.as_raw_fd(), LOCK_EX) } == 0).then_some(file)
+    file.lock().is_ok().then_some(file)
 }
 
 fn rewrite_conf(
@@ -378,14 +369,8 @@ fn toggle_repo_in_dirs(
             .write(true)
             .open(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        // SAFETY: `file` is live for this call; flock borrows its fd and does not take ownership.
-        if unsafe { libc_flock(file.as_raw_fd(), LOCK_EX) } != 0 {
-            return Err(format!(
-                "{}: {}",
-                path.display(),
-                io::Error::last_os_error()
-            ));
-        }
+        file.lock()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         let mut contents = String::new();
         file.read_to_string(&mut contents)
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -423,14 +408,8 @@ fn toggle_repo_in_dirs(
             .open(&target)
         {
             Ok(mut file) => {
-                // SAFETY: `file` is live for this call; flock borrows its fd and does not take ownership.
-                if unsafe { libc_flock(file.as_raw_fd(), LOCK_EX) } != 0 {
-                    return Err(format!(
-                        "{}: {}",
-                        target.display(),
-                        io::Error::last_os_error()
-                    ));
-                }
+                file.lock()
+                    .map_err(|e| format!("{}: {e}", target.display()))?;
                 file.write_all(copy.as_bytes()).map_err(|e| e.to_string())?;
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {

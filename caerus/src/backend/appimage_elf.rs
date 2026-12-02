@@ -81,6 +81,7 @@ fn section_name(shstrtab: &[u8], name_idx: usize) -> Option<&str> {
 /// table and returns its content with trailing NUL bytes trimmed. `None`
 /// for anything that isn't a well-formed ELF, 32- or 64-bit, either
 /// endianness, or that has no such section.
+#[cfg(test)]
 pub fn read_upd_info(mut bytes: &[u8]) -> Option<String> {
     read_upd_info_from(&mut bytes)
 }
