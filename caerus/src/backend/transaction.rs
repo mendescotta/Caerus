@@ -260,29 +260,69 @@ impl Transaction {
             return false;
         };
 
+        // `Builder::spawn`, not `thread::spawn`, throughout: `spawn_helper`
+        // runs on a GTK action callback (starting a transaction), where a
+        // panic from OS thread-creation refusal would unwind across the C
+        // call boundary. Each failure here is handled the same way a
+        // failure to spawn the helper process itself is, just above.
         let (line_tx, line_rx) = mpsc::channel::<String>();
         let tx_out = line_tx.clone();
-        let out_handle = thread::spawn(move || {
+        let out_handle = match thread::Builder::new().spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if tx_out.send(line).is_err() {
                     break;
                 }
             }
-        });
+        }) {
+            Ok(handle) => handle,
+            Err(e) => {
+                self.emit_log(&format!("ERROR could not start helper reader thread: {e}"));
+                // `child` runs as root through pkexec, so this process
+                // can't signal it — `kill()` fails and `wait()` would
+                // then block forever. The helper only exits on stdin EOF,
+                // so that has to happen first.
+                drop(stdin);
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        };
         let tx_err = line_tx;
-        let err_handle = thread::spawn(move || {
+        let err_handle = match thread::Builder::new().spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 // Authentication/helper diagnostics are never protocol messages.
                 if tx_err.send(diagnostic_line(&line)).is_err() {
                     break;
                 }
             }
-        });
-        thread::spawn(move || {
-            let _ = out_handle.join();
-            let _ = err_handle.join();
-            let _ = child.wait();
-        });
+        }) {
+            Ok(handle) => handle,
+            Err(e) => {
+                self.emit_log(&format!("ERROR could not start helper reader thread: {e}"));
+                // Same ordering as above: the helper exits on stdin EOF,
+                // not on a signal this unprivileged process can send it.
+                drop(stdin);
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                return false;
+            }
+        };
+        if thread::Builder::new()
+            .spawn(move || {
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                let _ = child.wait();
+            })
+            .is_err()
+        {
+            self.emit_log("ERROR could not start helper reaper thread");
+            // The reader threads keep running and exit on their own once
+            // the helper's pipes close; there's no reaper thread to join
+            // them from here without spawning another one, so just leave
+            // them to finish in the background.
+            return false;
+        }
 
         *self.inner.stdin.borrow_mut() = Some(stdin);
         *self.inner.line_rx.borrow_mut() = Some(line_rx);
@@ -470,8 +510,8 @@ fn owner_is_trusted(owner: u32, current_user: u32, allow_user_owned: bool) -> bo
 
 fn helper_is_trusted(path: &Path, allow_user_owned: bool) -> bool {
     use std::os::unix::fs::MetadataExt;
-    // SAFETY: geteuid has no preconditions and only reads the process credentials.
-    let current_user = unsafe { libc::geteuid() };
+    // Unreadable IDs trust only root-owned helpers.
+    let current_user = crate::backend::proc_ids::uids().map_or(0, |(_, effective)| effective);
     let Ok(resolved) = std::fs::canonicalize(path) else {
         return false;
     };
@@ -495,6 +535,24 @@ fn command_is_safe(command: &str) -> bool {
 
 fn diagnostic_line(line: &str) -> String {
     format!("LOG {line}")
+}
+
+impl crate::backend::session::Session for Transaction {
+    fn connect_log(&self, f: Box<dyn Fn(&str)>) -> u64 {
+        self.connect_log(f)
+    }
+    fn disconnect_log(&self, id: u64) {
+        self.disconnect_log(id);
+    }
+    fn connect_disconnected(&self, f: Box<dyn Fn(DisconnectReason)>) -> u64 {
+        self.connect_disconnected(f)
+    }
+    fn disconnect_disconnected(&self, id: u64) {
+        self.disconnect_disconnected(id);
+    }
+    fn run_batch(&self, commands: Vec<String>, on_finished: Box<dyn FnOnce(bool)>) {
+        self.run_batch(commands, on_finished);
+    }
 }
 
 #[cfg(test)]

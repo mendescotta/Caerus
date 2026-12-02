@@ -17,7 +17,7 @@ const MAX_RECOMMENDED: usize = 12;
 /// Search results are plain widgets, not a recycled list view.
 const MAX_RESULTS: usize = 120;
 /// Content stops growing past this width, as in GNOME Software.
-const CONTENT_WIDTH: i32 = 980;
+pub(super) const CONTENT_WIDTH: i32 = 980;
 
 struct AppPage {
     icon: gtk::Box,
@@ -60,14 +60,14 @@ pub struct Discover {
     inner: Rc<Inner>,
 }
 
-fn heading(text: &str) -> gtk::Label {
+pub(super) fn heading(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
     label.set_xalign(0.0);
     label.add_css_class("discover-heading");
     label
 }
 
-fn grid(columns: u32) -> gtk::FlowBox {
+pub(super) fn grid(columns: u32) -> gtk::FlowBox {
     let grid = gtk::FlowBox::new();
     grid.set_selection_mode(gtk::SelectionMode::None);
     grid.set_homogeneous(true);
@@ -80,7 +80,7 @@ fn grid(columns: u32) -> gtk::FlowBox {
 }
 
 /// A width-limited, centered column inside a vertical scroller.
-fn clamped_page(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
+pub(super) fn clamped_page(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
     let clamp = gtk::Box::new(gtk::Orientation::Vertical, 0);
     clamp.set_halign(gtk::Align::Center);
     clamp.set_hexpand(true);
@@ -93,7 +93,7 @@ fn clamped_page(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
     scroller
 }
 
-fn back_button(label: &str) -> gtk::Button {
+pub(super) fn back_button(label: &str) -> gtk::Button {
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     content.append(&gtk::Image::from_icon_name("go-previous-symbolic"));
     content.append(&gtk::Label::new(Some(label)));
@@ -105,7 +105,7 @@ fn back_button(label: &str) -> gtk::Button {
     button
 }
 
-fn clear_flow(flow: &gtk::FlowBox) {
+pub(super) fn clear_flow(flow: &gtk::FlowBox) {
     while let Some(child) = flow.first_child() {
         flow.remove(&child);
     }
@@ -117,7 +117,7 @@ fn clear_list(list: &gtk::ListBox) {
     }
 }
 
-fn symbolic_or_fallback(name: &str) -> &str {
+pub(super) fn symbolic_or_fallback(name: &str) -> &str {
     let present = gtk::gdk::Display::default()
         .is_some_and(|display| gtk::IconTheme::for_display(&display).has_icon(name));
     if present {
@@ -820,7 +820,7 @@ fn show_app(inner: &Rc<Inner>, package: &str, from: &'static str) {
     }
 }
 
-fn tile(icon: &str, value: &str, caption: &str) -> gtk::Box {
+pub(super) fn tile(icon: &str, value: &str, caption: &str) -> gtk::Box {
     let tile = gtk::Box::new(gtk::Orientation::Vertical, 4);
     tile.add_css_class("info-tile");
     let image = gtk::Image::from_icon_name(symbolic_or_fallback(icon));

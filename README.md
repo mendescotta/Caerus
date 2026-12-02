@@ -34,6 +34,12 @@ Discover groups applications available from your enabled repositories:
   (off by default; plain-GTK build only)
 - Progress card with phases and collapsible output when applying changes, and
   toasts for results that do not need a dialog
+- Flatpak browsing, install, update and remove, plus a remote manager (add,
+  remove, "Add Flathub" onboarding), with a user/system scope toggle; appears
+  only when a `flatpak` binary is on the system and is otherwise invisible
+- AppImage management (integrate, update and remove local `.AppImage`
+  files), entirely user-scope: desktop entry and icon extraction into
+  `~/Applications`/`~/.local/share`, with GitHub-release update checking
 
 The GUI runs unprivileged. Only the small `caerus-helper` is elevated, through
 polkit (`pkexec`), so a polkit authentication agent must be running.
@@ -63,14 +69,14 @@ Chimera Linux:
 
 ```sh
 apk add git rust cargo gtk4-devel glib-devel pkgconf polkit
-cargo build --release -p caerus -p caerus-helper --no-default-features --features caerus/apk
+cargo build --release -p caerus -p caerus-helper --no-default-features --features caerus/apk,caerus/flatpak,caerus/appimage
 ```
 
 Alpine Linux (3.23 or newer, which ship apk-tools 3):
 
 ```sh
 apk add git rust cargo build-base gtk4.0-dev glib-dev pkgconf polkit
-cargo build --release -p caerus -p caerus-helper --no-default-features --features caerus/apk
+cargo build --release -p caerus -p caerus-helper --no-default-features --features caerus/apk,caerus/flatpak,caerus/appimage
 ```
 
 `gtk4.0-dev` is in Alpine's `community` repository; enable it with

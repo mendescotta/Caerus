@@ -25,10 +25,7 @@ pub struct CustomFilterDef {
 }
 
 fn state_file_path() -> Option<PathBuf> {
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(config_home.join("caerus").join("custom-filters.conf"))
+    crate::backend::user_dirs::config_file("custom-filters.conf")
 }
 
 pub struct CustomFilters {
@@ -46,13 +43,7 @@ impl CustomFilters {
     }
 
     fn save(&self) {
-        let Some(path) = state_file_path() else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, serialize(&self.filters));
+        crate::backend::user_dirs::save_setting(state_file_path(), &serialize(&self.filters));
     }
 
     pub fn list(&self) -> &[CustomFilterDef] {
