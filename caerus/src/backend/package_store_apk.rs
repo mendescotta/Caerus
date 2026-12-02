@@ -76,10 +76,14 @@ impl PackageStore {
         let list = gio::ListStore::new::<PackageObject>();
         let (tx, rx) = mpsc::channel();
         let (out, results) = mpsc::channel();
-        thread::Builder::new()
+        // A failed spawn drops the channel ends held by the closure; the first
+        // load then reports a stopped worker instead of panicking.
+        if let Err(e) = thread::Builder::new()
             .name("caerus-apk-worker".into())
             .spawn(move || worker(rx, out))
-            .expect("failed to start apk worker");
+        {
+            eprintln!("caerus: could not start the apk worker: {e}");
+        }
         let inner = Rc::new(Inner {
             list,
             loading: Cell::new(false),
@@ -137,7 +141,20 @@ impl PackageStore {
                             cb(Err(e));
                         }
                     }
-                    Err(_) => break,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        // The worker is gone: settle a pending load once.
+                        if i.loading.replace(false) {
+                            let msg = "the package worker stopped unexpectedly";
+                            for cb in i.errors.borrow().iter() {
+                                cb(msg);
+                            }
+                            if let Some(cb) = i.next_load_cb.borrow_mut().take() {
+                                cb(Err(msg.to_string()));
+                            }
+                        }
+                        return glib::ControlFlow::Break;
+                    }
                 }
             }
             glib::ControlFlow::Continue
@@ -171,9 +188,13 @@ impl PackageStore {
         }
         if self.inner.tx.send(Cmd::Reload).is_err() {
             self.inner.loading.set(false);
+            let msg = "package database worker stopped";
+            for cb in self.inner.errors.borrow().iter() {
+                cb(msg);
+            }
             let next = self.inner.next_load_cb.borrow_mut().take();
             if let Some(cb) = next {
-                cb(Err("package database worker stopped".to_string()));
+                cb(Err(msg.to_string()));
             }
         }
     }
@@ -187,60 +208,92 @@ impl PackageStore {
         *self.inner.next_load_cb.borrow_mut() = Some(Box::new(cb));
         self.load_async();
     }
-    fn all(&self) -> Vec<Package> {
-        (0..self.inner.list.n_items())
-            .filter_map(|i| package_obj_at(&self.inner.list, i).map(|o| o.pkg().clone()))
-            .collect()
+    /// Visits each package by borrow, stopping when `f` returns `false`:
+    /// no per-package clone, and point lookups end at the match.
+    fn scan(&self, mut f: impl FnMut(&Package) -> bool) {
+        for i in 0..self.inner.list.n_items() {
+            if let Some(o) = package_obj_at(&self.inner.list, i) {
+                if !f(&o.pkg()) {
+                    return;
+                }
+            }
+        }
     }
     pub fn count_marked(&self) -> u32 {
-        self.all()
-            .iter()
-            .filter(|p| p.mark != PkgMark::None)
-            .count() as u32
+        let mut n = 0;
+        self.scan(|p| {
+            n += u32::from(p.mark != PkgMark::None);
+            true
+        });
+        n
     }
     pub fn upgradable_names(&self) -> Vec<String> {
-        self.all()
-            .iter()
-            .filter(|p| p.state == PkgState::Upgradable)
-            .map(|p| p.name.clone())
-            .collect()
+        let mut names = Vec::new();
+        self.scan(|p| {
+            if p.state == PkgState::Upgradable {
+                names.push(p.name.clone());
+            }
+            true
+        });
+        names
     }
     pub fn held_back_names(&self) -> Vec<String> {
         Vec::new()
     }
     pub fn marked_names(&self, m: PkgMark) -> Vec<String> {
-        self.all()
-            .iter()
-            .filter(|p| p.mark == m)
-            .map(|p| p.name.clone())
-            .collect()
+        let mut names = Vec::new();
+        self.scan(|p| {
+            if p.mark == m {
+                names.push(p.name.clone());
+            }
+            true
+        });
+        names
     }
     pub fn state_and_mark(&self, n: &str) -> Option<(PkgState, PkgMark)> {
-        self.all()
-            .into_iter()
-            .find(|p| p.name == n)
-            .map(|p| (p.state, p.mark))
+        let mut found = None;
+        self.scan(|p| {
+            if p.name == n {
+                found = Some((p.state, p.mark));
+                return false;
+            }
+            true
+        });
+        found
     }
     /// Current copy of one package, or `None` once it is gone from the list.
     pub fn package(&self, n: &str) -> Option<Package> {
-        self.all().into_iter().find(|p| p.name == n)
+        let mut found = None;
+        self.scan(|p| {
+            if p.name == n {
+                found = Some(p.clone());
+                return false;
+            }
+            true
+        });
+        found
     }
     /// State and mark of just the named packages, without copying the rest.
     pub fn states_and_marks_of(
         &self,
         names: &HashSet<String>,
     ) -> HashMap<String, (PkgState, PkgMark)> {
-        self.all()
-            .into_iter()
-            .filter(|p| names.contains(&p.name))
-            .map(|p| (p.name, (p.state, p.mark)))
-            .collect()
+        let mut out = HashMap::new();
+        self.scan(|p| {
+            if names.contains(&p.name) {
+                out.insert(p.name.clone(), (p.state, p.mark));
+            }
+            true
+        });
+        out
     }
     pub fn state_and_mark_snapshot(&self) -> HashMap<String, (PkgState, PkgMark)> {
-        self.all()
-            .into_iter()
-            .map(|p| (p.name, (p.state, p.mark)))
-            .collect()
+        let mut out = HashMap::new();
+        self.scan(|p| {
+            out.insert(p.name.clone(), (p.state, p.mark));
+            true
+        });
+        out
     }
     pub fn snapshot_objects_for(&self, names: &HashSet<String>) -> HashMap<String, PackageObject> {
         let mut h = HashMap::new();
@@ -1094,10 +1147,14 @@ fn preview(ops: &[PreviewOp]) -> Result<TransactionPreview, TransactionError> {
     .map_err(|error| {
         TransactionError::Other(format!("could not look up APK package sizes: {error}"))
     })?;
+    // Index once: a plan can hold hundreds of packages, each of which would
+    // otherwise rescan every record. `names` is sorted and deduplicated.
+    let by_version: HashMap<(&str, &str), &_> = available
+        .iter()
+        .map(|row| ((row.name.as_str(), row.version.as_str()), row))
+        .collect();
     for (name, version, action) in plan {
-        let record = available
-            .iter()
-            .find(|row| row.name == name && row.version == version);
+        let record = by_version.get(&(name.as_str(), version.as_str())).copied();
         let previous_record = installed.get(&name);
         let previous_version = previous_record.map(|row| row.version.clone());
         let installed_size = if action == TransAction::Remove {
@@ -1107,7 +1164,7 @@ fn preview(ops: &[PreviewOp]) -> Result<TransactionPreview, TransactionError> {
         };
         let item = TransactionPreviewItem {
             requested: (full_upgrade && action != TransAction::Install)
-                || names.contains(&name.as_str()),
+                || names.binary_search(&name.as_str()).is_ok(),
             previous_version,
             pkgname: name,
             pkgver: version,

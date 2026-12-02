@@ -280,26 +280,23 @@ impl PackageStore {
         }
     }
 
+    /// The first package named `pkgname`, found without visiting the rest.
+    fn find_object(&self, pkgname: &str) -> Option<PackageObject> {
+        (0..self.inner.list.n_items())
+            .filter_map(|i| package_obj_at(&self.inner.list, i))
+            .find(|o| o.name() == pkgname)
+    }
+
     pub fn state_and_mark(&self, pkgname: &str) -> Option<(PkgState, PkgMark)> {
-        let mut out = None;
-        self.for_each(|o| {
-            if out.is_none() && o.name() == pkgname {
-                let p = o.pkg();
-                out = Some((p.state, p.mark));
-            }
-        });
-        out
+        self.find_object(pkgname).map(|o| {
+            let p = o.pkg();
+            (p.state, p.mark)
+        })
     }
 
     /// Current copy of one package, or `None` once it is gone from the list.
     pub fn package(&self, pkgname: &str) -> Option<Package> {
-        let mut out = None;
-        self.for_each(|o| {
-            if out.is_none() && o.name() == pkgname {
-                out = Some(o.pkg().clone());
-            }
-        });
-        out
+        self.find_object(pkgname).map(|o| o.pkg().clone())
     }
 
     /// State and mark of just the named packages, without copying the rest.

@@ -916,6 +916,19 @@ unsafe fn run_preview_ops(
         &mut preview.hold_pkgs,
     );
 
+    // Resolved once, not per prepared package.
+    let update_all = ops.iter().any(|op| matches!(op, PreviewOp::UpdateAll));
+    let requested_names: std::collections::HashSet<&str> = ops
+        .iter()
+        .filter_map(|op| match op {
+            PreviewOp::UpdateAll => None,
+            PreviewOp::Install(n)
+            | PreviewOp::Update(n)
+            | PreviewOp::Reinstall(n)
+            | PreviewOp::Remove(n)
+            | PreviewOp::Purge(n) => Some(n.as_str()),
+        })
+        .collect();
     let packages =
         xbps_sys::xbps_dictionary_get(transd, cstr("packages").as_ptr()) as xbps_sys::xbps_array_t;
     if !packages.is_null() {
@@ -974,14 +987,8 @@ unsafe fn run_preview_ops(
                 previous_size,
                 installed_size,
             );
-            let requested = ops.iter().any(|op| match op {
-                PreviewOp::UpdateAll => TransAction::from_raw(ttype) != TransAction::Install,
-                PreviewOp::Install(n)
-                | PreviewOp::Update(n)
-                | PreviewOp::Reinstall(n)
-                | PreviewOp::Remove(n)
-                | PreviewOp::Purge(n) => n == &pkgname,
-            });
+            let requested = (update_all && TransAction::from_raw(ttype) != TransAction::Install)
+                || requested_names.contains(pkgname.as_str());
             let version = extract_version(&pkgver, &pkgname).to_owned();
             preview.items.push(TransactionPreviewItem {
                 previous_version,
