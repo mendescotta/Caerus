@@ -190,7 +190,7 @@ pub fn label_cell(item: &gtk::ListItem) {
 }
 
 /// A resizable text column whose cells are `label_cell`s filled by `bind`.
-#[cfg(any(feature = "flatpak", feature = "appimage"))]
+#[cfg(feature = "flatpak")]
 pub fn text_column(title: &str, bind: impl Fn(&gtk::ListItem) + 'static) -> gtk::ColumnViewColumn {
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(move |_, item| {
@@ -209,7 +209,7 @@ pub fn text_column(title: &str, bind: impl Fn(&gtk::ListItem) + 'static) -> gtk:
 }
 
 /// Sets the text of a `label_cell`.
-#[cfg(any(feature = "flatpak", feature = "appimage"))]
+#[cfg(feature = "flatpak")]
 pub fn set_label_text(item: &gtk::ListItem, text: &str) {
     if let Some(label) = item.child().and_downcast::<gtk::Label>() {
         label.set_text(text);
