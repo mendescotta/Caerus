@@ -6,7 +6,7 @@
 use crate::backend::appimage_desktop::{
     parse_desktop_entry, write_desktop_entry, DesktopEntryFields,
 };
-use crate::backend::appimage_elf::read_upd_info_from_path;
+use crate::backend::appimage_elf::{read_upd_info_from_path, squashfs_offset};
 use crate::backend::appimage_update_source::{embedded_info_to_source, format_update_source};
 use gio::prelude::*;
 use glib::subclass::prelude::*;
@@ -121,6 +121,36 @@ impl Drop for ScratchGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Held while Caerus allocates ids and commits files, so two writers (two
+/// windows, or an add racing an update) cannot pick the same id or interleave
+/// their renames. Released when dropped.
+fn writer_lock() -> Result<std::fs::File, String> {
+    let dir = applications_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".caerus-appimage.lock"))
+        .map_err(|e| format!("could not open the install lock: {e}"))?;
+    file.lock()
+        .map_err(|e| format!("could not take the install lock: {e}"))?;
+    Ok(file)
+}
+
+/// A name fragment unique to this operation, so staging and backup files of
+/// concurrent or interrupted operations never collide.
+fn operation_tag() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 fn sanitize_id(file_name: &str) -> String {
@@ -253,6 +283,73 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 /// one that never exits (or isn't a well-behaved runtime) is killed rather
 /// than leaving the integration, and the Add button, waiting forever.
 fn extract_matching(source: &Path, dir: &Path, pattern: &str) -> Result<(), String> {
+    match static_offset(source) {
+        Some(offset) => extract_matching_static(source, dir, pattern, offset),
+        None => extract_matching_running(source, dir, pattern),
+    }
+}
+
+/// Where `source`'s squashfs image starts, if it can be read without running
+/// the AppImage: `unsquashfs` is installed and the image's `hsqs` magic sits
+/// where the ELF header says.
+fn static_offset(source: &Path) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    which_tool("unsquashfs")?;
+    let offset = squashfs_offset(source)?;
+    let mut magic = [0u8; 4];
+    let mut file = std::fs::File::open(source).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    file.read_exact(&mut magic).ok()?;
+    (&magic == b"hsqs").then_some(offset)
+}
+
+fn which_tool(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .find(|p| p.is_file())
+}
+
+/// Whether adding `source` has to run its code. False when the metadata can
+/// be read from the image with `unsquashfs`, so the user is not asked to
+/// trust a program that is never started.
+pub fn extraction_runs_the_appimage(source: &Path) -> bool {
+    static_offset(source).is_none()
+}
+
+/// Reads matching paths out of the squashfs image with `unsquashfs`, which
+/// parses data and never executes it.
+fn extract_matching_static(
+    source: &Path,
+    dir: &Path,
+    pattern: &str,
+    offset: u64,
+) -> Result<(), String> {
+    let output = Command::new("unsquashfs")
+        .args(["-no-progress", "-force", "-offset"])
+        .arg(offset.to_string())
+        .arg("-dest")
+        .arg(dir.join("squashfs-root"))
+        .arg(source)
+        .arg(pattern)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("could not run unsquashfs: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(format!(
+        "could not read {}: unsquashfs {}: {}",
+        source.display(),
+        output.status,
+        stderr.lines().last().unwrap_or("").trim()
+    ))
+}
+
+/// Runs the AppImage's own `--appimage-extract`; only used when the image
+/// cannot be read statically.
+fn extract_matching_running(source: &Path, dir: &Path, pattern: &str) -> Result<(), String> {
     use std::io::Read;
     let mut child = Command::new(source)
         .arg("--appimage-extract")
@@ -548,9 +645,14 @@ fn extract(source_path: &Path) -> Result<Extracted, String> {
     let tmp_dir = unique_scratch_dir("caerus-appimage-extract")
         .map_err(|e| format!("could not create a scratch directory: {e}"))?;
     let scratch = ScratchGuard(tmp_dir.clone());
-    let (runner_dir, runner_scratch) = exec_capable_runner_dir(&tmp_dir)?;
-    let runner = runner_dir.join("runner.AppImage");
-    {
+    let mut runner_scratch = None;
+    let mut runner = tmp_dir.join("runner.AppImage");
+    // A squashfs image is read in place by `unsquashfs`: no copy is needed
+    // because nothing is started.
+    if static_offset(source_path).is_none() {
+        let (runner_dir, guard) = exec_capable_runner_dir(&tmp_dir)?;
+        runner_scratch = guard;
+        runner = runner_dir.join("runner.AppImage");
         use std::os::unix::fs::OpenOptionsExt;
         let mut out = std::fs::OpenOptions::new()
             .write(true)
@@ -567,7 +669,11 @@ fn extract(source_path: &Path) -> Result<Extracted, String> {
     std::fs::create_dir(&work_dir)
         .map_err(|e| format!("could not create {}: {e}", work_dir.display()))?;
     let tmp_dir = work_dir;
-    let source_path = runner.as_path();
+    let source_path = if runner.exists() {
+        runner.as_path()
+    } else {
+        source_path
+    };
     extract_matching(source_path, &tmp_dir, "*.desktop")?;
 
     let squashfs_root = tmp_dir.join("squashfs-root");
@@ -663,22 +769,25 @@ fn install(
     let dest_name = appimage_dest
         .file_name()
         .map_or_else(|| id.to_string(), |n| n.to_string_lossy().into_owned());
-    let appimage_staged = dest_dir.join(format!(".{dest_name}.caerus-new"));
-    let appimage_backup = dest_dir.join(format!(".{dest_name}.caerus-old"));
+    let tag = operation_tag();
+    let appimage_staged = dest_dir.join(format!(".{dest_name}.caerus-new-{tag}"));
+    let appimage_backup = dest_dir.join(format!(".{dest_name}.caerus-old-{tag}"));
     let desktop_dest = applications_dir().join(format!("{id}.desktop"));
-    let desktop_staged = applications_dir().join(format!("{id}.desktop.tmp"));
+    let desktop_staged = applications_dir().join(format!("{id}.desktop.{tag}.tmp"));
     let icon_dest = extracted
         .icon
         .as_ref()
         .map(|(_, ext)| icons_dir().join(format!("{id}.{ext}")));
     let icon_staged = icon_dest
         .as_ref()
-        .map(|dest| dest.with_extension(format!("{}.tmp", extension_of(dest))));
+        .map(|dest| dest.with_extension(format!("{}.{tag}.tmp", extension_of(dest))));
     let icon_backup = icon_dest
         .as_ref()
-        .map(|dest| dest.with_extension(format!("{}.caerus-old", extension_of(dest))));
+        .map(|dest| dest.with_extension(format!("{}.caerus-old-{tag}", extension_of(dest))));
 
-    let discard_staged = |appimage_moved: bool| {
+    // Returns a description if the moved source could not be put back, so the
+    // caller can tell the user where the file is.
+    let discard_staged = |appimage_moved: bool| -> Option<String> {
         let _ = std::fs::remove_file(&desktop_staged);
         if let Some(staged) = &icon_staged {
             let _ = std::fs::remove_file(staged);
@@ -686,10 +795,15 @@ fn install(
         if appimage_moved {
             if target.keep_source {
                 let _ = std::fs::remove_file(&appimage_staged);
-            } else {
-                let _ = move_file(&appimage_staged, source_path);
+            } else if let Err(e) = move_file(&appimage_staged, source_path) {
+                return Some(format!(
+                    "; could not move it back to {} ({e}); it is at {}",
+                    source_path.display(),
+                    appimage_staged.display()
+                ));
             }
         }
+        None
     };
 
     // Stage everything. The icon first: the entry only names an icon that
@@ -784,12 +898,12 @@ fn install(
         if let Err(e) =
             std::fs::hard_link(dest, backup).or_else(|_| std::fs::copy(dest, backup).map(|_| ()))
         {
-            discard_staged(true);
+            let restore = discard_staged(true).unwrap_or_default();
             for (_, backup) in &backups {
                 let _ = std::fs::remove_file(backup);
             }
             return Err(format!(
-                "could not keep a copy of {} to restore if the update fails: {e}",
+                "could not keep a copy of {} to restore if the update fails: {e}{restore}",
                 dest.display()
             ));
         }
@@ -803,9 +917,9 @@ fn install(
 
     // Commit: the AppImage, then its icon, then the entry that lists it.
     if let Err(e) = std::fs::rename(&appimage_staged, &appimage_dest) {
-        discard_staged(true);
+        let restore = discard_staged(true).unwrap_or_default();
         drop_backups(&backups);
-        return Err(format!("could not install the AppImage: {e}"));
+        return Err(format!("could not install the AppImage: {e}{restore}"));
     }
     if let (Some(staged), Some(dest)) = (&icon_staged, &icon_path) {
         if std::fs::rename(staged, dest).is_err() {
@@ -829,9 +943,12 @@ fn install(
                 let _ = std::fs::remove_file(icon);
             }
         }
-        if target.replacing.is_none() && target.keep_source {
+        // A binary with no backup (a fresh install, or an update whose old
+        // file had gone missing) was published by this operation: unpublish it.
+        let appimage_backed_up = backups.iter().any(|(dest, _)| dest == &appimage_dest);
+        if !appimage_backed_up && target.keep_source {
             let _ = std::fs::remove_file(&appimage_dest);
-        } else if target.replacing.is_none() {
+        } else if !appimage_backed_up {
             if let Err(e) = move_file(&appimage_dest, source_path) {
                 failures.push(format!(
                     "could not move {} back: {e}",
@@ -893,6 +1010,7 @@ fn extension_of(path: &Path) -> &str {
 /// directly or through a link, is refused rather than moved to a new id,
 /// which would break the existing launcher.
 pub fn integrate(source_path: &Path) -> Result<AppImageApp, String> {
+    let _lock = writer_lock()?;
     let resolved = source_path
         .canonicalize()
         .map_err(|e| format!("could not open {}: {e}", source_path.display()))?;
@@ -953,6 +1071,7 @@ pub(crate) fn replace(
         .and_then(|s| s.to_str())
         .ok_or_else(|| "the installed app has no desktop file name".to_string())?;
     let extracted = extract(source_path)?;
+    let _lock = writer_lock()?;
     install(
         source_path,
         &extracted,
@@ -1389,6 +1508,66 @@ mod tests {
     const DESKTOP_WITHOUT_ICON: &str =
         "[Desktop Entry]\nType=Application\nName=Fixture App\nExec=AppRun\n";
 
+    /// An ELF header stub (section table ends at byte 64) followed by a real
+    /// squashfs image, so the metadata is readable without running anything.
+    /// `None` when `mksquashfs` is not installed.
+    fn write_static_appimage(path: &Path, scratch: &Path) -> Option<()> {
+        which_tool("mksquashfs")?;
+        let root = scratch.join("image-root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("app.desktop"), DESKTOP_WITH_ICON).unwrap();
+        std::fs::write(root.join("icon.png"), b"PNGSTATIC").unwrap();
+        let image = scratch.join("image.squashfs");
+        let _ = std::fs::remove_file(&image);
+        let status = Command::new("mksquashfs")
+            .arg(&root)
+            .arg(&image)
+            .args(["-noappend", "-quiet", "-no-progress"])
+            .status()
+            .ok()?;
+        status.success().then_some(())?;
+        let mut header = vec![0u8; 64];
+        header[..4].copy_from_slice(b"\x7fELF");
+        header[4] = 2; // 64-bit
+        header[5] = 1; // little endian
+        header[8..10].copy_from_slice(b"AI");
+        header[10] = 2;
+        header[40..48].copy_from_slice(&64u64.to_le_bytes()); // e_shoff
+        header[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        header[60..62].copy_from_slice(&0u16.to_le_bytes()); // e_shnum
+        let mut bytes = header;
+        bytes.extend(std::fs::read(&image).unwrap());
+        std::fs::write(path, bytes).unwrap();
+        // Not executable: if anything tried to run it, it would fail loudly.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Some(())
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn a_squashfs_appimage_is_read_without_running_it_or_changing_its_mode() {
+        let env = TestEnv::new("static-read");
+        let path = env.source_dir().join("Static.AppImage");
+        if write_static_appimage(&path, &env.source_dir()).is_none()
+            || which_tool("unsquashfs").is_none()
+        {
+            return; // squashfs-tools is not installed here
+        }
+        assert!(!extraction_runs_the_appimage(&path));
+        let app = integrate(&path).expect("read straight from the image");
+        assert_eq!(app.name, "Fixture App");
+        assert_eq!(
+            std::fs::read(app.icon_path.as_ref().unwrap()).unwrap(),
+            b"PNGSTATIC"
+        );
+        // The installed copy is executable even though the download was 0644.
+        let mode = std::fs::metadata(&app.appimage_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111);
+    }
+
     #[test]
     #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
     fn integrating_a_relative_symlink_installs_a_copy_of_its_target() {
@@ -1758,6 +1937,26 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
             .collect();
         assert!(stray.is_empty(), "{stray:?}");
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn a_failed_update_commit_does_not_leave_a_binary_when_the_old_one_was_missing() {
+        let env = TestEnv::new("rollback-missing");
+        let path = env.source_dir().join("Gone.AppImage");
+        write_fixture_appimage(&path, DESKTOP_WITH_ICON);
+        let app = integrate(&path).unwrap();
+        std::fs::remove_file(&app.appimage_path).unwrap();
+        std::fs::remove_file(&app.desktop_path).unwrap();
+        std::fs::create_dir_all(app.desktop_path.join("x")).unwrap();
+
+        let release = env.source_dir().join("release/Gone.AppImage");
+        write_fixture_appimage(&release, DESKTOP_WITH_ICON);
+        assert!(replace(&app, &release, "v2", "").is_err());
+        assert!(
+            !app.appimage_path.exists(),
+            "the update must not publish a binary the failed entry does not list"
+        );
     }
 
     #[test]

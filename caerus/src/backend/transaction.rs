@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::rc::Rc;
@@ -298,14 +298,10 @@ impl Transaction {
         // panic from OS thread-creation refusal would unwind across the C
         // call boundary. Each failure here is handled the same way a
         // failure to spawn the helper process itself is, just above.
-        let (line_tx, line_rx) = mpsc::channel::<String>();
+        let (line_tx, line_rx) = mpsc::sync_channel::<String>(4096);
         let tx_out = line_tx.clone();
         let out_handle = match thread::Builder::new().spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if tx_out.send(line).is_err() {
-                    break;
-                }
-            }
+            for_each_line_lossy(stdout, |line| tx_out.send(line).is_ok());
         }) {
             Ok(handle) => handle,
             Err(e) => {
@@ -322,12 +318,8 @@ impl Transaction {
         };
         let tx_err = line_tx;
         let err_handle = match thread::Builder::new().spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                // Authentication/helper diagnostics are never protocol messages.
-                if tx_err.send(diagnostic_line(&line)).is_err() {
-                    break;
-                }
-            }
+            // Authentication/helper diagnostics are never protocol messages.
+            for_each_line_lossy(stderr, |line| tx_err.send(diagnostic_line(&line)).is_ok());
         }) {
             Ok(handle) => handle,
             Err(e) => {
@@ -365,7 +357,7 @@ impl Transaction {
 
     fn poll_lines(&self) {
         let mut disconnected = false;
-        loop {
+        for _ in 0..MAX_LINES_PER_POLL {
             let line = {
                 let rx_ref = self.inner.line_rx.borrow();
                 match rx_ref.as_ref() {
@@ -442,7 +434,24 @@ impl Transaction {
             return;
         }
 
-        if line == "READY" {
+        if line == "READY" || line.starts_with("READY ") {
+            // A helper that names its backend must be the one this GUI was
+            // built for; otherwise previews and commands would use different
+            // package managers. A bare READY is an older helper.
+            if let Some(found) = line
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix("backend="))
+            {
+                if found != EXPECTED_BACKEND {
+                    self.emit_log(&format!(
+                        "ERROR the helper manages {found} packages but this Caerus was \
+                         built for {EXPECTED_BACKEND}; nothing was run"
+                    ));
+                    self.fail_all_batches();
+                    self.shutdown();
+                    return;
+                }
+            }
             self.send_next_command();
             return;
         }
@@ -511,6 +520,36 @@ impl Transaction {
     fn cancel_idle_timer(&self) {
         if let Some(id) = self.inner.idle_timeout_id.borrow_mut().take() {
             id.remove();
+        }
+    }
+}
+
+/// The package manager this build drives; the helper must report the same.
+const EXPECTED_BACKEND: &str = if cfg!(feature = "apk") { "apk" } else { "xbps" };
+
+/// Longest line read from the helper; longer ones continue as further lines.
+const MAX_LINE_BYTES: usize = 64 * 1024;
+/// Lines handled per GTK poll, so a flood cannot starve the main loop.
+const MAX_LINES_PER_POLL: usize = 256;
+
+/// Calls `f` for each line of `reader` until EOF or `f` returns `false`,
+/// replacing invalid UTF-8 instead of ending the stream at the first bad line.
+fn for_each_line_lossy(reader: impl std::io::Read, mut f: impl FnMut(String) -> bool) {
+    use std::io::{BufRead, Read};
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let mut limited = (&mut reader).take(MAX_LINE_BYTES as u64);
+        match limited.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+            buf.pop();
+        }
+        if !f(String::from_utf8_lossy(&buf).into_owned()) {
+            return;
         }
     }
 }

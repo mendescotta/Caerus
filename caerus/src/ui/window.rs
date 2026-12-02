@@ -1278,10 +1278,24 @@ fn wire_up(state: &Rc<WindowState>) {
             refresh_selected_package(&state);
             update_status_bar(&state);
             refresh_workflow_packages(&state);
-            state.sidebar.set_available_repositories(
-                state.pkg_list.available_repositories(),
-                &crate::ui::repo_manager::configured_repo_urls(),
-            );
+            let available = state.pkg_list.available_repositories();
+            if cfg!(feature = "apk") {
+                // `apk query` over every repository package: not on the GTK thread.
+                let state = state.clone();
+                crate::ui::dialog_util::run_async(
+                    crate::ui::repo_manager::configured_repo_urls,
+                    move |urls| {
+                        state
+                            .sidebar
+                            .set_available_repositories(available, &urls.unwrap_or_default());
+                    },
+                );
+            } else {
+                state.sidebar.set_available_repositories(
+                    available,
+                    &crate::ui::repo_manager::configured_repo_urls(),
+                );
+            }
         });
     }
     {
@@ -1650,12 +1664,9 @@ fn set_action_busy(state: &Rc<WindowState>, busy: bool) {
     state.btn_update.set_sensitive(available);
     state.btn_reload.set_sensitive(available);
     state.menu_button.set_sensitive(available);
-    state
-        .btn_apply
-        .set_sensitive(available && state.store.count_marked() > 0);
-    state
-        .btn_unmark_all
-        .set_sensitive(available && state.store.count_marked() > 0);
+    let has_marks = available && state.store.count_marked() > 0;
+    state.btn_apply.set_sensitive(has_marks);
+    state.btn_unmark_all.set_sensitive(has_marks);
     state
         .btn_mark_upgrades
         .set_sensitive(available && !state.store.upgradable_names().is_empty());
@@ -1883,6 +1894,44 @@ fn finish_apply(state: &Rc<WindowState>, flow: &Rc<RefCell<ApplyFlow>>, cancelle
     show_toast(state, message);
 }
 
+/// Appends the reviewed plan so the helper can refuse to run if a re-resolved
+/// transaction differs (versions, dependencies or removals changed while the
+/// dialog was open). Only XBPS can check it; other backends send the bare
+/// command.
+fn reviewed_command(
+    command: &str,
+    preview: Option<
+        &Result<
+            crate::backend::transaction_preview::TransactionPreview,
+            crate::backend::transaction_preview::TransactionError,
+        >,
+    >,
+) -> String {
+    #[cfg(feature = "xbps")]
+    if let Some(Ok(plan)) = preview {
+        use crate::backend::transaction_preview::TransAction;
+        let entries: Vec<String> = plan
+            .items
+            .iter()
+            .filter_map(|item| {
+                let action = match item.action {
+                    TransAction::Install => "install",
+                    TransAction::Update => "update",
+                    TransAction::Reinstall => "reinstall",
+                    TransAction::Remove => "remove",
+                    _ => return None,
+                };
+                Some(format!("{}-{}:{action}", item.pkgname, item.pkgver))
+            })
+            .collect();
+        if !entries.is_empty() {
+            return format!("{command} @EXPECT {}", entries.join(","));
+        }
+    }
+    let _ = preview;
+    command.to_owned()
+}
+
 fn run_next_apply_step(state: &Rc<WindowState>, flow: &Rc<RefCell<ApplyFlow>>) {
     let next_step = flow.borrow_mut().next_step();
     let Some(step) = next_step else {
@@ -1895,7 +1944,7 @@ fn run_next_apply_step(state: &Rc<WindowState>, flow: &Rc<RefCell<ApplyFlow>>) {
     state.store.preview_transaction_async(ops, move |preview| {
         let state_for_confirm = state_for_preview.clone();
         let flow_for_confirm = flow_for_preview.clone();
-        let command = step.command.clone();
+        let command = reviewed_command(&step.command, preview.as_ref());
         let names_for_command = step.names.clone();
         let changes = preview.as_ref().and_then(|p| p.as_ref().ok()).map_or_else(
             String::new,

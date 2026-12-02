@@ -384,10 +384,23 @@ struct Inner {
 }
 
 fn refresh(inner: &Rc<Inner>) {
+    if is_apk_backend() {
+        // Resolving APK repositories runs `apk query` over every package:
+        // keep that off the GTK thread.
+        let inner = inner.clone();
+        crate::ui::dialog_util::run_async(scan_configured_repos, move |repos| {
+            populate(&inner, repos.unwrap_or_default());
+        });
+    } else {
+        populate(inner, scan_configured_repos());
+    }
+}
+
+fn populate(inner: &Rc<Inner>, repos: Vec<(String, bool, bool)>) {
     while let Some(child) = inner.repos_list.first_child() {
         inner.repos_list.remove(&child);
     }
-    for (url, in_etc, enabled) in scan_configured_repos() {
+    for (url, in_etc, enabled) in repos {
         let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         row_box.set_margin_start(8);
         row_box.set_margin_end(8);

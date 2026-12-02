@@ -536,7 +536,37 @@ impl StoreView {
                 if let Some((inner, app)) = weak.upgrade().and_then(|i| current(&i).map(|a| (i, a)))
                 {
                     if app.installed {
-                        (inner.action)(button, remove_command(&app), "Removing Flatpak App");
+                        // Removal is destructive and, with a noninteractive
+                        // CLI, starts the moment the batch runs: confirm first.
+                        let command = remove_command(&app);
+                        let detail = format!(
+                            "{} {} ({}, from {}) and its runtime reference will be \
+                             removed. Its user data is kept.",
+                            app.name,
+                            app.version,
+                            if app.arch.is_empty() {
+                                app.branch.clone()
+                            } else {
+                                format!("{} {}", app.arch, app.branch)
+                            },
+                            app.remote,
+                        );
+                        let dialog = gtk::AlertDialog::builder()
+                            .modal(true)
+                            .message(format!("Remove {}?", app.name))
+                            .detail(detail)
+                            .buttons(["Cancel", "Remove"])
+                            .cancel_button(0)
+                            .default_button(0)
+                            .build();
+                        let parent = button.root().and_downcast::<gtk::Window>();
+                        let action = inner.action.clone();
+                        let button = button.clone();
+                        dialog.choose(parent.as_ref(), gio::Cancellable::NONE, move |choice| {
+                            if choice.ok() == Some(1) {
+                                action(&button, command, "Removing Flatpak App");
+                            }
+                        });
                     } else {
                         (inner.action)(button, install_command(&app), "Installing Flatpak App");
                     }
@@ -912,6 +942,7 @@ mod tests {
                     name: id.rsplit('.').next().unwrap_or(id).to_string(),
                     version: meta.release_version.clone(),
                     branch: "stable".into(),
+                    arch: "x86_64".into(),
                     remote: "flathub".into(),
                     installed: i % 700 == 3,
                     installed_size: 84 << 20,
