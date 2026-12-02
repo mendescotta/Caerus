@@ -23,6 +23,10 @@ pub struct AppImageApp {
     pub icon_path: Option<PathBuf>,
     pub update_source: String,
     pub version: String,
+    /// The release asset this install came from (see
+    /// `appimage_update::Release::revision`); empty until Caerus applies an
+    /// update.
+    pub revision: String,
 }
 
 /// Unlike `flatpak_available()`, this is not a runtime probe — the feature
@@ -412,6 +416,7 @@ struct InstallTarget<'a> {
     id: &'a str,
     update_source: &'a str,
     version: &'a str,
+    revision: &'a str,
     /// The integration this install replaces in place (an update), if any.
     replacing: Option<&'a AppImageApp>,
 }
@@ -499,6 +504,7 @@ fn install(
             appimage_path: &appimage_path_str,
             update_source: target.update_source,
             version: target.version,
+            revision: target.revision,
         })
     };
 
@@ -621,6 +627,7 @@ fn install(
         icon_path,
         update_source: target.update_source.to_string(),
         version: target.version.to_string(),
+        revision: target.revision.to_string(),
     })
 }
 
@@ -632,7 +639,42 @@ fn extension_of(path: &Path) -> &str {
 /// `~/Applications` under a fresh id, and writes the generated `.desktop`
 /// file. Fails cleanly (nothing moved, nothing written) if extraction
 /// itself fails.
+///
+/// A symlinked `source_path` integrates the file it resolves to: that file
+/// is what gets moved and named, since moving the link itself would carry a
+/// relative target into `~/Applications`, where it dangles. The link, which
+/// then points at nothing, is removed once the integration has committed.
 pub fn integrate(source_path: &Path) -> Result<AppImageApp, String> {
+    let link = source_path
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+        .then_some(source_path);
+    let resolved;
+    let source_path = match link {
+        Some(link) => {
+            resolved = link
+                .canonicalize()
+                .map_err(|e| format!("could not resolve the link {}: {e}", link.display()))?;
+            if !resolved.is_file() {
+                return Err(format!(
+                    "{} does not point at an AppImage file",
+                    link.display()
+                ));
+            }
+            resolved.as_path()
+        }
+        None => source_path,
+    };
+    let installed = integrate_file(source_path)?;
+    if let Some(link) = link {
+        if !link.exists() {
+            let _ = std::fs::remove_file(link);
+        }
+    }
+    Ok(installed)
+}
+
+fn integrate_file(source_path: &Path) -> Result<AppImageApp, String> {
     let file_name = source_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -655,6 +697,7 @@ pub fn integrate(source_path: &Path) -> Result<AppImageApp, String> {
             id: &id,
             update_source: &update_source,
             version: "",
+            revision: "",
             replacing: None,
         },
     )
@@ -662,12 +705,13 @@ pub fn integrate(source_path: &Path) -> Result<AppImageApp, String> {
 
 /// Replaces `app` in place with the AppImage at `source_path`, keeping its
 /// id, configured update source and install location, and recording
-/// `version`. The new file is extracted and checked first; if that fails,
+/// `version` and `revision`. The new file is extracted and checked first; if that fails,
 /// the installed app is untouched.
 pub(crate) fn replace(
     app: &AppImageApp,
     source_path: &Path,
     version: &str,
+    revision: &str,
 ) -> Result<AppImageApp, String> {
     let id = app
         .desktop_path
@@ -682,6 +726,7 @@ pub(crate) fn replace(
             id,
             update_source: &app.update_source,
             version,
+            revision,
             replacing: Some(app),
         },
     )
@@ -705,6 +750,7 @@ fn app_from_desktop_file(path: &Path, contents: &str) -> Option<AppImageApp> {
         icon_path: parsed.icon.and(find_icon_path(id)),
         update_source: vendor_key(contents, "X-Caerus-UpdateSource").unwrap_or_default(),
         version: vendor_key(contents, "X-Caerus-Version").unwrap_or_default(),
+        revision: vendor_key(contents, "X-Caerus-AssetRevision").unwrap_or_default(),
     })
 }
 
@@ -1045,6 +1091,27 @@ mod tests {
 
     #[test]
     #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn integrating_a_relative_symlink_installs_the_file_it_points_at() {
+        let env = TestEnv::new("symlink");
+        let real = env.source_dir().join("Real.AppImage");
+        write_fixture_appimage(&real, DESKTOP_WITHOUT_ICON);
+        let link = env.source_dir().join("Link.AppImage");
+        std::os::unix::fs::symlink("Real.AppImage", &link).unwrap();
+        let installed = integrate(&link).unwrap();
+        let meta = installed.appimage_path.symlink_metadata().unwrap();
+        assert!(
+            meta.is_file(),
+            "the installed AppImage must be the real file, not a link that dangles in ~/Applications"
+        );
+        assert!(!real.exists(), "the real file is moved, not copied");
+        assert!(
+            link.symlink_metadata().is_err(),
+            "the link left pointing at nothing is cleaned up"
+        );
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
     fn scratch_dir_is_cleaned_up_when_destination_creation_fails() {
         let env = TestEnv::new("leak");
         let path = env.source_dir().join("Leaky.AppImage");
@@ -1308,7 +1375,7 @@ mod tests {
 
         let release = env.source_dir().join("release/app.appimage");
         write_fixture_appimage(&release, DESKTOP_WITH_ICON);
-        let updated = replace(&app, &release, "v2").unwrap();
+        let updated = replace(&app, &release, "v2", "").unwrap();
         assert_eq!(updated.appimage_path, app.appimage_path);
         assert!(updated.appimage_path.exists());
         let installed: Vec<_> = std::fs::read_dir(home_applications_dir())
@@ -1364,7 +1431,7 @@ mod tests {
                 .replace("PNGFAKE", "PNGNEW"),
         )
         .unwrap();
-        let error = replace(&app, &release, "v2").unwrap_err();
+        let error = replace(&app, &release, "v2", "").unwrap_err();
         assert!(error.contains("desktop entry"), "{error}");
         assert!(!error.contains("rollback also failed"), "{error}");
         assert_eq!(std::fs::read(&app.appimage_path).unwrap(), old_binary);

@@ -8,13 +8,22 @@ use crate::backend::appimage_update_source::{
 };
 use std::process::Command;
 
+/// A release asset a check found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub tag: String,
+    pub download_url: String,
+    /// Identifies the asset's content (`<id>@<updated_at>` from the GitHub
+    /// API), so a rolling release such as `continuous`, which replaces its
+    /// asset under an unchanged tag, is still seen to have changed. Empty
+    /// when the API reported neither.
+    pub revision: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateCheck {
     UpToDate,
-    Available {
-        tag: String,
-        download_url: String,
-    },
+    Available(Release),
     /// A release was found, but there's no recorded `current_version` to
     /// compare it against (the app was integrated, never updated through
     /// Caerus). Distinct from `UpToDate`: unlike that case, applying this
@@ -22,11 +31,10 @@ pub enum UpdateCheck {
     /// offer Apply for it — treating this as `UpToDate` would mean a
     /// freshly integrated GitHub-sourced app can never update, since
     /// nothing else ever gives it a `version` to compare future checks
-    /// against.
-    VersionUnknown {
-        tag: String,
-        download_url: String,
-    },
+    /// against. Also reported when the tag matches but the install
+    /// predates asset revisions being recorded, so a replaced asset can't
+    /// be ruled out.
+    VersionUnknown(Release),
     UnsupportedSource,
     /// The AppImage carries no update information at all, so there is
     /// nothing to check against. Never reported as `UpToDate`.
@@ -38,10 +46,9 @@ impl UpdateCheck {
     /// The release this check found, if any — `Available` and
     /// `VersionUnknown` both carry one and are handled identically by the
     /// UI (show Apply, apply this tag/url); only the status text differs.
-    pub fn release(&self) -> Option<(&str, &str)> {
+    pub fn release(&self) -> Option<&Release> {
         match self {
-            UpdateCheck::Available { tag, download_url }
-            | UpdateCheck::VersionUnknown { tag, download_url } => Some((tag, download_url)),
+            UpdateCheck::Available(release) | UpdateCheck::VersionUnknown(release) => Some(release),
             UpdateCheck::UpToDate
             | UpdateCheck::UnsupportedSource
             | UpdateCheck::NoSource
@@ -56,6 +63,7 @@ fn check_github(
     tag: &str,
     asset_glob: &str,
     current_version: &str,
+    current_revision: &str,
 ) -> UpdateCheck {
     let path = if tag == "latest" {
         "releases/latest".to_string()
@@ -82,21 +90,30 @@ fn check_github(
     let Some(tag_name) = value.get("tag_name").and_then(|v| v.as_str()) else {
         return UpdateCheck::CheckFailed("GitHub API response had no tag_name".to_string());
     };
-    let assets: Vec<(String, String)> = value
+    let raw_assets: &[serde_json::Value] = value
         .get("assets")
         .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|a| {
-                    let name = a.get("name")?.as_str()?.to_string();
-                    let url = a.get("browser_download_url")?.as_str()?.to_string();
-                    Some((name, url))
-                })
-                .collect()
+        .map_or(&[], Vec::as_slice);
+    let assets: Vec<(String, String)> = raw_assets
+        .iter()
+        .filter_map(|a| {
+            let name = a.get("name")?.as_str()?.to_string();
+            let url = a.get("browser_download_url")?.as_str()?.to_string();
+            Some((name, url))
         })
-        .unwrap_or_default();
-    let Some((_, download_url)) = find_matching_asset(&assets, asset_glob) else {
+        .collect();
+    let Some((asset_name, download_url)) = find_matching_asset(&assets, asset_glob) else {
         return UpdateCheck::CheckFailed(format!("no release asset matches pattern {asset_glob}"));
+    };
+    let revision = raw_assets
+        .iter()
+        .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(asset_name.as_str()))
+        .map(asset_revision)
+        .unwrap_or_default();
+    let release = Release {
+        tag: tag_name.to_string(),
+        download_url: download_url.clone(),
+        revision,
     };
     if current_version.is_empty() {
         // Happens right after `integrate()`, before any update has ever
@@ -104,17 +121,36 @@ fn check_github(
         // `apply_update` is the only thing that ever sets a concrete
         // version, so without this variant a freshly integrated app would
         // report `UpToDate` forever and never get a path to one.
-        UpdateCheck::VersionUnknown {
-            tag: tag_name.to_string(),
-            download_url: download_url.clone(),
-        }
-    } else if tag_name == current_version {
+        UpdateCheck::VersionUnknown(release)
+    } else if release.tag != current_version {
+        UpdateCheck::Available(release)
+    } else if release.revision.is_empty() || release.revision == current_revision {
+        // Same tag, and the same asset (or no asset identity to tell by).
         UpdateCheck::UpToDate
+    } else if current_revision.is_empty() {
+        // Same tag, but the install recorded no asset revision to compare:
+        // a rolling release may have replaced the asset since.
+        UpdateCheck::VersionUnknown(release)
     } else {
-        UpdateCheck::Available {
-            tag: tag_name.to_string(),
-            download_url: download_url.clone(),
-        }
+        // A rolling release (`continuous`, `nightly`) replaced its asset
+        // under the same tag.
+        UpdateCheck::Available(release)
+    }
+}
+
+/// `<id>@<updated_at>` for a GitHub release asset: re-uploading an asset
+/// gives it a new id, and editing it in place moves `updated_at`. Empty if
+/// the API reported neither.
+fn asset_revision(asset: &serde_json::Value) -> String {
+    let id = asset.get("id").and_then(serde_json::Value::as_u64);
+    let updated = asset.get("updated_at").and_then(|v| v.as_str());
+    match (id, updated) {
+        (None, None) => String::new(),
+        (id, updated) => format!(
+            "{}@{}",
+            id.map(|id| id.to_string()).unwrap_or_default(),
+            updated.unwrap_or_default()
+        ),
     }
 }
 
@@ -133,23 +169,28 @@ pub fn check_update(app: &AppImageApp) -> UpdateCheck {
             repo,
             tag,
             asset_glob,
-        } => check_github(&owner, &repo, &tag, &asset_glob, &app.version),
+        } => check_github(
+            &owner,
+            &repo,
+            &tag,
+            &asset_glob,
+            &app.version,
+            &app.revision,
+        ),
         UpdateSource::Embedded(_) => UpdateCheck::UnsupportedSource,
     }
 }
 
-/// Downloads `download_url` into disk-backed scratch space and replaces
-/// `app` in place with it (`appimage::replace`). The download is extracted
-/// and checked *before* the installed copy is touched, so a corrupt file or
-/// a glob that matched the wrong asset fails here and leaves the working
+/// Downloads `release` into disk-backed scratch space and replaces `app`
+/// in place with it (`appimage::replace`). The download is extracted and
+/// checked *before* the installed copy is touched, so a corrupt file or a
+/// glob that matched the wrong asset fails here and leaves the working
 /// install alone. The app keeps its desktop-file ID, install path and
-/// configured `update_source`; `version` becomes `new_tag`. Only ever
-/// called for a `GitHub`-sourced `Available` result; not re-checked here.
-pub fn apply_update(
-    app: &AppImageApp,
-    download_url: &str,
-    new_tag: &str,
-) -> Result<AppImageApp, String> {
+/// configured `update_source`; `version` and `revision` become the
+/// release's. Only ever called for a `GitHub`-sourced release a check
+/// found; not re-checked here.
+pub fn apply_update(app: &AppImageApp, release: &Release) -> Result<AppImageApp, String> {
+    let download_url = release.download_url.as_str();
     let file_name = download_url
         .rsplit('/')
         .next()
@@ -187,7 +228,7 @@ pub fn apply_update(
     std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("could not make the downloaded file executable: {e}"))?;
 
-    appimage::replace(app, &tmp_path, new_tag)
+    appimage::replace(app, &tmp_path, &release.tag, &release.revision)
 }
 
 #[cfg(unix)]
@@ -197,6 +238,66 @@ use std::os::unix::fs::PermissionsExt;
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    const ROLLING_RELEASE: &str = r#"#!/bin/sh
+printf '{"tag_name":"continuous","assets":[{"id":7,"updated_at":"2026-01-01T00:00:00Z","name":"Other.AppImage","browser_download_url":"https://example.com/Other.AppImage"},{"id":222,"updated_at":"2026-12-02T00:00:00Z","name":"App.AppImage","browser_download_url":"https://example.com/new/App.AppImage"}]}'
+"#;
+
+    fn rolling_app(revision: &str) -> AppImageApp {
+        AppImageApp {
+            update_source: "github:me/repo@continuous:App.AppImage".into(),
+            version: "continuous".into(),
+            revision: revision.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    #[ignore = "mutates PATH; run with --ignored --test-threads=1"]
+    fn a_rolling_release_that_replaced_its_asset_is_offered_under_the_same_tag() {
+        let _guard = PathGuard::with_fake_curl("rolling-replaced", ROLLING_RELEASE);
+        match check_update(&rolling_app("111@2026-11-01T00:00:00Z")) {
+            UpdateCheck::Available(release) => {
+                assert_eq!(release.tag, "continuous");
+                assert_eq!(release.download_url, "https://example.com/new/App.AppImage");
+                assert_eq!(
+                    release.revision, "222@2026-12-02T00:00:00Z",
+                    "the matched asset's revision, not another asset's"
+                );
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "mutates PATH; run with --ignored --test-threads=1"]
+    fn a_rolling_release_with_the_recorded_asset_is_up_to_date() {
+        let _guard = PathGuard::with_fake_curl("rolling-same", ROLLING_RELEASE);
+        assert_eq!(
+            check_update(&rolling_app("222@2026-12-02T00:00:00Z")),
+            UpdateCheck::UpToDate
+        );
+    }
+
+    #[test]
+    #[ignore = "mutates PATH; run with --ignored --test-threads=1"]
+    fn a_same_tag_install_without_a_recorded_revision_still_offers_apply() {
+        // Installs updated before revisions were recorded: the asset may
+        // have been replaced, so Apply must stay reachable.
+        let _guard = PathGuard::with_fake_curl("rolling-legacy", ROLLING_RELEASE);
+        assert!(matches!(
+            check_update(&rolling_app("")),
+            UpdateCheck::VersionUnknown(_)
+        ));
+    }
+
+    fn release(tag: &str, download_url: &str) -> Release {
+        Release {
+            tag: tag.into(),
+            download_url: download_url.into(),
+            revision: format!("1@{tag}"),
+        }
+    }
 
     struct PathGuard {
         prev: Option<std::ffi::OsString>,
@@ -282,7 +383,7 @@ printf '{"tag_name":"v2.0.0","assets":[{"name":"App-2.0.0.AppImage","browser_dow
             ..Default::default()
         };
         match check_update(&app) {
-            UpdateCheck::Available { tag, .. } => assert_eq!(tag, "v2.0.0"),
+            UpdateCheck::Available(release) => assert_eq!(release.tag, "v2.0.0"),
             other => panic!("expected Available, got {other:?}"),
         }
     }
@@ -319,7 +420,7 @@ printf '{"tag_name":"v1.0.0","assets":[{"name":"App-1.0.0.AppImage","browser_dow
             ..Default::default()
         };
         match check_update(&app) {
-            UpdateCheck::VersionUnknown { tag, .. } => assert_eq!(tag, "v1.0.0"),
+            UpdateCheck::VersionUnknown(release) => assert_eq!(release.tag, "v1.0.0"),
             other => panic!("expected VersionUnknown, got {other:?}"),
         }
     }
@@ -375,9 +476,12 @@ printf '{"tag_name":"v1.0.0","assets":[{"name":"App-1.0.0.AppImage","browser_dow
         write_fixture(&new_path);
         let download_url = format!("file://{}", new_path.display());
 
-        let updated = apply_update(&app, &download_url, "v2.0.0").unwrap();
+        let updated = apply_update(&app, &release("v2.0.0", &download_url)).unwrap();
         assert_eq!(updated.version, "v2.0.0");
+        assert_eq!(updated.revision, "1@v2.0.0");
         assert_eq!(updated.update_source, app.update_source);
+        let listed = appimage::list_integrated();
+        assert_eq!(listed[0].revision, "1@v2.0.0", "the revision is persisted");
     }
 
     #[test]
@@ -403,8 +507,9 @@ printf '{"tag_name":"v1.0.0","assets":[{"name":"App-1.0.0.AppImage","browser_dow
 
         let release = root.join("release/App-x86_64.AppImage");
         write_fixture(&release, "App 2");
-        let first = apply_update(&app, &format!("file://{}", release.display()), "v2").unwrap();
-        let second = apply_update(&first, &format!("file://{}", release.display()), "v3").unwrap();
+        let url = format!("file://{}", release.display());
+        let first = apply_update(&app, &self::release("v2", &url)).unwrap();
+        let second = apply_update(&first, &self::release("v3", &url)).unwrap();
 
         for updated in [&first, &second] {
             assert_eq!(
@@ -443,7 +548,7 @@ printf '{"tag_name":"v1.0.0","assets":[{"name":"App-1.0.0.AppImage","browser_dow
         std::fs::write(&bad_path, b"not an appimage").unwrap();
         let download_url = format!("file://{}", bad_path.display());
 
-        let result = apply_update(&app, &download_url, "v2.0.0");
+        let result = apply_update(&app, &release("v2.0.0", &download_url));
         assert!(result.is_err(), "a corrupt download must not succeed");
         assert!(
             app.desktop_path.exists(),
