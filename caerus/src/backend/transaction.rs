@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::rc::Rc;
@@ -49,6 +49,7 @@ struct Inner {
     batches: RefCell<VecDeque<Batch>>,
     state: Cell<TxnState>,
     intentional_quit: Cell<bool>,
+    reviewed_supported: Cell<bool>,
     idle_timeout_id: RefCell<Option<glib::SourceId>>,
 
     next_listener_id: Cell<u64>,
@@ -85,6 +86,7 @@ impl Transaction {
             batches: RefCell::new(VecDeque::new()),
             state: Cell::new(TxnState::NotRunning),
             intentional_quit: Cell::new(false),
+            reviewed_supported: Cell::new(false),
             idle_timeout_id: RefCell::new(None),
             next_listener_id: Cell::new(0),
             on_log: RefCell::new(Vec::new()),
@@ -194,16 +196,39 @@ impl Transaction {
         self.initiate_shutdown(None);
     }
 
+    /// Development mode: a checkout or `install.sh --user` run from the build
+    /// tree, where the helper sits beside the binary instead of in /usr. Debug
+    /// builds are always in it; a release build must be told with
+    /// `CAERUS_DEV=1`, so an installed GUI never goes looking for a helper
+    /// next to itself, in `PATH` or in the environment.
+    fn dev_mode() -> bool {
+        cfg!(debug_assertions) || std::env::var_os("CAERUS_DEV").is_some_and(|v| v == "1")
+    }
+
     fn find_helper_path() -> Option<PathBuf> {
         const INSTALL_PATH: &str = "/usr/libexec/caerus-helper";
 
-        // Development overrides may be owned by the current user; the system
-        // install and PATH lookups must be root-owned end to end.
-        if let Ok(over) = std::env::var("CAERUS_HELPER_PATH") {
-            let p = PathBuf::from(&over);
-            if is_executable(&p) && helper_is_trusted(&p, true) {
-                return Some(p);
+        // Development mode (explicit, or a debug build) lets a stated
+        // override win, so tests and checkouts can point at their own helper
+        // even on a machine that also has one installed. It may be owned by
+        // the current user.
+        if Self::dev_mode() {
+            if let Ok(over) = std::env::var("CAERUS_HELPER_PATH") {
+                let p = PathBuf::from(&over);
+                if is_executable(&p) && helper_is_trusted(&p, true) {
+                    return Some(p);
+                }
             }
+        }
+
+        // The installed helper is the one the polkit action names. It must be
+        // root-owned end to end.
+        let p = PathBuf::from(INSTALL_PATH);
+        if is_executable(&p) && helper_is_trusted(&p, false) {
+            return Some(p);
+        }
+        if !Self::dev_mode() {
+            return None;
         }
 
         if let Ok(self_exe) = std::fs::read_link("/proc/self/exe") {
@@ -215,12 +240,19 @@ impl Transaction {
             }
         }
 
-        let p = PathBuf::from(INSTALL_PATH);
-        if is_executable(&p) && helper_is_trusted(&p, false) {
-            return Some(p);
-        }
-
         which("caerus-helper").filter(|p| helper_is_trusted(p, false))
+    }
+
+    /// `pkexec` at its fixed system location. In development mode a `pkexec`
+    /// found in `PATH` comes first, which is how tests substitute a launcher.
+    fn find_pkexec_path() -> Option<PathBuf> {
+        if Self::dev_mode() {
+            if let Some(found) = which("pkexec") {
+                return Some(found);
+            }
+        }
+        let fixed = PathBuf::from("/usr/bin/pkexec");
+        (is_executable(&fixed) && helper_is_trusted(&fixed, false)).then_some(fixed)
     }
 
     fn spawn_helper(&self) -> bool {
@@ -228,7 +260,10 @@ impl Transaction {
             self.emit_log("ERROR caerus-helper not found");
             return false;
         };
-        let Some(pkexec_path) = which("pkexec") else {
+        // Hand pkexec the path that was checked, not a symlink that could be
+        // repointed between the check and the launch.
+        let helper_path = std::fs::canonicalize(&helper_path).unwrap_or(helper_path);
+        let Some(pkexec_path) = Self::find_pkexec_path() else {
             self.emit_log("ERROR pkexec not found");
             return false;
         };
@@ -265,14 +300,10 @@ impl Transaction {
         // panic from OS thread-creation refusal would unwind across the C
         // call boundary. Each failure here is handled the same way a
         // failure to spawn the helper process itself is, just above.
-        let (line_tx, line_rx) = mpsc::channel::<String>();
+        let (line_tx, line_rx) = mpsc::sync_channel::<String>(4096);
         let tx_out = line_tx.clone();
         let out_handle = match thread::Builder::new().spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if tx_out.send(line).is_err() {
-                    break;
-                }
-            }
+            for_each_line_lossy(stdout, |line| tx_out.send(line).is_ok());
         }) {
             Ok(handle) => handle,
             Err(e) => {
@@ -289,12 +320,8 @@ impl Transaction {
         };
         let tx_err = line_tx;
         let err_handle = match thread::Builder::new().spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                // Authentication/helper diagnostics are never protocol messages.
-                if tx_err.send(diagnostic_line(&line)).is_err() {
-                    break;
-                }
-            }
+            // Authentication/helper diagnostics are never protocol messages.
+            for_each_line_lossy(stderr, |line| tx_err.send(diagnostic_line(&line)).is_ok());
         }) {
             Ok(handle) => handle,
             Err(e) => {
@@ -332,7 +359,7 @@ impl Transaction {
 
     fn poll_lines(&self) {
         let mut disconnected = false;
-        loop {
+        for _ in 0..MAX_LINES_PER_POLL {
             let line = {
                 let rx_ref = self.inner.line_rx.borrow();
                 match rx_ref.as_ref() {
@@ -388,6 +415,14 @@ impl Transaction {
             };
             match step {
                 Step::Send(cmd) => {
+                    if cmd.contains(" @EXPECT ") && !self.inner.reviewed_supported.get() {
+                        self.emit_log(
+                            "ERROR Update the installed helper to verify reviewed transactions.",
+                        );
+                        self.fail_all_batches();
+                        self.shutdown();
+                        return;
+                    }
                     self.inner.state.set(TxnState::Busy);
                     self.write_line(&cmd);
                     return;
@@ -409,7 +444,27 @@ impl Transaction {
             return;
         }
 
-        if line == "READY" {
+        if line == "READY" || line.starts_with("READY ") {
+            // A helper that names its backend must be the one this GUI was
+            // built for; otherwise previews and commands would use different
+            // package managers. A bare READY is an older helper.
+            if let Some(found) = line
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix("backend="))
+            {
+                if found != EXPECTED_BACKEND {
+                    self.emit_log(&format!(
+                        "ERROR the helper manages {found} packages but this Caerus was \
+                         built for {EXPECTED_BACKEND}; nothing was run"
+                    ));
+                    self.fail_all_batches();
+                    self.shutdown();
+                    return;
+                }
+            }
+            self.inner
+                .reviewed_supported
+                .set(line.split_whitespace().any(|token| token == "reviewed=1"));
             self.send_next_command();
             return;
         }
@@ -478,6 +533,47 @@ impl Transaction {
     fn cancel_idle_timer(&self) {
         if let Some(id) = self.inner.idle_timeout_id.borrow_mut().take() {
             id.remove();
+        }
+    }
+}
+
+/// The package manager this build drives; the helper must report the same.
+const EXPECTED_BACKEND: &str = if cfg!(feature = "apk") { "apk" } else { "xbps" };
+
+/// Longest line read from the helper; oversized records are discarded.
+const MAX_LINE_BYTES: usize = 64 * 1024;
+/// Lines handled per GTK poll, so a flood cannot starve the main loop.
+const MAX_LINES_PER_POLL: usize = 256;
+
+/// Calls `f` for each line of `reader` until EOF or `f` returns `false`,
+/// replacing invalid UTF-8 instead of ending the stream at the first bad line.
+fn for_each_line_lossy(reader: impl std::io::Read, mut f: impl FnMut(String) -> bool) {
+    use std::io::{BufRead, Read};
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let mut limited = (&mut reader).take(MAX_LINE_BYTES as u64);
+        match limited.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if buf.len() == MAX_LINE_BYTES && !buf.ends_with(b"\n") {
+            // Discard the rest of this physical record. A continuation of a
+            // LOG record can never become a separate protocol response.
+            if reader.skip_until(b'\n').is_err() {
+                return;
+            }
+            if !f("LOG Oversized helper record omitted".into()) {
+                return;
+            }
+            continue;
+        }
+        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+            buf.pop();
+        }
+        if !f(String::from_utf8_lossy(&buf).into_owned()) {
+            return;
         }
     }
 }
@@ -578,6 +674,52 @@ mod tests {
         assert_eq!(txn.inner.batches.borrow()[0].commands.len(), 1);
         txn.fail_all_batches();
         assert_eq!(result.get(), Some(false));
+    }
+
+    #[test]
+    fn oversized_records_never_become_protocol_lines() {
+        let mut input = b"LOG ".to_vec();
+        input.extend(std::iter::repeat_n(b'a', MAX_LINE_BYTES + 10));
+        input.extend(b"\nOK\nERROR tail\n");
+        let mut lines = Vec::new();
+        for_each_line_lossy(&input[..], |line| {
+            lines.push(line);
+            true
+        });
+        assert_eq!(
+            lines,
+            ["LOG Oversized helper record omitted", "OK", "ERROR tail"]
+        );
+        // A continuation that happens to look like a response is dropped.
+        let mut input = vec![b'x'; MAX_LINE_BYTES];
+        input.extend(b"OK\n");
+        let mut lines = Vec::new();
+        for_each_line_lossy(&input[..], |line| {
+            lines.push(line);
+            true
+        });
+        assert_eq!(lines, ["LOG Oversized helper record omitted"]);
+    }
+
+    #[test]
+    fn reviewed_commands_are_refused_by_a_helper_without_the_capability() {
+        let txn = Transaction::without_poll();
+        let result = Rc::new(Cell::new(None));
+        let callback = result.clone();
+        txn.inner.batches.borrow_mut().push_back(Batch {
+            commands: VecDeque::from(["INSTALL a @EXPECT a-1_1:install".into()]),
+            on_finished: Some(Box::new(move |ok| callback.set(Some(ok)))),
+        });
+        txn.handle_line("READY");
+        assert_eq!(result.get(), Some(false));
+        assert!(!txn.inner.reviewed_supported.get());
+    }
+
+    #[test]
+    fn reviewed_commands_are_sent_once_the_helper_advertises_them() {
+        let txn = Transaction::without_poll();
+        txn.handle_line(&format!("READY backend={EXPECTED_BACKEND} reviewed=1"));
+        assert!(txn.inner.reviewed_supported.get());
     }
 
     /// Scratch directory under the system temp dir, removed on drop.

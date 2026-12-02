@@ -8,6 +8,8 @@ pub struct FlatpakApp {
     pub name: String,
     pub version: String,
     pub branch: String,
+    /// The ref's architecture; empty only for rows built without one.
+    pub arch: String,
     pub remote: String,
     pub installed: bool,
     pub installed_size: u64,
@@ -32,7 +34,8 @@ fn parse_rows(output: &str, remote: Option<&str>) -> Vec<FlatpakApp> {
         .lines()
         .filter_map(|line| {
             let fields: Vec<_> = line.split('\t').collect();
-            let expected = if remote.is_some() { 5 } else { 6 };
+            // id, name, version, branch, arch, [origin,] size
+            let expected = if remote.is_some() { 6 } else { 7 };
             if fields.len() != expected || fields[0].is_empty() {
                 return None;
             }
@@ -41,7 +44,8 @@ fn parse_rows(output: &str, remote: Option<&str>) -> Vec<FlatpakApp> {
                 name: fields[1].into(),
                 version: fields[2].into(),
                 branch: fields[3].into(),
-                remote: remote.unwrap_or(fields[4]).into(),
+                arch: fields[4].into(),
+                remote: remote.unwrap_or(fields[5]).into(),
                 installed: remote.is_none(),
                 installed_size: parse_size(fields[expected - 1]),
                 meta: None,
@@ -147,25 +151,33 @@ fn query(args: &[&str]) -> Result<String, String> {
 fn merge_apps(installed: Vec<FlatpakApp>, available: Vec<FlatpakApp>) -> Vec<FlatpakApp> {
     let installed_refs: std::collections::BTreeSet<_> = installed
         .iter()
-        .map(|app| (app.id.clone(), app.branch.clone()))
+        .map(|app| (app.id.clone(), app.branch.clone(), app.arch.clone()))
         .collect();
     let mut apps = BTreeMap::new();
-    for app in installed.into_iter().chain(
-        available
-            .into_iter()
-            .filter(|app| !installed_refs.contains(&(app.id.clone(), app.branch.clone()))),
-    ) {
-        apps.entry((app.id.clone(), app.branch.clone(), app.remote.clone()))
-            .or_insert(app);
+    for app in installed
+        .into_iter()
+        .chain(available.into_iter().filter(|app| {
+            !installed_refs.contains(&(app.id.clone(), app.branch.clone(), app.arch.clone()))
+        }))
+    {
+        apps.entry((
+            app.id.clone(),
+            app.branch.clone(),
+            app.arch.clone(),
+            app.remote.clone(),
+        ))
+        .or_insert(app);
     }
     apps.into_values().collect()
 }
 
-/// `<id>//<branch>`: a partial ref Flatpak resolves for the current arch.
-/// Naming the branch keeps install/update/remove unambiguous when more
-/// than one branch of an app is installed or offered.
+/// The full ref `app/<id>/<arch>/<branch>` when both are known, so a foreign
+/// architecture or two installed arches are never confused. Otherwise
+/// `<id>//<branch>`, a partial ref Flatpak resolves for the current arch.
 fn app_ref(app: &FlatpakApp) -> String {
-    if app.branch.is_empty() {
+    if !app.arch.is_empty() && !app.branch.is_empty() {
+        format!("app/{}/{}/{}", app.id, app.arch, app.branch)
+    } else if app.branch.is_empty() {
         app.id.clone()
     } else {
         format!("{}//{}", app.id, app.branch)
@@ -191,6 +203,9 @@ pub fn remove_command(app: &FlatpakApp) -> String {
 pub struct Catalogue {
     pub apps: Vec<FlatpakApp>,
     pub warnings: Vec<String>,
+    /// Every configured remote, including ones with no apps listed yet, so a
+    /// cold (never refreshed) remote can still have its metadata fetched.
+    pub remotes: Vec<String>,
 }
 
 /// A load's catalogue, plus the remotes whose AppStream data is missing or
@@ -198,7 +213,7 @@ pub struct Catalogue {
 fn load_apps(scope: FlatpakScope) -> (Result<Catalogue, String>, Vec<String>) {
     match load_apps_with(scope, query) {
         Ok(mut catalogue) => {
-            let stale = attach_appstream(&mut catalogue.apps, scope, query);
+            let stale = attach_appstream(&mut catalogue.apps, &catalogue.remotes, scope, query);
             (Ok(catalogue), stale)
         }
         Err(e) => (Err(e), Vec::new()),
@@ -219,6 +234,9 @@ fn refresh_appstream(scope: FlatpakScope, remotes: &[String]) -> bool {
 
 /// AppStream data older than this is refreshed (after the catalogue is
 /// shown, never before).
+/// A remote whose AppStream refresh was attempted is not tried again sooner.
+const REFRESH_RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
+
 const APPSTREAM_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// The directory of `scope`'s Flatpak installation.
@@ -246,6 +264,7 @@ fn installation_dir(scope: FlatpakScope) -> Option<std::path::PathBuf> {
 /// and manageable.
 fn attach_appstream(
     apps: &mut [FlatpakApp],
+    configured: &[String],
     scope: FlatpakScope,
     query: impl Fn(&[&str]) -> Result<String, String>,
 ) -> Vec<String> {
@@ -258,8 +277,11 @@ fn attach_appstream(
         _ => return Vec::new(),
     };
     let mut stale = Vec::new();
-    let remotes: std::collections::BTreeSet<String> =
-        apps.iter().map(|app| app.remote.clone()).collect();
+    let remotes: std::collections::BTreeSet<String> = apps
+        .iter()
+        .map(|app| app.remote.clone())
+        .chain(configured.iter().cloned())
+        .collect();
     let mut details = std::collections::HashMap::new();
     for remote in remotes.iter().filter(|r| !r.is_empty()) {
         let dir = appstream::appstream_dir(&installation, remote, &arch);
@@ -293,7 +315,7 @@ fn load_apps_with(
         "list",
         scope_flag,
         "--app",
-        "--columns=application:full,name:full,version:full,branch:full,origin:full,size",
+        "--columns=application:full,name:full,version:full,branch:full,arch:full,origin:full,size",
     ])?);
     let mut warnings = Vec::new();
     let remotes = query(&["remotes", scope_flag, "--columns=name:full"]).unwrap_or_else(|e| {
@@ -301,13 +323,18 @@ fn load_apps_with(
         String::new()
     });
     let mut available = Vec::new();
-    for remote in remotes.lines().filter(|name| !name.is_empty()) {
+    let remote_names: Vec<String> = remotes
+        .lines()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for remote in remote_names.iter().map(String::as_str) {
         match query(&[
             "remote-ls",
             scope_flag,
             "--app",
             "--cached",
-            "--columns=application:full,name:full,version:full,branch:full,installed-size",
+            "--columns=application:full,name:full,version:full,branch:full,arch:full,installed-size",
             "--",
             remote,
         ]) {
@@ -321,6 +348,7 @@ fn load_apps_with(
     Ok(Catalogue {
         apps: merge_apps(installed, available),
         warnings,
+        remotes: remote_names,
     })
 }
 
@@ -439,9 +467,12 @@ impl FlatpakStore {
         let _ = std::thread::Builder::new()
             .name("caerus-flatpak-worker".into())
             .spawn(move || {
-                // Remotes already refreshed (or tried) this session, so a
-                // failing download is not retried on every reload.
-                let mut tried = std::collections::HashSet::new();
+                // When each remote was last tried: a failing download is not
+                // retried on every reload, but is again after a pause.
+                let mut tried: std::collections::HashMap<
+                    (FlatpakScope, String),
+                    std::time::Instant,
+                > = std::collections::HashMap::new();
                 while let Ok(scope) = requests.recv() {
                     let (result, stale) = load_apps(scope);
                     // The catalogue first: refreshing AppStream data goes
@@ -451,7 +482,16 @@ impl FlatpakStore {
                     }
                     let stale: Vec<_> = stale
                         .into_iter()
-                        .filter(|remote| tried.insert((scope, remote.clone())))
+                        .filter(|remote| {
+                            let now = std::time::Instant::now();
+                            let due = tried
+                                .get(&(scope, remote.clone()))
+                                .is_none_or(|at| now.duration_since(*at) > REFRESH_RETRY_AFTER);
+                            if due {
+                                tried.insert((scope, remote.clone()), now);
+                            }
+                            due
+                        })
                         .collect();
                     if !stale.is_empty()
                         && refresh_appstream(scope, &stale)
@@ -668,7 +708,9 @@ mod tests {
         listings: &'a [(&'a str, &'a str)],
     ) -> impl Fn(&[&str]) -> Result<String, String> + 'a {
         move |args: &[&str]| match args[0] {
-            "list" => Ok("org.example.Installed\tInstalled\t1\tstable\tflathub\t1\n".into()),
+            "list" => {
+                Ok("org.example.Installed\tInstalled\t1\tstable\tx86_64\tflathub\t1\n".into())
+            }
             "remotes" => remotes.map(String::from).map_err(String::from),
             "remote-ls" => {
                 let remote = *args.last().unwrap();
@@ -684,7 +726,10 @@ mod tests {
 
     #[test]
     fn one_unreachable_remote_keeps_installed_apps_and_other_remotes() {
-        let listings = [("flathub", "org.example.Other\tOther\t1\tstable\t3\n")];
+        let listings = [(
+            "flathub",
+            "org.example.Other\tOther\t1\tstable\tx86_64\t3\n",
+        )];
         let catalogue = load_apps_with(
             FlatpakScope::User,
             fake_query(Ok("flathub\nbroken\n"), &listings),
@@ -711,11 +756,12 @@ mod tests {
 
     #[test]
     fn same_id_on_another_remote_or_branch_is_its_own_row() {
-        let installed = parse_flatpak_list("org.example.App\tApp\t1\tstable\tflathub\t1\n");
-        let mut available = parse_remote_ls("flathub", "org.example.App\tApp\t1\tstable\t1\n");
+        let installed = parse_flatpak_list("org.example.App\tApp\t1\tstable\tx86_64\tflathub\t1\n");
+        let mut available =
+            parse_remote_ls("flathub", "org.example.App\tApp\t1\tstable\tx86_64\t1\n");
         available.extend(parse_remote_ls(
             "flathub-beta",
-            "org.example.App\tApp\t2\tbeta\t1\n",
+            "org.example.App\tApp\t2\tbeta\tx86_64\t1\n",
         ));
         let apps = merge_apps(installed, available);
         assert_eq!(apps.len(), 2, "{apps:?}");
@@ -748,8 +794,9 @@ mod tests {
 
     #[test]
     fn formatted_sizes_empty_versions_and_malformed_rows() {
-        let apps =
-            parse_flatpak_list("org.example.App\tExample\t\tstable\tflathub\t45.0 MB\ninvalid\n");
+        let apps = parse_flatpak_list(
+            "org.example.App\tExample\t\tstable\tx86_64\tflathub\t45.0 MB\ninvalid\n",
+        );
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].version, "");
         assert_eq!(apps[0].installed_size, 45_000_000);
@@ -761,10 +808,11 @@ mod tests {
 
     #[test]
     fn installed_apps_win_deduplication() {
-        let installed = parse_flatpak_list("org.example.App\tInstalled\t1\tstable\tlocal\t1\n");
+        let installed =
+            parse_flatpak_list("org.example.App\tInstalled\t1\tstable\tx86_64\tlocal\t1\n");
         let available = parse_remote_ls(
             "flathub",
-            "org.example.App\tAvailable\t2\tstable\t2\norg.example.Other\tOther\t1\tstable\t3\n",
+            "org.example.App\tAvailable\t2\tstable\tx86_64\t2\norg.example.Other\tOther\t1\tstable\tx86_64\t3\n",
         );
         let apps = merge_apps(installed, available);
         assert_eq!(apps.len(), 2);
@@ -776,9 +824,34 @@ mod tests {
     }
 
     #[test]
+    fn the_same_app_in_two_architectures_stays_two_rows_with_full_refs() {
+        let installed = parse_flatpak_list(
+            "org.example.App\tApp\t1\tstable\tx86_64\tflathub\t1\n\
+             org.example.App\tApp\t1\tstable\taarch64\tflathub\t1\n",
+        );
+        let apps = merge_apps(installed, Vec::new());
+        assert_eq!(apps.len(), 2);
+        let removals: Vec<_> = apps.iter().map(remove_command).collect();
+        assert!(removals.contains(&"FLATPAK_REMOVE app/org.example.App/x86_64/stable".to_string()));
+        assert!(removals.contains(&"FLATPAK_REMOVE app/org.example.App/aarch64/stable".to_string()));
+    }
+
+    #[test]
+    fn a_configured_remote_with_no_cached_apps_is_still_reported() {
+        let catalogue = load_apps_with(FlatpakScope::User, |args| match args[0] {
+            "remotes" => Ok("flathub\n".into()),
+            _ => Ok(String::new()),
+        })
+        .unwrap();
+        assert!(catalogue.apps.is_empty());
+        assert_eq!(catalogue.remotes, ["flathub"]);
+    }
+
+    #[test]
     fn parse_flatpak_list_reads_installed_apps() {
-        let apps =
-            parse_flatpak_list("org.example.App\tExample App\t1.2.3\tstable\tflathub\t45000000\n");
+        let apps = parse_flatpak_list(
+            "org.example.App\tExample App\t1.2.3\tstable\tx86_64\tflathub\t45000000\n",
+        );
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].id, "org.example.App");
         assert!(apps[0].installed);
@@ -795,7 +868,7 @@ mod tests {
     fn parse_remote_ls_marks_apps_not_installed() {
         let apps = parse_remote_ls(
             "flathub",
-            "org.example.Other\tOther App\t2.0\tstable\t10000000\n",
+            "org.example.Other\tOther App\t2.0\tstable\tx86_64\t10000000\n",
         );
         assert_eq!(apps.len(), 1);
         assert!(!apps[0].installed);

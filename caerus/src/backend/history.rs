@@ -109,7 +109,16 @@ pub fn record_detailed(commands: &[String], success: bool, changes: &str, log: &
     let line = format!(
         "v2\t{}\t{}\t{}\t{}\t{}\n",
         encode(&timestamp),
-        encode(&commands.join(" | ")),
+        // The reviewed-plan suffix is protocol detail, not part of the command.
+        encode(
+            &commands
+                .iter()
+                .map(|c| c
+                    .split_once(" @EXPECT ")
+                    .map_or(c.as_str(), |(command, _)| command))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        ),
         if success { "OK" } else { "ERROR" },
         encode(changes),
         encode(&log)

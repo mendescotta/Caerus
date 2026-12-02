@@ -12,10 +12,14 @@ ask() {
     prompt="$1"
     default="$2"
     reply=""
+    answered=""
     if [ "$default" = "y" ]; then suffix="[Y/n]"; else suffix="[y/N]"; fi
     if { printf '%s %s ' "$prompt" "$suffix" > "$TTY"; } 2>/dev/null; then
-        read -r reply < "$TTY" 2>/dev/null || reply=""
+        # EOF or a failed read is not an answer, and never consent to change
+        # the system: only a real (even empty) line selects the default.
+        if read -r reply < "$TTY" 2>/dev/null; then answered=1; fi
     fi
+    [ -n "$answered" ] || return 1
     case "$reply" in
         "") [ "$default" = "y" ] ;;
         [Yy]*) return 0 ;;
@@ -50,10 +54,11 @@ if [ -n "$apk_distro" ] && command -v apk >/dev/null 2>&1; then
     fi
     has_pkg() { apk info -e "$1" >/dev/null 2>&1; }
     pkg_install="apk add --interactive=no"
-    # The xbps backend links libxbps; APK systems build the APK backend instead.
+    # The xbps backend links libxbps; APK systems build the APK backend instead,
+    # with the same feature set the README documents.
     build() {
         cargo build --release -p caerus -p caerus-helper \
-            --no-default-features --features caerus/apk
+            --no-default-features --features caerus/apk,caerus/flatpak,caerus/appimage
     }
 elif command -v xbps-install >/dev/null 2>&1; then
     DISTRO=void
@@ -123,8 +128,24 @@ fi
 echo "Building Caerus $REF for $DISTRO."
 
 if [ -d "$SRC_DIR/.git" ]; then
+    # Reuse only a pristine checkout of the official repository, so the tree
+    # that gets built (and installed as root) is exactly the announced release.
+    origin="$(git -C "$SRC_DIR" remote get-url origin 2>/dev/null || true)"
+    case "${origin%.git}" in
+        "${REPO_URL%.git}") ;;
+        *)
+            echo "$SRC_DIR is a checkout of '${origin:-an unknown origin}', not $REPO_URL." >&2
+            echo "Remove it or set CAERUS_SRC_DIR to somewhere else, then re-run." >&2
+            exit 1
+            ;;
+    esac
+    if [ -n "$(git -C "$SRC_DIR" status --porcelain --ignored=no)" ]; then
+        echo "$SRC_DIR has local changes — commit or remove them, or set" >&2
+        echo "CAERUS_SRC_DIR to somewhere else, then re-run." >&2
+        exit 1
+    fi
     echo "Found an existing checkout at $SRC_DIR — updating it to $REF."
-    git -C "$SRC_DIR" fetch --depth 1 origin "$REF"
+    git -C "$SRC_DIR" fetch --depth 1 "$REPO_URL" "$REF"
     git -C "$SRC_DIR" checkout -q --detach FETCH_HEAD
 elif [ -e "$SRC_DIR" ]; then
     echo "$SRC_DIR exists and isn't a git checkout — remove it or set" >&2
@@ -151,18 +172,18 @@ fi
 
 case "$choice" in
     [Rr]*)
-        exec ./target/release/caerus
+        CAERUS_DEV=1 exec ./target/release/caerus
         ;;
     [Uu]*)
         ./install.sh --user
-        exec ./target/release/caerus
+        CAERUS_DEV=1 exec ./target/release/caerus
         ;;
     [Ii]*)
         $as_root ./install.sh
         ;;
     *)
         echo "Built at $SRC_DIR/target/release/caerus."
-        echo "Run it directly, './install.sh --user' to register it for this"
+        echo "Run 'CAERUS_DEV=1 ./target/release/caerus', './install.sh --user' to register it for this"
         echo "user (no root), or run './install.sh' as root to install"
         echo "system-wide — all from $SRC_DIR when ready."
         ;;
