@@ -17,9 +17,9 @@ pub struct Release {
     /// API), so a rolling release such as `continuous`, which replaces its
     /// asset under an unchanged tag, is still seen to have changed. Empty
     /// when the API reported neither. It is the revision seen at check
-    /// time: an asset replaced again between Check and Apply installs the
-    /// newer file under this older revision, and the next check offers that
-    /// build once more, which is harmless.
+    /// time: when the asset is replaced again between Check and Apply, the
+    /// new file fails the digest check (`sha256` is from check time too)
+    /// and nothing is installed; checking again picks up the new build.
     pub revision: String,
     /// The asset's SHA-256 digest (lowercase hex) as GitHub publishes it,
     /// checked against the download before anything is installed. `None`
@@ -128,10 +128,7 @@ fn check_github(
     current_version: &str,
     current_revision: &str,
 ) -> UpdateCheck {
-    if ![owner, repo, tag]
-        .iter()
-        .all(|part| valid_github_name(part))
-    {
+    if !valid_github_name(owner) || !valid_github_name(repo) || !valid_github_tag(tag) {
         return UpdateCheck::CheckFailed(
             "the update information names an invalid GitHub repository or tag".to_string(),
         );
@@ -139,7 +136,7 @@ fn check_github(
     let path = if tag == "latest" {
         "releases/latest".to_string()
     } else {
-        format!("releases/tags/{tag}")
+        format!("releases/tags/{}", percent_encode(tag))
     };
     let url = format!("https://api.github.com/repos/{owner}/{repo}/{path}");
     let output = match Command::new("curl")
@@ -240,6 +237,31 @@ fn asset_sha256(asset: &serde_json::Value) -> Option<String> {
 /// ASCII letters, digits and `-._+`, not `.`/`..`, at most 100 characters.
 /// These come from the AppImage's embedded update information, so they are
 /// checked before being put into a URL.
+/// Git allows far more in a tag than in an owner or repository name
+/// (`desktop/v1.2`, say); the tag is percent-encoded into the URL, so only
+/// what could never be a tag is refused.
+fn valid_github_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 255
+        && tag != "."
+        && tag != ".."
+        && !tag.chars().any(char::is_control)
+}
+
+/// `value` as one URL path segment: everything but unreserved characters
+/// is percent-encoded, `/` included.
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 fn valid_github_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 100
@@ -399,8 +421,9 @@ pub fn apply_update(
             .map_err(|e| format!("could not check the downloaded update: {e}"))?;
         if &actual != expected {
             return Err(format!(
-                "the downloaded update does not match its published SHA-256 digest \
-                 (expected {expected}, got {actual}); nothing was installed"
+                "the downloaded update does not match the SHA-256 digest published when \
+                 it was checked (expected {expected}, got {actual}); nothing was installed. \
+                 A rolling release may have replaced the file since: check for updates again"
             ));
         }
     }
@@ -624,7 +647,8 @@ printf '{"tag_name":"v1.0.0","assets":[{"name":"App-1.0.0.AppImage","browser_dow
     fn update_information_naming_an_odd_repository_is_refused_before_any_request() {
         for source in [
             "github:me/../../orgs:App.AppImage",
-            "github:me/repo@v1?x=1:App.AppImage",
+            "github:me/repo@v1\n:App.AppImage",
+            "github:me/repo@..:App.AppImage",
             "github:me/re po:App.AppImage",
         ] {
             let app = AppImageApp {
@@ -636,6 +660,18 @@ printf '{"tag_name":"v1.0.0","assets":[{"name":"App-1.0.0.AppImage","browser_dow
                 "{source}"
             );
         }
+    }
+
+    #[test]
+    fn tags_are_percent_encoded_not_refused() {
+        assert!(valid_github_tag("desktop/v1.2"));
+        assert!(valid_github_tag("v1.0+build"));
+        assert!(!valid_github_tag(""));
+        assert!(!valid_github_tag(".."));
+        assert!(!valid_github_tag("v1\r"));
+        assert_eq!(percent_encode("desktop/v1.2"), "desktop%2Fv1.2");
+        assert_eq!(percent_encode("v1?x=1#y"), "v1%3Fx%3D1%23y");
+        assert_eq!(percent_encode("é"), "%C3%A9");
     }
 
     #[test]

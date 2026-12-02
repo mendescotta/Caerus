@@ -267,7 +267,12 @@ fn extract_matching(source: &Path, dir: &Path, pattern: &str) -> Result<(), Stri
                     EXTRACT_TIMEOUT.as_secs()
                 ));
             }
-            Err(e) => return Err(format!("could not wait for {}: {e}", source.display())),
+            Err(e) => {
+                // Never leave the runtime extracting unsupervised.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("could not wait for {}: {e}", source.display()));
+            }
         }
     };
     if status.success() {
@@ -302,9 +307,23 @@ fn has_appimage_magic(path: &Path) -> bool {
     let Ok(()) = std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)) else {
         return false;
     };
-    let appimage =
-        header[..4] == *b"\x7fELF" && header[8..10] == *b"AI" && matches!(header[10], 1 | 2);
-    appimage || (cfg!(test) && header.starts_with(b"#!"))
+    let elf = header[..4] == *b"\x7fELF";
+    let appimage = elf && header[8..10] == *b"AI" && matches!(header[10], 1 | 2);
+    appimage || (elf && is_legacy_type1(path)) || (cfg!(test) && header.starts_with(b"#!"))
+}
+
+/// Type-1 AppImages built before the `AI\x01` magic existed are an ELF
+/// runtime followed by an ISO 9660 image, whose `CD001` signature sits at
+/// byte 32769.
+fn is_legacy_type1(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut signature = [0u8; 5];
+    std::fs::File::open(path)
+        .and_then(|mut f| {
+            f.seek(SeekFrom::Start(32769))?;
+            f.read_exact(&mut signature)
+        })
+        .is_ok_and(|()| signature == *b"CD001")
 }
 
 /// `path`'s extension when it is a plain one (ASCII letters and digits,
@@ -575,6 +594,7 @@ fn install(
     };
     let appimage_path_str = appimage_dest.to_string_lossy().into_owned();
     if appimage_path_str.chars().any(char::is_control) {
+        discard_staged(false);
         return Err(format!(
             "cannot install to {}: the path contains control characters",
             appimage_dest.display()
@@ -1023,6 +1043,13 @@ mod tests {
         assert!(
             !has_appimage_magic(&file("elf", &plain_elf)),
             "an ordinary program"
+        );
+        let mut legacy = plain_elf.clone();
+        legacy.resize(32769 + 5, 0);
+        legacy[32769..].copy_from_slice(b"CD001");
+        assert!(
+            has_appimage_magic(&file("legacy", &legacy)),
+            "a type-1 AppImage from before the magic"
         );
         assert!(!has_appimage_magic(&file("short", b"\x7fELF")));
         assert!(!has_appimage_magic(&dir.join("missing")));

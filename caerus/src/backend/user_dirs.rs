@@ -41,6 +41,11 @@ pub fn data_file(name: &str) -> Option<PathBuf> {
 /// disk leaves the previous version intact rather than a truncated one.
 /// Creates the parent directory if needed.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    // A settings file symlinked elsewhere (into a dotfiles repository, say)
+    // is updated where it points; renaming over the link would replace it
+    // with a plain file.
+    let resolved = resolve_symlink(path);
+    let path = resolved.as_path();
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -63,6 +68,25 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// Where `path` leads through any symlinks, even to a target that does
+/// not exist yet; `path` itself when it is not a symlink.
+fn resolve_symlink(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    // Bounded, so a symlink loop ends instead of spinning.
+    for _ in 0..16 {
+        match std::fs::read_link(&current) {
+            Ok(target) => {
+                current = match current.parent() {
+                    Some(parent) if target.is_relative() => parent.join(target),
+                    _ => target,
+                };
+            }
+            Err(_) => break,
+        }
+    }
+    current
 }
 
 /// `write_atomic` for a settings file, reporting a failure on stderr
@@ -102,6 +126,36 @@ mod tests {
             .map(|e| e.file_name())
             .collect();
         assert_eq!(leftovers, ["settings.conf"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_symlinked_settings_file_is_updated_where_it_points() {
+        let dir = scratch("symlink");
+        let dotfiles = dir.join("dotfiles");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        std::fs::write(dotfiles.join("repo-names.conf"), b"old").unwrap();
+        let config = dir.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        let link = config.join("repo-names.conf");
+        std::os::unix::fs::symlink("../dotfiles/repo-names.conf", &link).unwrap();
+        write_atomic(&link, b"new").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link).unwrap().is_symlink(),
+            "the link survives"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dotfiles.join("repo-names.conf")).unwrap(),
+            "new"
+        );
+        // A dangling link gets its target created.
+        let dangling = config.join("window-state.conf");
+        std::os::unix::fs::symlink("../dotfiles/window-state.conf", &dangling).unwrap();
+        write_atomic(&dangling, b"w").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dotfiles.join("window-state.conf")).unwrap(),
+            "w"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
