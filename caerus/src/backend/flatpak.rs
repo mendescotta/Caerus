@@ -756,7 +756,10 @@ mod tests {
         let with_details = catalogue.apps.iter().filter(|a| a.meta.is_some()).count();
         eprintln!("{} apps, {with_details} with details", catalogue.apps.len());
         if !catalogue.apps.is_empty() {
-            assert!(with_details * 2 > catalogue.apps.len(), "most apps get details");
+            assert!(
+                with_details * 2 > catalogue.apps.len(),
+                "most apps get details"
+            );
         }
     }
 }
