@@ -49,11 +49,12 @@ pub struct DesktopEntryFields<'a> {
     pub appimage_path: &'a str,
     pub update_source: &'a str,
     pub version: &'a str,
+    pub revision: &'a str,
 }
 
 /// Always writes `Type=Application`, `Terminal=false`, the present input
-/// fields, and the three `X-Caerus-*` vendor keys. `update_source`/`version`
-/// are written as empty strings when unset, never omitted, so a freshly
+/// fields, and the `X-Caerus-*` vendor keys. `update_source`/`version`/
+/// `revision` are written as empty strings when unset, never omitted, so a freshly
 /// integrated app and one with no update source round-trip to the same
 /// shape when re-read.
 pub fn write_desktop_entry(fields: &DesktopEntryFields) -> String {
@@ -72,6 +73,7 @@ pub fn write_desktop_entry(fields: &DesktopEntryFields) -> String {
     out.push_str(&format!("X-Caerus-AppImagePath={}\n", fields.appimage_path));
     out.push_str(&format!("X-Caerus-UpdateSource={}\n", fields.update_source));
     out.push_str(&format!("X-Caerus-Version={}\n", fields.version));
+    out.push_str(&format!("X-Caerus-AssetRevision={}\n", fields.revision));
     out
 }
 
@@ -100,6 +102,7 @@ mod tests {
             appimage_path: "/home/u/Applications/MyApp.AppImage",
             update_source: "",
             version: "",
+            revision: "",
         });
         assert!(out.contains("X-Caerus-AppImagePath=/home/u/Applications/MyApp.AppImage\n"));
         assert!(out.contains("X-Caerus-UpdateSource=\n"));

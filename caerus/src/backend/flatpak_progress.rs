@@ -6,6 +6,23 @@
 //! tag) so this third vocabulary can't false-positive match against those.
 use crate::backend::progress::Event;
 
+/// The application/runtime ID a Flatpak ref names: `org.example.App` for
+/// `org.example.App`, `org.example.App//stable` and
+/// `app/org.example.App/x86_64/stable` alike. A full ref's ID is the
+/// component after its `app`/`runtime` kind prefix, not the prefix itself
+/// (every ref would otherwise report as "app"). Progress events and the
+/// apply dialog's requested rows both name packages this way, so the two
+/// always agree on which row an event belongs to.
+pub fn ref_id(reference: &str) -> &str {
+    let mut components = reference.split('/');
+    let first = components.next().unwrap_or("").trim();
+    if first == "app" || first == "runtime" {
+        components.next().unwrap_or("").trim()
+    } else {
+        first
+    }
+}
+
 // Assumption, unverified on this host (no configured remotes to run a real
 // install against): Flatpak's `-v` output logs one line per app shaped like
 // "Installing <ref>/<arch>/<branch> from <remote>" (and "Updating"/
@@ -20,17 +37,7 @@ pub fn parse_line(line: &str) -> Option<Event> {
         };
         let rest = rest.strip_prefix(' ')?;
         let reference = rest.split(" from ").next().unwrap_or(rest).trim();
-        // Flatpak prints the full ref, e.g. "app/org.example.App/x86_64/stable"
-        // or "runtime/org.example.Platform/x86_64/1.0" — the application/
-        // runtime id is the component after that kind prefix, not the
-        // prefix itself (every ref would otherwise report as "app").
-        let mut components = reference.split('/');
-        let first = components.next().unwrap_or("").trim();
-        let name = if first == "app" || first == "runtime" {
-            components.next().unwrap_or("").trim()
-        } else {
-            first
-        };
+        let name = ref_id(reference);
         if name.is_empty() {
             return None;
         }

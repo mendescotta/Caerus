@@ -241,16 +241,40 @@ fn requested_names(commands: &[String]) -> Vec<String> {
             "REINSTALL",
             "DOWNLOAD",
             "RECONFIGURE",
-            "FLATPAK_INSTALL",
-            "FLATPAK_UPDATE",
-            "FLATPAK_REMOVE",
         ]
         .contains(&verb)
         {
             names.extend(rest.split_whitespace().map(str::to_owned));
+        } else if let Some(app) = flatpak_requested_app(verb, rest) {
+            names.insert(app);
         }
     }
     names.into_iter().collect()
+}
+
+/// The application a Flatpak transaction line acts on, named the way its
+/// progress events name it (`flatpak_progress::ref_id`). Parsed with the
+/// shared command protocol, so `FLATPAK_INSTALL <remote> <ref>`'s remote
+/// never becomes a package row and a branch-qualified ref
+/// (`org.example.App//stable`) doesn't get a row of its own beside the one
+/// its progress events report against. Remote management has no rows.
+#[cfg(feature = "flatpak")]
+fn flatpak_requested_app(verb: &str, rest: &str) -> Option<String> {
+    use crate::backend::flatpak_args::{parse, Command};
+    let app_ref = match parse(verb, rest)?.ok()? {
+        Command::Install { app_ref, .. }
+        | Command::Update { app_ref }
+        | Command::Remove { app_ref } => app_ref,
+        Command::RemoteAdd { .. } | Command::RemoteRemove { .. } => return None,
+    };
+    let id = crate::backend::flatpak_progress::ref_id(app_ref);
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// Without the Flatpak backend no `FLATPAK_*` line is ever submitted.
+#[cfg(not(feature = "flatpak"))]
+fn flatpak_requested_app(_verb: &str, _rest: &str) -> Option<String> {
+    None
 }
 
 fn run_inner(
@@ -815,15 +839,31 @@ mod tests {
             vec!["bar", "foo"]
         );
     }
+    #[cfg(feature = "flatpak")]
     #[test]
     fn flatpak_commands_contribute_their_package_name() {
         assert_eq!(
             requested_names(&[
-                "FLATPAK_INSTALL org.example.App".into(),
-                "FLATPAK_UPDATE org.example.Other".into(),
-                "FLATPAK_REMOVE org.example.App".into(),
+                "FLATPAK_INSTALL flathub org.example.App".into(),
+                "FLATPAK_UPDATE org.example.Other//stable".into(),
+                "FLATPAK_REMOVE app/org.example.App/x86_64/stable".into(),
+                "FLATPAK_REMOTE_REMOVE flathub".into(),
             ]),
             vec!["org.example.App", "org.example.Other"]
+        );
+    }
+    #[cfg(feature = "flatpak")]
+    #[test]
+    fn flatpak_install_names_only_the_app_not_its_remote_or_branch() {
+        // The real shape `flatpak::install_command` produces. The row must
+        // be the ID progress events report (`flatpak_progress::ref_id`).
+        assert_eq!(
+            requested_names(&["FLATPAK_INSTALL flathub org.example.App//stable".into()]),
+            vec!["org.example.App"]
+        );
+        assert!(
+            requested_names(&["FLATPAK_INSTALL flathub".into()]).is_empty(),
+            "a malformed line names no package"
         );
     }
     #[test]
