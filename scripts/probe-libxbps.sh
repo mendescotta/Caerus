@@ -1,8 +1,8 @@
 #!/bin/sh
-# Re-checks the libxbps facts caerus/src/backend/xbps_ffi.rs relies on:
-# which calls hand back caller-owned objects (must be released) versus
-# handle-cached ones (must not be), and whether the pkgdb/rpool foreach
-# callbacks run on more than one thread. Run after a libxbps upgrade and
+# Re-checks the libxbps behavior caerus/src/backend/xbps_ffi.rs relies on:
+# whether the pkgdb/rpool foreach callbacks run on more than one thread,
+# and whether lookups return the same address on repeated calls (a hint
+# about caching only; ownership must be confirmed in the libxbps source). Run after a libxbps upgrade and
 # compare with the invariants listed at the top of xbps_ffi.rs.
 #
 # Usage: scripts/probe-libxbps.sh      (needs libxbps-devel and a C compiler;
@@ -38,16 +38,16 @@ static void walk(const char *what, int rc) {
 	}
 	nseen = 0; calls = 0;
 }
-/* Two calls returning the same address mean the object is cached on the
- * handle (borrowed), new addresses mean a fresh object per call (caller
- * owns it). Identity alone cannot tell a borrowed reference from a newly
- * retained one; confirm ownership in the libxbps source for this version. */
+/* Reports only whether two calls return the same address. That is a hint,
+ * not proof of ownership: the same address can be a borrowed reference or
+ * a newly retained one. Confirm who must release each object in the
+ * libxbps source for this version before changing any release call. */
 static void identity(const char *what, const void *a, const void *b) {
 	if (a == NULL || b == NULL) {
 		printf("%-28s INCONCLUSIVE (no object returned)\n", what);
 		inconclusive = 1;
 	} else {
-		printf("%-28s %s\n", what, a == b ? "same object on both calls (cached)" : "new object per call (fresh)");
+		printf("%-28s %s\n", what, a == b ? "same address on both calls" : "different addresses");
 	}
 }
 int main(void) {
