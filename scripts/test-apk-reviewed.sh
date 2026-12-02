@@ -1,0 +1,42 @@
+#!/bin/sh
+# Exercise the real reviewed helper protocol in a disposable Alpine container.
+# Usage: scripts/test-apk-reviewed.sh [docker|podman] [alpine image]
+set -eu
+engine=${1:-docker}
+image=${2:-alpine:3.24}
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+repo=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
+rustc --edition 2021 -C target-feature=+crt-static "$repo/caerus-helper/src/main.rs" -o "$scratch/helper"
+"$engine" run --rm --network="${CONTAINER_NETWORK:-none}" -i -v "$scratch/helper:/fixture/helper:ro" "$image" sh -eu <<'INNER'
+: > /etc/apk/repositories
+cp /etc/apk/world /tmp/world.before
+run_review() {
+    printf '%s\nQUIT\n' "$1" | /fixture/helper > /tmp/response
+    cat /tmp/response
+}
+# alpine-release depends on alpine-keys. APK would otherwise drop its
+# world entry without removing a package or asking for confirmation.
+run_review 'REMOVE alpine-keys @EXPECT alpine-keys-wrong:remove'
+grep -q '^ERROR' /tmp/response
+cmp /tmp/world.before /etc/apk/world
+
+# Derive versions from this image's actual offline solver output.
+plan=$(apk del --no-network --simulate --no-progress -- musl-utils |
+    awk '/^\([0-9]+\/[0-9]+\) Purging / {gsub(/[()]/, "", $4); printf "%s%s-%s:remove", sep, $3, $4; sep=","}')
+test -n "$plan"
+run_review 'REMOVE musl-utils @EXPECT musl-utils-wrong:remove'
+grep -q '^ERROR' /tmp/response
+cmp /tmp/world.before /etc/apk/world
+apk info -e musl-utils >/dev/null
+# A mixed removal that also drops a world constraint is refused.
+run_review "REMOVE alpine-keys musl-utils @EXPECT $plan"
+grep -q '^ERROR' /tmp/response
+cmp /tmp/world.before /etc/apk/world
+apk info -e musl-utils >/dev/null
+run_review "REMOVE musl-utils @EXPECT $plan"
+if grep -q '^ERROR' /tmp/response; then exit 1; fi
+test "$(grep -cx OK /tmp/response)" -eq 2
+if apk info -e musl-utils >/dev/null; then exit 1; fi
+test -z "$(find /etc/apk/commit_hooks.d -name '*caerus-*' -print)"
+INNER

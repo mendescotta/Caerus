@@ -183,7 +183,7 @@ case "$choice" in
         ;;
     *)
         echo "Built at $SRC_DIR/target/release/caerus."
-        echo "Run it directly, './install.sh --user' to register it for this"
+        echo "Run 'CAERUS_DEV=1 ./target/release/caerus', './install.sh --user' to register it for this"
         echo "user (no root), or run './install.sh' as root to install"
         echo "system-wide — all from $SRC_DIR when ready."
         ;;

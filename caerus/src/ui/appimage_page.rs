@@ -123,6 +123,35 @@ impl Checks {
 
 /// Page-wide state the cards share. Holds no card widgets, so cards can
 /// capture it strongly without a reference cycle.
+/// Integrates `path` off the GTK thread. Reading the image and copying the
+/// file (100+ MB across filesystems, say) would freeze the window for
+/// seconds. Only the plain-data result crosses back; `store.reload()` (a
+/// GObject list splice) stays on the main thread, same as Check/Apply.
+fn add_appimage(
+    button: &gtk::Button,
+    state: &std::rc::Weak<State>,
+    path: std::path::PathBuf,
+    allow_runtime: bool,
+) {
+    button.set_sensitive(false);
+    let button = button.clone();
+    let state = state.clone();
+    run_async(
+        move || crate::backend::appimage::integrate_with_consent(&path, allow_runtime),
+        move |result| {
+            button.set_sensitive(true);
+            let Some(state) = state.upgrade() else { return };
+            match result.and_then(|r| r) {
+                Ok(_) => {
+                    state.clear_error();
+                    state.store.reload();
+                }
+                Err(e) => state.show_error(&e),
+            }
+        },
+    );
+}
+
 struct State {
     store: AppImageStore,
     error_label: gtk::Label,
@@ -726,6 +755,11 @@ impl AppImagePage {
                     let Some(path) = file.path() else { return };
                     // Reading an AppImage's menu entry means running its own
                     // code with this user's permissions, so ask first.
+                    if !crate::backend::appimage::extraction_runs_the_appimage(&path) {
+                        // Read straight from the image: nothing is executed.
+                        add_appimage(&button, &state, path, false);
+                        return;
+                    }
                     let ask = gtk::AlertDialog::builder()
                         .modal(true)
                         .message("Run this AppImage to add it?")
@@ -747,28 +781,7 @@ impl AppImagePage {
                         if choice.ok() != Some(1) {
                             return;
                         }
-                        // `integrate` runs the AppImage's own
-                        // `--appimage-extract` (unpacking the whole squashfs)
-                        // and may copy the file across filesystems — on the
-                        // GTK main thread, a 100+ MB AppImage freezes the
-                        // window for seconds. Only the plain-data result
-                        // crosses back; `store.reload()` (GObject list splice)
-                        // stays on the main thread, same as Check/Apply.
-                        button.set_sensitive(false);
-                        run_async(
-                            move || crate::backend::appimage::integrate(&path),
-                            move |result| {
-                                button.set_sensitive(true);
-                                let Some(state) = state.upgrade() else { return };
-                                match result.and_then(|r| r) {
-                                    Ok(_) => {
-                                        state.clear_error();
-                                        state.store.reload();
-                                    }
-                                    Err(e) => state.show_error(&e),
-                                }
-                            },
-                        );
+                        add_appimage(&button, &state, path, true);
                     });
                 });
             });
