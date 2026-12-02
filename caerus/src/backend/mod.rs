@@ -13,6 +13,7 @@ pub mod package_store;
 pub mod repo_names;
 pub mod transaction;
 pub mod transaction_preview;
+pub mod user_dirs;
 /// The only module allowed `unsafe`: Caerus's libxbps FFI.
 #[cfg(feature = "xbps")]
 #[allow(unsafe_code)]

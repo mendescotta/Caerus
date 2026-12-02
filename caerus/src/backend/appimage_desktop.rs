@@ -40,6 +40,28 @@ pub fn parse_desktop_entry(contents: &str) -> DesktopEntry {
     entry
 }
 
+/// `arg` as one quoted argument of a desktop entry's `Exec=` value. The
+/// Desktop Entry spec requires `"`, `` ` ``, `$` and `\` to be
+/// backslash-escaped inside the quotes, `%` to be written `%%` (it starts a
+/// field code), and then, because `Exec` is a string value, every
+/// backslash to be escaped once more.
+pub fn exec_argument(arg: &str) -> String {
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => {
+                quoted.push('\\');
+                quoted.push(ch);
+            }
+            '%' => quoted.push_str("%%"),
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted.replace('\\', "\\\\")
+}
+
 pub struct DesktopEntryFields<'a> {
     pub name: &'a str,
     pub comment: Option<&'a str>,
@@ -89,6 +111,18 @@ mod tests {
         assert_eq!(entry.name, Some("My App".to_string()));
         assert_eq!(entry.icon, Some("myapp".to_string()));
         assert_eq!(entry.comment, None);
+    }
+
+    #[test]
+    fn exec_arguments_are_quoted_per_the_desktop_entry_spec() {
+        assert_eq!(
+            exec_argument("/home/u/Applications/app.AppImage"),
+            "\"/home/u/Applications/app.AppImage\""
+        );
+        assert_eq!(
+            exec_argument("/home/a \"b\"/$x`y`/100%/c\\d"),
+            r#""/home/a \\"b\\"/\\$x\\`y\\`/100%%/c\\\\d""#
+        );
     }
 
     #[test]

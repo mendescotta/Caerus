@@ -2,10 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 fn state_file_path() -> Option<PathBuf> {
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(config_home.join("caerus").join("repo-names.conf"))
+    crate::backend::user_dirs::config_file("repo-names.conf")
 }
 
 pub struct RepoNames {
@@ -30,12 +27,6 @@ impl RepoNames {
     }
 
     fn save(&self) {
-        let Some(path) = state_file_path() else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let mut contents = String::new();
         for (url, name) in &self.map {
             contents.push_str(url);
@@ -43,7 +34,7 @@ impl RepoNames {
             contents.push_str(name);
             contents.push('\n');
         }
-        let _ = std::fs::write(&path, contents);
+        crate::backend::user_dirs::save_setting(state_file_path(), &contents);
     }
 
     pub fn get(&self, url: &str) -> Option<&str> {
