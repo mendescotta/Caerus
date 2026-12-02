@@ -703,13 +703,14 @@ fn build(inner: Rc<Inner>) {
 
                 let gesture = gtk::GestureClick::new();
                 gesture.set_button(gtk::gdk::BUTTON_SECONDARY);
-                let li = item.clone();
+                // Weak: the item owns the label, which owns this gesture.
+                let li = item.downgrade();
                 let inner = inner.clone();
                 let selection = selection.clone();
                 gesture.connect_pressed(move |g, _n_press, x, y| {
-                    if li.item().is_none() {
+                    let Some(li) = li.upgrade().filter(|li| li.item().is_some()) else {
                         return;
-                    }
+                    };
                     let pos = li.position();
                     if !selection.is_selected(pos) || selection.selection().size() <= 1 {
                         selection.select_item(pos, true);

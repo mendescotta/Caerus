@@ -136,6 +136,7 @@ fn confirm_remove(parent: Option<&gtk::Window>, name: &str, cb: impl Fn() + 'sta
 
 struct Inner {
     widget: gtk::Box,
+    // Never read: held so the store lives as long as the page.
     #[allow(dead_code)]
     store: AppImageStore,
 }

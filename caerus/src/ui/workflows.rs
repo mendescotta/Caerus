@@ -25,9 +25,8 @@ pub struct Workflows {
     pub history: gtk::Button,
     updates: UpdatesPage,
     pub discovery: Discover,
-    // Consumed by the row-action and remote-dialog tasks later in the plan.
-    #[allow(dead_code)]
     pub flatpak_page: Option<FlatpakPage>,
+    // Never read: held so the page lives as long as the window.
     #[allow(dead_code)]
     pub appimage_page: AppImagePage,
     open_package: PackageCallback,

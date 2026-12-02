@@ -168,7 +168,8 @@ fn run_action(
 struct Inner {
     widget: gtk::Box,
     guard: SystemActionGuard,
-    // Consumed by the row-action and remote-dialog tasks later in the plan.
+    // Never read: held so the store (and its worker) lives as long as the
+    // page; the row handlers hold their own clones.
     #[allow(dead_code)]
     store: FlatpakStore,
 }
@@ -387,13 +388,15 @@ impl FlatpakPage {
                 row.append(&update);
                 item.set_child(Some(&row));
 
-                let li = item.clone();
+                // Weak: the item owns the row, which owns these handlers.
+                let li = item.downgrade();
                 let store_for_primary = store.clone();
                 let scope_for_primary = scope.clone();
                 let system_session_for_primary = system_session.clone();
                 let guard_for_primary = guard.clone();
                 primary.connect_clicked(move |button| {
-                    let Some(app) = li.item().map(|o| app_of(&o)) else {
+                    let Some(app) = li.upgrade().and_then(|li| li.item()).map(|o| app_of(&o))
+                    else {
                         return;
                     };
                     let (command, title) = if app.installed {
@@ -412,13 +415,15 @@ impl FlatpakPage {
                     );
                 });
 
-                let li = item.clone();
+                // Weak: the item owns the row, which owns these handlers.
+                let li = item.downgrade();
                 let store_for_update = store.clone();
                 let scope_for_update = scope.clone();
                 let system_session_for_update = system_session.clone();
                 let guard_for_update = guard.clone();
                 update.connect_clicked(move |button| {
-                    let Some(app) = li.item().map(|o| app_of(&o)) else {
+                    let Some(app) = li.upgrade().and_then(|li| li.item()).map(|o| app_of(&o))
+                    else {
                         return;
                     };
                     run_action(
@@ -592,11 +597,6 @@ impl FlatpakPage {
         end: impl Fn() + 'static,
     ) {
         self.inner.guard.install(try_begin, end);
-    }
-
-    #[allow(dead_code)]
-    pub fn store(&self) -> &FlatpakStore {
-        &self.inner.store
     }
 }
 

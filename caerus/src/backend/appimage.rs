@@ -901,6 +901,7 @@ impl AppImageStore {
         self.list.splice(0, self.list.n_items(), &objects);
     }
 
+    #[cfg(test)]
     pub fn integrate_and_reload(&self, path: &Path) -> Result<(), String> {
         integrate(path)?;
         self.reload();
@@ -910,6 +911,7 @@ impl AppImageStore {
     /// Reloads the list regardless of outcome, so a partial failure (the
     /// desktop entry removed but the AppImage file itself left behind,
     /// say) is still reflected rather than leaving a stale row.
+    #[cfg(test)]
     pub fn remove_and_reload(&self, app: &AppImageApp) -> Result<(), String> {
         let result = remove(app);
         self.reload();
