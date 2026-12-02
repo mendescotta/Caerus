@@ -6,6 +6,7 @@ use crate::backend::flatpak::{
 use crate::backend::flatpak_session::{FlatpakScope, FlatpakSession};
 use crate::backend::session::Session;
 use crate::ui::apply_dialog;
+use crate::ui::dialog_util::{set_label_text, text_column};
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
@@ -186,36 +187,6 @@ fn app_of(obj: &glib::Object) -> FlatpakApp {
         .unwrap_or_default()
 }
 
-fn label_cell(item: &gtk::ListItem) {
-    let label = gtk::Label::new(None);
-    label.set_xalign(0.0);
-    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    item.set_child(Some(&label));
-}
-
-fn make_col(title: &str, bind: impl Fn(&gtk::ListItem) + 'static) -> gtk::ColumnViewColumn {
-    let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(move |_, item| {
-        if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
-            label_cell(item);
-        }
-    });
-    factory.connect_bind(move |_, item| {
-        if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
-            bind(item);
-        }
-    });
-    let col = gtk::ColumnViewColumn::new(Some(title), Some(factory));
-    col.set_resizable(true);
-    col
-}
-
-fn set_label_text(item: &gtk::ListItem, text: &str) {
-    if let Some(label) = item.child().and_downcast::<gtk::Label>() {
-        label.set_text(text);
-    }
-}
-
 /// Picks the result page from `store`'s current state rather than just the
 /// list's item count, so a failed load (e.g. the Flatpak worker erroring
 /// out, or a scope with no apps and no error) is shown as an explicit error
@@ -344,23 +315,23 @@ impl FlatpakPage {
 
         let selection = gtk::NoSelection::new(Some(filtered_list));
         let column_view = gtk::ColumnView::new(Some(selection));
-        column_view.append_column(&make_col("Name", |item| {
+        column_view.append_column(&text_column("Name", |item| {
             let app = app_of(&item.item().unwrap());
             set_label_text(item, &app.name);
         }));
-        column_view.append_column(&make_col("Version", |item| {
+        column_view.append_column(&text_column("Version", |item| {
             let app = app_of(&item.item().unwrap());
             set_label_text(item, &app.version);
         }));
-        column_view.append_column(&make_col("Branch", |item| {
+        column_view.append_column(&text_column("Branch", |item| {
             let app = app_of(&item.item().unwrap());
             set_label_text(item, &app.branch);
         }));
-        column_view.append_column(&make_col("Remote", |item| {
+        column_view.append_column(&text_column("Remote", |item| {
             let app = app_of(&item.item().unwrap());
             set_label_text(item, &app.remote);
         }));
-        column_view.append_column(&make_col("Status", |item| {
+        column_view.append_column(&text_column("Status", |item| {
             let app = app_of(&item.item().unwrap());
             set_label_text(
                 item,

@@ -21,6 +21,10 @@ pub struct Release {
     /// newer file under this older revision, and the next check offers that
     /// build once more, which is harmless.
     pub revision: String,
+    /// The asset's SHA-256 digest (lowercase hex) as GitHub publishes it,
+    /// checked against the download before anything is installed. `None`
+    /// for assets uploaded before GitHub started recording digests.
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +72,14 @@ fn check_github(
     current_version: &str,
     current_revision: &str,
 ) -> UpdateCheck {
+    if ![owner, repo, tag]
+        .iter()
+        .all(|part| valid_github_name(part))
+    {
+        return UpdateCheck::CheckFailed(
+            "the update information names an invalid GitHub repository or tag".to_string(),
+        );
+    }
     let path = if tag == "latest" {
         "releases/latest".to_string()
     } else {
@@ -75,7 +87,18 @@ fn check_github(
     };
     let url = format!("https://api.github.com/repos/{owner}/{repo}/{path}");
     let output = match Command::new("curl")
-        .args(["-fsSL", "--connect-timeout", "15", "--max-time", "30", &url])
+        .args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "30",
+            &url,
+        ])
         .output()
     {
         Ok(output) if output.status.success() => output,
@@ -108,15 +131,19 @@ fn check_github(
     let Some((asset_name, download_url)) = find_matching_asset(&assets, asset_glob) else {
         return UpdateCheck::CheckFailed(format!("no release asset matches pattern {asset_glob}"));
     };
-    let revision = raw_assets
+    if !download_url.starts_with("https://") {
+        return UpdateCheck::CheckFailed(format!(
+            "refusing a non-HTTPS download URL: {download_url}"
+        ));
+    }
+    let asset = raw_assets
         .iter()
-        .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(asset_name.as_str()))
-        .map(asset_revision)
-        .unwrap_or_default();
+        .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(asset_name.as_str()));
     let release = Release {
         tag: tag_name.to_string(),
         download_url: download_url.clone(),
-        revision,
+        revision: asset.map(asset_revision).unwrap_or_default(),
+        sha256: asset.and_then(asset_sha256),
     };
     if current_version.is_empty() {
         // Happens right after `integrate()`, before any update has ever
@@ -139,6 +166,48 @@ fn check_github(
         // under the same tag.
         UpdateCheck::Available(release)
     }
+}
+
+/// GitHub's `"digest": "sha256:<hex>"` for an asset, as lowercase hex.
+/// Anything else (no digest, another algorithm, malformed hex) is `None`.
+fn asset_sha256(asset: &serde_json::Value) -> Option<String> {
+    let hex = asset.get("digest")?.as_str()?.strip_prefix("sha256:")?;
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
+}
+
+/// A GitHub owner, repository or tag name as it may appear in an API path:
+/// ASCII letters, digits and `-._+`, not `.`/`..`, at most 100 characters.
+/// These come from the AppImage's embedded update information, so they are
+/// checked before being put into a URL.
+fn valid_github_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._+".contains(&b))
+}
+
+/// The protocols a download may use, redirects included. Tests also serve
+/// fixtures over `file://`.
+const DOWNLOAD_PROTOCOLS: &str = if cfg!(test) { "=https,file" } else { "=https" };
+
+/// The SHA-256 of the file at `path`, as lowercase hex.
+fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
+    use sha2::Digest;
+    use std::fmt::Write as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = sha2::Sha256::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(hasher
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        }))
 }
 
 /// `<id>@<updated_at>` for a GitHub release asset: re-uploading an asset
@@ -210,6 +279,10 @@ pub fn apply_update(app: &AppImageApp, release: &Release) -> Result<AppImageApp,
     let status = Command::new("curl")
         .args([
             "-fsSL",
+            "--proto",
+            DOWNLOAD_PROTOCOLS,
+            "--proto-redir",
+            DOWNLOAD_PROTOCOLS,
             "--connect-timeout",
             "15",
             // A stalled (not merely slow) download aborts: under 1 byte/sec
@@ -227,6 +300,16 @@ pub fn apply_update(app: &AppImageApp, release: &Release) -> Result<AppImageApp,
     if !matches!(status, Ok(s) if s.success()) {
         return Err(format!("could not download the update from {download_url}"));
     }
+    if let Some(expected) = &release.sha256 {
+        let actual = sha256_file(&tmp_path)
+            .map_err(|e| format!("could not check the downloaded update: {e}"))?;
+        if &actual != expected {
+            return Err(format!(
+                "the downloaded update does not match its published SHA-256 digest \
+                 (expected {expected}, got {actual}); nothing was installed"
+            ));
+        }
+    }
     #[cfg(unix)]
     std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("could not make the downloaded file executable: {e}"))?;
@@ -243,7 +326,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     const ROLLING_RELEASE: &str = r#"#!/bin/sh
-printf '{"tag_name":"continuous","assets":[{"id":7,"updated_at":"2026-01-01T00:00:00Z","name":"Other.AppImage","browser_download_url":"https://example.com/Other.AppImage"},{"id":222,"updated_at":"2026-12-02T00:00:00Z","name":"App.AppImage","browser_download_url":"https://example.com/new/App.AppImage"}]}'
+printf '{"tag_name":"continuous","assets":[{"id":7,"updated_at":"2026-01-01T00:00:00Z","name":"Other.AppImage","browser_download_url":"https://example.com/Other.AppImage"},{"id":222,"updated_at":"2026-12-02T00:00:00Z","digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","name":"App.AppImage","browser_download_url":"https://example.com/new/App.AppImage"}]}'
 "#;
 
     fn rolling_app(revision: &str) -> AppImageApp {
@@ -267,6 +350,7 @@ printf '{"tag_name":"continuous","assets":[{"id":7,"updated_at":"2026-01-01T00:0
                     release.revision, "222@2026-12-02T00:00:00Z",
                     "the matched asset's revision, not another asset's"
                 );
+                assert_eq!(release.sha256.as_deref(), Some(&*"2".repeat(64)));
             }
             other => panic!("expected Available, got {other:?}"),
         }
@@ -299,6 +383,7 @@ printf '{"tag_name":"continuous","assets":[{"id":7,"updated_at":"2026-01-01T00:0
             tag: tag.into(),
             download_url: download_url.into(),
             revision: format!("1@{tag}"),
+            sha256: None,
         }
     }
 
@@ -440,6 +525,54 @@ printf '{"tag_name":"v1.0.0","assets":[{"name":"App-1.0.0.AppImage","browser_dow
     }
 
     #[test]
+    fn update_information_naming_an_odd_repository_is_refused_before_any_request() {
+        for source in [
+            "github:me/../../orgs:App.AppImage",
+            "github:me/repo@v1?x=1:App.AppImage",
+            "github:me/re po:App.AppImage",
+        ] {
+            let app = AppImageApp {
+                update_source: source.into(),
+                ..Default::default()
+            };
+            assert!(
+                matches!(check_update(&app), UpdateCheck::CheckFailed(_)),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn asset_digests_are_read_only_as_sha256_hex() {
+        let hex = "ab".repeat(32);
+        let asset = |digest: &str| serde_json::json!({ "digest": digest });
+        assert_eq!(
+            asset_sha256(&asset(&format!("sha256:{}", hex.to_uppercase()))),
+            Some(hex.clone())
+        );
+        assert_eq!(asset_sha256(&asset(&format!("sha512:{hex}"))), None);
+        assert_eq!(asset_sha256(&asset("sha256:abc")), None);
+        assert_eq!(asset_sha256(&serde_json::json!({ "digest": null })), None);
+    }
+
+    #[test]
+    #[ignore = "mutates PATH; run with --ignored --test-threads=1"]
+    fn a_non_https_download_url_is_refused() {
+        let _guard = PathGuard::with_fake_curl(
+            "plain-http",
+            r#"#!/bin/sh
+printf '{"tag_name":"v2","assets":[{"name":"App.AppImage","browser_download_url":"http://example.com/App.AppImage"}]}'
+"#,
+        );
+        let app = AppImageApp {
+            update_source: "github:me/repo:App.AppImage".into(),
+            version: "v1".into(),
+            ..Default::default()
+        };
+        assert!(matches!(check_update(&app), UpdateCheck::CheckFailed(_)));
+    }
+
+    #[test]
     fn embedded_source_is_unsupported_for_checking() {
         let app = AppImageApp {
             update_source: "embedded:zsync|https://example.com/App.AppImage.zsync".into(),
@@ -527,6 +660,35 @@ printf '{"tag_name":"v1.0.0","assets":[{"name":"App-1.0.0.AppImage","browser_dow
         assert_eq!(listed.len(), 1, "{listed:?}");
         assert_eq!(listed[0].version, "v3");
         assert_eq!(listed[0].update_source, app.update_source);
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn a_download_that_does_not_match_its_digest_is_not_installed() {
+        let guard = HomeGuard::new("apply-digest");
+        let root = guard.root.clone();
+        let fixture = "#!/bin/sh\nmkdir -p squashfs-root\nprintf '[Desktop Entry]\\nType=Application\\nName=App\\nExec=AppRun\\n' > squashfs-root/app.desktop\n";
+        let original = root.join("downloads/App.AppImage");
+        std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+        std::fs::write(&original, fixture).unwrap();
+        std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let app = appimage::integrate(&original).unwrap();
+        let before = std::fs::read(&app.appimage_path).unwrap();
+
+        let new = root.join("release/App.AppImage");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::write(&new, format!("{fixture}# v2\n")).unwrap();
+        let url = format!("file://{}", new.display());
+
+        let mut wrong = release("v2", &url);
+        wrong.sha256 = Some("0".repeat(64));
+        let error = apply_update(&app, &wrong).unwrap_err();
+        assert!(error.contains("SHA-256"), "{error}");
+        assert_eq!(std::fs::read(&app.appimage_path).unwrap(), before);
+
+        let mut right = release("v2", &url);
+        right.sha256 = Some(sha256_file(&new).unwrap());
+        assert_eq!(apply_update(&app, &right).unwrap().version, "v2");
     }
 
     #[test]

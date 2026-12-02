@@ -3,7 +3,9 @@
 use crate::backend::appimage::{AppImageApp, AppImageAppObject, AppImageStore};
 use crate::backend::appimage_update::{apply_update, check_update, UpdateCheck};
 use crate::backend::appimage_update_source::{parse_update_source, UpdateSource};
-use crate::ui::dialog_util::{cancel_button_row, modal_window};
+use crate::ui::dialog_util::{
+    cancel_button_row, modal_window, run_async, set_label_text, text_column,
+};
 use gio::prelude::*;
 use gtk::glib;
 use gtk::prelude::*;
@@ -56,49 +58,6 @@ fn update_source_label(update_source: &str) -> String {
     }
 }
 
-/// Runs `work` off the GTK main thread and delivers its result to `on_done`
-/// on the main thread. `on_done` always runs exactly once: on a spawn
-/// failure or if the worker thread panics (dropping `tx` without sending),
-/// it gets `Err` instead of being skipped — every caller here disables a
-/// button before calling this and only re-enables it in `on_done`, so a
-/// silently-skipped completion would leave that button disabled forever.
-fn run_async<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-    on_done: impl FnOnce(Result<T, String>) + 'static,
-) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    // `Builder::spawn`, not `thread::spawn`: this runs on a GTK action
-    // callback (Add/Check/Apply/Remove), where a panic from OS
-    // thread-creation refusal would unwind across the C call boundary.
-    if std::thread::Builder::new()
-        .spawn(move || {
-            let _ = tx.send(work());
-        })
-        .is_err()
-    {
-        on_done(Err("could not start a worker thread".to_string()));
-        return;
-    }
-    let mut on_done = Some(on_done);
-    glib::source::timeout_add_local(std::time::Duration::from_millis(50), move || {
-        match rx.try_recv() {
-            Ok(result) => {
-                if let Some(on_done) = on_done.take() {
-                    on_done(Ok(result));
-                }
-                glib::ControlFlow::Break
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                if let Some(on_done) = on_done.take() {
-                    on_done(Err("the worker thread stopped unexpectedly".to_string()));
-                }
-                glib::ControlFlow::Break
-            }
-        }
-    });
-}
-
 fn confirm_remove(parent: Option<&gtk::Window>, name: &str, cb: impl Fn() + 'static) {
     let cb: Rc<dyn Fn()> = Rc::new(cb);
     let (dlg, outer) = modal_window("Remove AppImage?", parent, false, (420, -1), 10);
@@ -146,36 +105,6 @@ pub struct AppImagePage {
     inner: Rc<Inner>,
 }
 
-fn label_cell(item: &gtk::ListItem) {
-    let label = gtk::Label::new(None);
-    label.set_xalign(0.0);
-    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    item.set_child(Some(&label));
-}
-
-fn make_col(title: &str, bind: impl Fn(&gtk::ListItem) + 'static) -> gtk::ColumnViewColumn {
-    let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(move |_, item| {
-        if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
-            label_cell(item);
-        }
-    });
-    factory.connect_bind(move |_, item| {
-        if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
-            bind(item);
-        }
-    });
-    let col = gtk::ColumnViewColumn::new(Some(title), Some(factory));
-    col.set_resizable(true);
-    col
-}
-
-fn set_label_text(item: &gtk::ListItem, text: &str) {
-    if let Some(label) = item.child().and_downcast::<gtk::Label>() {
-        label.set_text(text);
-    }
-}
-
 impl AppImagePage {
     pub fn new(store: AppImageStore) -> Self {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -203,7 +132,8 @@ impl AppImagePage {
                 let dialog = gtk::FileDialog::new();
                 dialog.set_title("Add AppImage");
                 let filter = gtk::FileFilter::new();
-                filter.add_pattern("*.AppImage");
+                // Case-insensitive: `.appimage` names are common too.
+                filter.add_suffix("AppImage");
                 filter.set_name(Some("AppImage files"));
                 let filters = gio::ListStore::new::<gtk::FileFilter>();
                 filters.append(&filter);
@@ -258,11 +188,11 @@ impl AppImagePage {
 
         let selection = gtk::NoSelection::new(Some(store.list()));
         let column_view = gtk::ColumnView::new(Some(selection));
-        column_view.append_column(&make_col("Name", |item| {
+        column_view.append_column(&text_column("Name", |item| {
             let app = app_of(&item.item().unwrap());
             set_label_text(item, &app.name);
         }));
-        column_view.append_column(&make_col("Version", |item| {
+        column_view.append_column(&text_column("Version", |item| {
             let app = app_of(&item.item().unwrap());
             set_label_text(
                 item,
@@ -273,7 +203,7 @@ impl AppImagePage {
                 },
             );
         }));
-        column_view.append_column(&make_col("Update Source", |item| {
+        column_view.append_column(&text_column("Update Source", |item| {
             let app = app_of(&item.item().unwrap());
             set_label_text(item, &update_source_label(&app.update_source));
         }));
