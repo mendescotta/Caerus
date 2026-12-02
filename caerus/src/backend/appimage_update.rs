@@ -393,8 +393,8 @@ pub fn apply_update(
     if !matches!(status, Ok(s) if s.success()) {
         return Err(format!("could not download the update from {download_url}"));
     }
-    progress(UpdateProgress::Verifying);
     if let Some(expected) = &release.sha256 {
+        progress(UpdateProgress::Verifying);
         let actual = sha256_file(&tmp_path)
             .map_err(|e| format!("could not check the downloaded update: {e}"))?;
         if &actual != expected {
@@ -743,6 +743,10 @@ printf '{"tag_name":"v2","assets":[{"name":"App.AppImage","browser_download_url"
             seen.last(),
             Some(&UpdateProgress::Installing),
             "progress ends with the install step"
+        );
+        assert!(
+            !seen.contains(&UpdateProgress::Verifying),
+            "nothing is verified for a release without a digest"
         );
         assert_eq!(updated.version, "v2.0.0");
         assert_eq!(updated.revision, "1@v2.0.0");
