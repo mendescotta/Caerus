@@ -11,6 +11,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 thread_local! { static AUTO_CLOSE_ON_SUCCESS: Cell<bool> = const { Cell::new(false) }; }
+/// Output past the log cap keeps its newest `TAIL_LINES` lines (cut to
+/// `TAIL_LINE_CHARS`), which fit in the `TAIL_RESERVE` bytes set aside.
+const TAIL_LINES: usize = 32;
+const TAIL_LINE_CHARS: usize = 400;
+const TAIL_RESERVE: usize = TAIL_LINES * (TAIL_LINE_CHARS + 1) + 64;
+
 pub fn set_auto_close_on_success(enabled: bool) {
     AUTO_CLOSE_ON_SUCCESS.set(enabled);
 }
@@ -228,6 +234,9 @@ fn set_phase_chip(chip: &gtk::Label, state: ChipState) {
 fn requested_names(commands: &[String]) -> Vec<String> {
     let mut names = std::collections::BTreeSet::new();
     for command in commands {
+        let command = command
+            .split_once(" @EXPECT ")
+            .map_or(command.as_str(), |(cmd, _)| cmd);
         let (verb, rest) = command.split_once(' ').unwrap_or((command, ""));
         // Forced variants target the same packages as their plain verbs.
         let verb = verb.strip_suffix("_FORCE").unwrap_or(verb);
@@ -381,6 +390,10 @@ fn run_inner(
     actions.append(&close);
     outer.append(&actions);
     let log_text = Rc::new(RefCell::new(String::new()));
+    // Once `log_text` is full, the newest lines are still kept (see TAIL_*).
+    let tail: Rc<RefCell<std::collections::VecDeque<String>>> = Rc::default();
+    let omitted = Rc::new(Cell::new(0usize));
+    let text_for_tail = text.clone();
     {
         let log = log_text.clone();
         copy.connect_clicked(move |b| b.clipboard().set_text(&log.borrow()));
@@ -507,6 +520,8 @@ fn run_inner(
     };
     let log_id = {
         let log = log_text.clone();
+        let tail = tail.clone();
+        let omitted = omitted.clone();
         let text = text;
         let apply_event = apply_event.clone();
         session.connect_log(Box::new(move |line| {
@@ -525,12 +540,21 @@ fn run_inner(
             }
             let raw = line.strip_prefix("LOG ").unwrap_or(line);
             let mut log = log.borrow_mut();
-            if log.len() + raw.len() < crate::backend::history::MAX_TRANSACTION_LOG {
+            // Leave room for the tail kept below, so a failure reported last
+            // is never the part that was dropped.
+            if log.len() + raw.len() < crate::backend::history::MAX_TRANSACTION_LOG - TAIL_RESERVE {
                 log.push_str(raw);
                 log.push('\n');
                 let buffer = text.buffer();
                 let mut end = buffer.end_iter();
                 buffer.insert(&mut end, &format!("{raw}\n"));
+            } else {
+                let mut tail = tail.borrow_mut();
+                if tail.len() == TAIL_LINES {
+                    tail.pop_front();
+                }
+                tail.push_back(raw.chars().take(TAIL_LINE_CHARS).collect());
+                omitted.set(omitted.get() + 1);
             }
         }))
     };
@@ -622,6 +646,17 @@ fn run_inner(
             close.grab_focus();
             if !success {
                 toggle_output.set_active(true);
+            }
+            if omitted.get() > 0 {
+                let mut shown = format!("[... {} lines omitted ...]\n", omitted.get());
+                for line in tail.borrow().iter() {
+                    shown.push_str(line);
+                    shown.push('\n');
+                }
+                log_text.borrow_mut().push_str(&shown);
+                let buffer = text_for_tail.buffer();
+                let mut end = buffer.end_iter();
+                buffer.insert(&mut end, &shown);
             }
             if changes.is_some() {
                 crate::backend::history::record_detailed(
@@ -819,6 +854,14 @@ done
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reviewed_plan_is_not_a_package_row() {
+        assert_eq!(
+            requested_names(&["INSTALL a @EXPECT a-1_1:install".into()]),
+            ["a"]
+        );
+    }
+
     #[test]
     fn partial_failure_preserves_completed_and_unprocessed_states() {
         assert_eq!(ResultState::Completed.finish(false), ResultState::Completed);

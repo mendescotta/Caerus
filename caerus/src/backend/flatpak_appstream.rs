@@ -46,6 +46,9 @@ pub fn appstream_dir(installation: &Path, remote: &str, arch: &str) -> PathBuf {
 /// Reads `dir/appstream.xml`, reusing the last parse while the file is
 /// unchanged (a catalogue reload after every install would otherwise
 /// re-parse tens of megabytes).
+/// Upper bound on one remote's `appstream.xml`; the worker reads it whole.
+const MAX_CATALOGUE_BYTES: u64 = 256 * 1024 * 1024;
+
 pub fn load(dir: &Path) -> Result<Arc<Catalogue>, String> {
     static CACHE: Mutex<Vec<(PathBuf, SystemTime, Arc<Catalogue>)>> = Mutex::new(Vec::new());
     // `active` is a symlink to the deployed commit, and the deployed file's
@@ -64,9 +67,34 @@ pub fn load(dir: &Path) -> Result<Arc<Catalogue>, String> {
             return Ok(catalogue.clone());
         }
     }
+    let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+    if size > MAX_CATALOGUE_BYTES {
+        return Err(format!(
+            "{} is {size} bytes, over the {MAX_CATALOGUE_BYTES} byte limit",
+            path.display()
+        ));
+    }
     let xml =
         std::fs::read(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    let catalogue = Arc::new(parse(&xml, dir));
+    let (parsed, error) = parse_checked(&xml, dir);
+    if let Some(error) = error {
+        // Keep the last good catalogue of this remote rather than publish a
+        // truncated one as if it were complete.
+        let last_good = CACHE.lock().ok().and_then(|cache| {
+            cache
+                .iter()
+                .find(|(cached, _, _)| {
+                    cached.parent().and_then(Path::parent) == path.parent().and_then(Path::parent)
+                })
+                .map(|(_, _, catalogue)| catalogue.clone())
+        });
+        eprintln!(
+            "caerus: AppStream data at {} is damaged: {error}",
+            path.display()
+        );
+        return last_good.ok_or_else(|| format!("{} is damaged: {error}", path.display()));
+    }
+    let catalogue = Arc::new(parsed);
     if let Ok(mut cache) = CACHE.lock() {
         // One entry per remote: drop the commit this one replaced.
         cache.retain(|(cached, _, _)| {
@@ -135,12 +163,18 @@ fn attr(tag: &BytesStart, name: &[u8]) -> Option<String> {
     tag.attributes()
         .flatten()
         .find(|a| a.key.as_ref() == name)
-        .and_then(|a| a.unescape_value().ok())
+        .and_then(|a| a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok())
         .map(std::borrow::Cow::into_owned)
 }
 
 /// Parses an `appstream.xml`. `dir` is where its cached icons live.
+#[cfg(test)]
 pub fn parse(xml: &[u8], dir: &Path) -> Catalogue {
+    parse_checked(xml, dir).0
+}
+
+/// Like [`parse`], also reporting the XML error that cut the parse short.
+pub fn parse_checked(xml: &[u8], dir: &Path) -> (Catalogue, Option<String>) {
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().trim_text(false);
     let mut catalogue = Catalogue::new();
@@ -154,7 +188,15 @@ pub fn parse(xml: &[u8], dir: &Path) -> Catalogue {
     // Text inside an element carrying xml:lang (a translation) is skipped.
     let mut translated_depth: Option<usize> = None;
     // A damaged file still yields every component before the damage.
-    while let Ok(event) = reader.read_event_into(&mut buf) {
+    let mut error = None;
+    loop {
+        let event = match reader.read_event_into(&mut buf) {
+            Ok(event) => event,
+            Err(e) => {
+                error = Some(format!("{e} at byte {}", reader.error_position()));
+                break;
+            }
+        };
         match event {
             Event::Start(tag) => {
                 let name = tag.name().as_ref().to_vec();
@@ -230,9 +272,30 @@ pub fn parse(xml: &[u8], dir: &Path) -> Catalogue {
             Event::Text(t) if text_kind != Text::None && translated_depth.is_none() => {
                 // An entity XML doesn't define (`&nbsp;`) keeps the raw
                 // text rather than losing the whole chunk.
-                match t.unescape() {
+                match t.decode() {
                     Ok(t) => text.push_str(&t),
                     Err(_) => text.push_str(&String::from_utf8_lossy(&t)),
+                }
+            }
+            // quick-xml 0.41 reports `&amp;` and `&#38;` as their own events.
+            Event::GeneralRef(r) if text_kind != Text::None && translated_depth.is_none() => {
+                if let Ok(Some(c)) = r.resolve_char_ref() {
+                    text.push(c);
+                } else {
+                    let name = r.decode().unwrap_or_default();
+                    match name.as_ref() {
+                        "amp" => text.push('&'),
+                        "lt" => text.push('<'),
+                        "gt" => text.push('>'),
+                        "quot" => text.push('"'),
+                        "apos" => text.push('\''),
+                        // An entity XML doesn't define keeps its raw text.
+                        other => {
+                            text.push('&');
+                            text.push_str(other);
+                            text.push(';');
+                        }
+                    }
                 }
             }
             Event::CData(t) if text_kind != Text::None && translated_depth.is_none() => {
@@ -283,12 +346,21 @@ pub fn parse(xml: &[u8], dir: &Path) -> Catalogue {
                 }
                 text_kind = Text::None;
             }
-            Event::Eof => break,
+            Event::Eof => {
+                // quick-xml reports a plain EOF even inside open elements.
+                if !stack.is_empty() {
+                    error = Some(format!(
+                        "the file ends inside {} open element(s)",
+                        stack.len()
+                    ));
+                }
+                break;
+            }
             _ => {}
         }
         buf.clear();
     }
-    catalogue
+    (catalogue, error)
 }
 
 fn finish(mut c: Component, dir: &Path, catalogue: &mut Catalogue) {
@@ -477,6 +549,16 @@ mod tests {
         let cut = &SAMPLE[..SAMPLE.find("<id>org.example.Bare").unwrap() + 4];
         let catalogue = parse(cut.as_bytes(), Path::new("/nonexistent"));
         assert!(catalogue.contains_key("org.example.Paint"));
+        // A cut inside a tag is reported rather than treated as complete.
+        let cut = &SAMPLE[..SAMPLE.find("<id>org.example.Bare").unwrap() + 2];
+        let (_, error) = parse_checked(cut.as_bytes(), Path::new("/nonexistent"));
+        assert!(error.is_some());
+        // A clean EOF inside open elements is an error too.
+        let (_, error) = parse_checked(
+            b"<components><component><id>a</id></component><component><id>b",
+            Path::new("/nonexistent"),
+        );
+        assert!(error.is_some());
     }
 
     /// Reads this machine's real Flathub AppStream data, if it has any.

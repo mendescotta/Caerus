@@ -66,6 +66,38 @@ symbolic_icon_paths() {
     done
 }
 
+# Shared icon names may belong to another theme or package. Record the ones
+# this script created, and only ever replace or remove those.
+ICON_MANIFEST="$DATADIR/caerus/installed-icons"
+
+icon_owned() {
+    [ -f "$ICON_MANIFEST" ] && grep -qxF "$1" "$ICON_MANIFEST"
+}
+
+# True when $1 (relative icon path) may be written: absent, ours, or an
+# unchanged copy from an install that predates the manifest.
+icon_writable() {
+    dest="$DATADIR/icons/$1"
+    { [ ! -e "$dest" ] && [ ! -L "$dest" ]; } || icon_owned "$1" || legacy_icon_is_ours "$1"
+}
+
+record_icon() {
+    mkdir -p "$(dirname "$ICON_MANIFEST")"
+    icon_owned "$1" || echo "$1" >> "$ICON_MANIFEST"
+}
+
+# An install from before the manifest existed: ours only if it is still
+# byte-identical to the shipped file, or a link into this tree.
+legacy_icon_is_ours() {
+    dest="$DATADIR/icons/$1"
+    src="$SRC_DIR/caerus/data/icons/$1"
+    if [ -L "$dest" ]; then
+        [ "$(readlink "$dest")" = "$src" ]
+    else
+        [ -f "$dest" ] && cmp -s "$dest" "$src"
+    fi
+}
+
 refresh_desktop_caches() {
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
         gtk-update-icon-cache -f -t "$DATADIR/icons/hicolor" >/dev/null 2>&1 || true
@@ -88,8 +120,14 @@ if [ "$MODE" = uninstall ]; then
         rm -fv "$DESKTOP_FILE" "$APP_ICON"
     fi
     symbolic_icon_paths | while read -r rel; do
-        rm -fv "$DATADIR/icons/$rel"
+        if icon_owned "$rel" || { [ ! -f "$ICON_MANIFEST" ] && legacy_icon_is_ours "$rel"; }; then
+            rm -fv "$DATADIR/icons/$rel"
+        else
+            echo "Leaving $DATADIR/icons/$rel: not installed by Caerus."
+        fi
     done
+    rm -f "$ICON_MANIFEST"
+    rmdir "$(dirname "$ICON_MANIFEST")" 2>/dev/null || true
     refresh_desktop_caches
     echo "Uninstalled ($SCOPE)."
     exit 0
@@ -112,7 +150,12 @@ if [ "$SCOPE" = system ]; then
     install -Dm644 "$SRC_DIR/caerus/data/icons/hicolor/scalable/apps/org.voidlinux.caerus.svg" \
         "$APP_ICON"
     symbolic_icon_paths | while read -r rel; do
-        install -Dm644 "$SRC_DIR/caerus/data/icons/$rel" "$DATADIR/icons/$rel"
+        if icon_writable "$rel"; then
+            install -Dm644 "$SRC_DIR/caerus/data/icons/$rel" "$DATADIR/icons/$rel"
+            record_icon "$rel"
+        else
+            echo "Keeping existing $DATADIR/icons/$rel (not installed by Caerus)."
+        fi
     done
 
     refresh_desktop_caches
@@ -141,14 +184,20 @@ else
     # env as that executable so percent signs in the checkout path also work.
     while IFS= read -r line; do
         case "$line" in
-            Exec=caerus) printf 'Exec=env -- "%s"\n' "$exec_bin" ;;
+            # CAERUS_DEV lets a build-tree binary find its sibling helper.
+            Exec=caerus) printf 'Exec=env -- CAERUS_DEV=1 "%s"\n' "$exec_bin" ;;
             *) printf '%s\n' "$line" ;;
         esac
     done < "$SRC_DIR/caerus/data/org.voidlinux.caerus.desktop" > "$DESKTOP_FILE"
     ln -sf "$SRC_DIR/caerus/data/icons/hicolor/scalable/apps/org.voidlinux.caerus.svg" "$APP_ICON"
     symbolic_icon_paths | while read -r rel; do
-        mkdir -p "$DATADIR/icons/$(dirname "$rel")"
-        ln -sf "$SRC_DIR/caerus/data/icons/$rel" "$DATADIR/icons/$rel"
+        if icon_writable "$rel"; then
+            mkdir -p "$DATADIR/icons/$(dirname "$rel")"
+            ln -sf "$SRC_DIR/caerus/data/icons/$rel" "$DATADIR/icons/$rel"
+            record_icon "$rel"
+        else
+            echo "Keeping existing $DATADIR/icons/$rel (not installed by Caerus)."
+        fi
     done
 
     refresh_desktop_caches

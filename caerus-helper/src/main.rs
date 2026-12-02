@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
+mod apk_guard;
 #[path = "../../shared/flatpak_args.rs"]
 mod flatpak_args;
 #[path = "../../shared/proc_ids.rs"]
 mod proc_ids;
 #[path = "../../shared/progress.rs"]
 mod progress;
+mod reviewed;
 
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -16,6 +18,32 @@ fn assert_root() {
     if !matches!(proc_ids::uids(), Some((0, _))) {
         eprintln!("caerus-helper: must run as root");
         std::process::exit(1);
+    }
+}
+
+/// Longest line relayed; longer ones are cut so one line cannot exhaust memory.
+const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// Calls `f` for every line of `reader` until EOF or `f` returns `false`.
+/// Invalid UTF-8 is replaced rather than ending the stream, so a child's
+/// final diagnostic is never lost behind one undecodable line.
+fn for_each_line_lossy(reader: impl Read, mut f: impl FnMut(String) -> bool) {
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let mut limited = (&mut reader).take(MAX_LINE_BYTES as u64);
+        match limited.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        // An over-long line continues as the next chunk, which is acceptable.
+        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+            buf.pop();
+        }
+        if !f(String::from_utf8_lossy(&buf).into_owned()) {
+            return;
+        }
     }
 }
 
@@ -44,23 +72,16 @@ fn run_command(argv: &[&str]) -> Option<i32> {
         return None;
     };
 
-    let (tx, rx) = mpsc::channel::<String>();
+    // Bounded: a chatty child waits for the relay instead of growing memory.
+    let (tx, rx) = mpsc::sync_channel::<String>(4096);
 
     let tx_out = tx.clone();
     let out_handle = thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if tx_out.send(line).is_err() {
-                break;
-            }
-        }
+        for_each_line_lossy(stdout, |line| tx_out.send(line).is_ok());
     });
     let tx_err = tx;
     let err_handle = thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if tx_err.send(line).is_err() {
-                break;
-            }
-        }
+        for_each_line_lossy(stderr, |line| tx_err.send(line).is_ok());
     });
 
     for line in rx {
@@ -77,10 +98,68 @@ fn run_command(argv: &[&str]) -> Option<i32> {
     child.wait().map_or(None, |status| status.code())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Backend {
+    Xbps,
+    Apk,
+    /// Neither package manager could be identified: nothing is run.
+    Unknown,
+}
+
+impl Backend {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Xbps => "xbps",
+            Self::Apk => "apk",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Identifies the package manager from os-release, falling back to which
+/// tool is installed when the file is missing or names neither family.
+fn detect_backend(release: Option<&str>, has_tool: impl Fn(&str) -> bool) -> Backend {
+    if let Some(release) = release {
+        if is_apk_os(release) {
+            return Backend::Apk;
+        }
+        if is_void_os(release) {
+            return Backend::Xbps;
+        }
+    }
+    match (has_tool("xbps-install"), has_tool("apk")) {
+        (true, false) => Backend::Xbps,
+        (false, true) => Backend::Apk,
+        _ => Backend::Unknown,
+    }
+}
+
+/// Void and its derivatives (`ID_LIKE`).
+fn is_void_os(release: &str) -> bool {
+    release.lines().any(|line| {
+        let value = |key: &str| line.strip_prefix(key).map(|v| v.trim_matches(['"', '\'']));
+        let void = |id: &str| id == "void" || id == "voidlinux";
+        value("ID=").is_some_and(void)
+            || value("ID_LIKE=").is_some_and(|ids| ids.split_whitespace().any(void))
+    })
+}
+
+/// Resolved once per process: every request, and the READY handshake the
+/// GUI checks, must agree on one backend.
+fn backend() -> Backend {
+    static BACKEND: std::sync::OnceLock<Backend> = std::sync::OnceLock::new();
+    *BACKEND.get_or_init(|| {
+        let release = std::fs::read_to_string("/etc/os-release").ok();
+        detect_backend(release.as_deref(), |tool| {
+            ["/usr/bin", "/usr/sbin", "/bin", "/sbin"]
+                .iter()
+                .any(|dir| std::path::Path::new(dir).join(tool).is_file())
+        })
+    })
+}
+
 fn uses_apk() -> bool {
-    std::fs::read_to_string("/etc/os-release")
-        .ok()
-        .is_some_and(|release| is_apk_os(&release))
+    backend() == Backend::Apk
 }
 
 /// Chimera, Alpine and their derivatives (`ID_LIKE`, e.g. postmarketOS).
@@ -185,6 +264,58 @@ fn run_pkg_command(verb: &str, pkgs: &[String], err_msg: &str) {
     respond_ok_or(code == Some(0), err_msg);
 }
 
+/// A reviewed plan travels on the command line after this marker:
+/// `INSTALL foo @EXPECT foo-1.0_1:install,bar-2_1:install`.
+const EXPECT_MARK: &str = " @EXPECT ";
+
+/// Plan actions the GUI's preview and `xbps-* -n` both report.
+const REVIEWED_ACTIONS: &[&str] = &[
+    "install",
+    "update",
+    "reinstall",
+    "remove",
+    "configure",
+    "hold",
+    "download",
+];
+
+fn split_expect(line: &str) -> (&str, Option<&str>) {
+    match line.split_once(EXPECT_MARK) {
+        Some((command, expected)) => (command, Some(expected)),
+        None => (line, None),
+    }
+}
+
+/// Sorted `pkgver:action` entries of an `xbps-install -n` / `xbps-remove -n`
+/// listing (`pkgver action arch repository installed-size download-size`).
+/// `None` if any non-blank row is not a recognized transaction row, so an
+/// unknown action can never be silently dropped from the comparison.
+fn plan_entries(output: &str) -> Option<Vec<String>> {
+    let mut entries = Vec::new();
+    for line in output.lines().filter(|l| !l.trim().is_empty()) {
+        let mut fields = line.split_whitespace();
+        let (pkgver, action) = (fields.next()?, fields.next()?);
+        if !REVIEWED_ACTIONS.contains(&action) {
+            return None;
+        }
+        entries.push(format!("{pkgver}:{action}"));
+    }
+    entries.sort();
+    entries.dedup();
+    Some(entries)
+}
+
+fn same_plan(expected: &str, actual_output: &str) -> bool {
+    let mut expected: Vec<String> = expected
+        .split(',')
+        .filter(|e| !e.is_empty())
+        .map(str::to_owned)
+        .collect();
+    expected.sort();
+    expected.dedup();
+    plan_entries(actual_output).is_some_and(|actual| expected == actual)
+}
+
 fn respond_ok_or(success: bool, err_msg: &str) {
     reply(&progress::Event::Finished(success).encode());
     if success {
@@ -222,6 +353,107 @@ fn repo_dir_lock(dir: &str) -> Result<std::fs::File, String> {
 
 use flatpak_args::valid_repo_url;
 
+/// Makes each staged temporary name unique within the process.
+static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A complete replacement for one file, written beside it but not yet visible.
+struct Staged {
+    tmp: std::path::PathBuf,
+    dest: std::path::PathBuf,
+    /// Publish only if `dest` does not exist (a new vendor override).
+    create_new: bool,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        // Already renamed or linked into place this is a harmless no-op error.
+        let _ = std::fs::remove_file(&self.tmp);
+    }
+}
+
+/// Writes `contents` to a hidden temporary file in `dest`'s directory,
+/// copying the mode and owner of the file it will replace (0644 for a new
+/// one) and flushing it to disk. A symlinked `dest` is replaced at its target.
+fn stage(dest: &std::path::Path, contents: &str, create_new: bool) -> Result<Staged, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let fail = |e: io::Error| format!("{}: {e}", dest.display());
+    let dest = if create_new {
+        dest.to_path_buf()
+    } else {
+        std::fs::canonicalize(dest).map_err(fail)?
+    };
+    let dir = dest
+        .parent()
+        .ok_or_else(|| format!("{}: no parent", dest.display()))?;
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("conf");
+    let n = STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.caerus-{}-{n}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&tmp)
+        .map_err(fail)?;
+    let staged = Staged {
+        tmp,
+        dest: dest.clone(),
+        create_new,
+    };
+    if !create_new {
+        let meta = std::fs::metadata(&dest).map_err(fail)?;
+        file.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o7777))
+            .map_err(fail)?;
+        std::os::unix::fs::fchown(&file, Some(meta.uid()), Some(meta.gid())).map_err(fail)?;
+    }
+    file.write_all(contents.as_bytes()).map_err(fail)?;
+    file.sync_all().map_err(fail)?;
+    Ok(staged)
+}
+
+/// Publishes every staged file, then syncs the directories. If one fails, the
+/// error names which destinations were already replaced.
+fn commit_all(staged: Vec<Staged>) -> Result<(), String> {
+    let mut done: Vec<String> = Vec::new();
+    for item in &staged {
+        let result = if item.create_new {
+            // Fails if the path appeared since staging: a local override wins.
+            std::fs::hard_link(&item.tmp, &item.dest)
+        } else {
+            std::fs::rename(&item.tmp, &item.dest)
+        };
+        match result {
+            Ok(()) => done.push(item.dest.display().to_string()),
+            Err(e) => {
+                let committed = if done.is_empty() {
+                    "no file was changed".to_string()
+                } else {
+                    format!("already changed: {}", done.join(", "))
+                };
+                return Err(format!("{}: {e} ({committed})", item.dest.display()));
+            }
+        }
+    }
+    let dirs: std::collections::BTreeSet<_> = staged
+        .iter()
+        .filter_map(|s| s.dest.parent().map(std::path::Path::to_path_buf))
+        .collect();
+    for dir in dirs {
+        // Publication has already happened: say so, and which files changed.
+        std::fs::File::open(&dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| {
+                format!(
+                    "{}: {e} (the changes were published but could not be flushed to disk; \
+                     already changed: {})",
+                    dir.display(),
+                    done.join(", ")
+                )
+            })?;
+    }
+    Ok(())
+}
+
 fn add_repo(url: &str) -> Result<(), String> {
     if has_control_char(url) {
         return Err("refusing to add a repository URL with control characters".to_string());
@@ -230,24 +462,26 @@ fn add_repo(url: &str) -> Result<(), String> {
         return Err("repository must be an http(s)/ftp/file URL or an absolute path".to_string());
     }
     let _repo_lock = repo_dir_lock(ETC_XBPS_D)?;
-    let mut file = open_locked(std::path::Path::new(MANAGED_REPO_CONF))?;
-    let mut existing = String::new();
-    file.read_to_string(&mut existing)
-        .map_err(|e| e.to_string())?;
+    add_repo_to(url, std::path::Path::new(MANAGED_REPO_CONF))
+}
+
+fn add_repo_to(url: &str, conf: &std::path::Path) -> Result<(), String> {
+    let existing = match std::fs::read_to_string(conf) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", conf.display())),
+    };
     let line = format!("repository={url}");
-    if existing.lines().any(|l| l == line) {
+    let mut updated = existing.clone().unwrap_or_default();
+    if updated.lines().any(|l| l == line) {
         return Ok(());
     }
-    let mut updated = existing;
     if !updated.is_empty() && !updated.ends_with('\n') {
         updated.push('\n');
     }
     updated.push_str(&line);
     updated.push('\n');
-    file.set_len(0).map_err(|e| e.to_string())?;
-    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-    file.write_all(updated.as_bytes())
-        .map_err(|e| e.to_string())
+    commit_all(vec![stage(conf, &updated, existing.is_none())?])
 }
 
 fn conf_paths(dir: &str) -> Result<Vec<std::path::PathBuf>, String> {
@@ -266,50 +500,6 @@ fn conf_paths(dir: &str) -> Result<Vec<std::path::PathBuf>, String> {
     }
     paths.sort();
     Ok(paths)
-}
-
-fn open_locked_existing(path: &std::path::Path) -> Option<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .ok()?;
-    file.lock().is_ok().then_some(file)
-}
-
-fn rewrite_conf(
-    path: &std::path::Path,
-    map: impl Fn(&str) -> Option<String>,
-) -> Result<bool, String> {
-    use std::fmt::Write as _;
-    let Some(mut file) = open_locked_existing(path) else {
-        return Ok(false);
-    };
-    let mut existing = String::new();
-    file.read_to_string(&mut existing)
-        .map_err(|e| e.to_string())?;
-    let mut hit = false;
-    let mut updated = String::new();
-    for l in existing.lines() {
-        match map(l) {
-            Some(replacement) => {
-                hit = true;
-                if !replacement.is_empty() {
-                    let _ = writeln!(updated, "{replacement}");
-                }
-            }
-            None => {
-                let _ = writeln!(updated, "{l}");
-            }
-        }
-    }
-    if hit {
-        file.set_len(0).map_err(|e| e.to_string())?;
-        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-        file.write_all(updated.as_bytes())
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(hit)
 }
 
 fn repo_line_state(line: &str, url: &str) -> Option<bool> {
@@ -358,80 +548,36 @@ fn toggle_repo_in_dirs(
     vendor_dir: &str,
 ) -> Result<(), String> {
     let _repo_lock = repo_dir_lock(etc_dir)?;
+    // Stage every affected file first so a failure leaves all of them intact.
+    let mut staged = Vec::new();
+    // Two names can resolve to one file (a symlink): stage it once.
+    let mut seen = std::collections::HashSet::new();
     for path in conf_paths(etc_dir)? {
         let contents =
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if !rewrite_repo_lines(&contents, url, enable).1 {
-            continue;
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        file.lock()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut contents = String::new();
-        file.read_to_string(&mut contents)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
         let (updated, hit) = rewrite_repo_lines(&contents, url, enable);
-        if hit {
-            file.set_len(0).map_err(|e| e.to_string())?;
-            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-            file.write_all(updated.as_bytes())
-                .map_err(|e| e.to_string())?;
+        if hit && seen.insert(std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
+            staged.push(stage(&path, &updated, false)?);
         }
     }
-    if enable {
-        return Ok(());
-    }
-
-    for path in conf_paths(vendor_dir)? {
-        let contents =
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let (copy, hit) = rewrite_repo_lines(&contents, url, false);
-        if !hit {
-            continue;
-        }
-        let Some(name) = path.file_name() else {
-            continue;
-        };
-        let target = std::path::Path::new(etc_dir).join(name);
-        // An /etc file shadows its vendor counterpart even when it contains no
-        // matching repository. Never truncate or replace that user override.
-        if target.exists() {
-            continue;
-        }
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-        {
-            Ok(mut file) => {
-                file.lock()
-                    .map_err(|e| format!("{}: {e}", target.display()))?;
-                file.write_all(copy.as_bytes()).map_err(|e| e.to_string())?;
+    if !enable {
+        for path in conf_paths(vendor_dir)? {
+            let contents =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let (copy, hit) = rewrite_repo_lines(&contents, url, false);
+            let Some(name) = path.file_name().filter(|_| hit) else {
+                continue;
+            };
+            let target = std::path::Path::new(etc_dir).join(name);
+            // An /etc file shadows its vendor counterpart even when it
+            // contains no matching repository: never replace that override.
+            if target.exists() {
+                continue;
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                // The path appeared after the shadow check. Treat it as a local
-                // override and only rewrite matching repository lines there.
-                let mut file = open_locked_existing(&target)
-                    .ok_or_else(|| format!("{}: override could not be opened", target.display()))?;
-                let mut contents = String::new();
-                file.read_to_string(&mut contents)
-                    .map_err(|e| format!("{}: {e}", target.display()))?;
-                let (updated, hit) = rewrite_repo_lines(&contents, url, false);
-                if hit {
-                    file.set_len(0).map_err(|e| e.to_string())?;
-                    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-                    file.write_all(updated.as_bytes())
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-            Err(error) => return Err(format!("{}: {error}", target.display())),
+            staged.push(stage(&target, &copy, true)?);
         }
     }
-    Ok(())
+    commit_all(staged)
 }
 
 fn remove_repo(url: &str) -> Result<(), String> {
@@ -442,13 +588,28 @@ fn remove_repo(url: &str) -> Result<(), String> {
 }
 
 fn remove_repo_in_dir(url: &str, etc_dir: &str) -> Result<(), String> {
+    use std::fmt::Write as _;
     let _repo_lock = repo_dir_lock(etc_dir)?;
+    let mut staged = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for path in conf_paths(etc_dir)? {
-        rewrite_conf(&path, |line| {
-            repo_line_state(line, url).map(|_| String::new())
-        })?;
+        // An unreadable file may still define the repository: fail, don't skip.
+        let contents =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut updated = String::new();
+        let mut hit = false;
+        for line in contents.lines() {
+            if repo_line_state(line, url).is_some() {
+                hit = true;
+            } else {
+                let _ = writeln!(updated, "{line}");
+            }
+        }
+        if hit && seen.insert(std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
+            staged.push(stage(&path, &updated, false)?);
+        }
     }
-    Ok(())
+    commit_all(staged)
 }
 
 const PKG_VERBS: &[(&str, &str)] = &[
@@ -472,11 +633,6 @@ const PKG_VERBS: &[(&str, &str)] = &[
 
 const FIXED_VERBS: &[(&str, &[&str], &str)] = &[
     ("SYNC", &["xbps-install", "-S"], "sync failed"),
-    (
-        "ORPHANS",
-        &["xbps-remove", "-y", "-o"],
-        "orphan removal failed",
-    ),
     ("CLEANCACHE", &["xbps-remove", "-O"], "cache cleanup failed"),
     (
         "RECONFIGURE_ALL",
@@ -676,6 +832,10 @@ fn handle_repo(verb: &str, url: &str) -> bool {
 }
 
 fn handle_line(line: &str) {
+    if backend() == Backend::Unknown {
+        reply("ERROR could not identify the system's package manager; nothing was run");
+        return;
+    }
     if line == "UPGRADE" {
         handle_upgrade();
         return;
@@ -736,7 +896,9 @@ fn handle_line(line: &str) {
 fn main() {
     assert_root();
 
-    reply("READY");
+    // The GUI compares this with the backend it was built for before it
+    // sends any command.
+    reply(&format!("READY backend={} reviewed=1", backend().name()));
 
     let stdin = io::stdin();
     for line in stdin.lock().lines() {
@@ -747,11 +909,12 @@ fn main() {
             reply("OK");
             break;
         }
-        let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
         if has_control_char(line) {
             reply("ERROR command contains control characters");
             continue;
         }
+        let (line, expected) = split_expect(line);
+        let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
         let event = progress::Event::Command {
             verb: verb.into(),
             names: split_pkgnames(rest),
@@ -759,6 +922,15 @@ fn main() {
         .encode();
         debug_assert!(progress::Event::parse(&event).is_some());
         reply(&event);
+        if let Some(expected) = expected {
+            respond_result(reviewed::run(
+                backend(),
+                verb,
+                &split_pkgnames(rest),
+                expected,
+            ));
+            continue;
+        }
         handle_line(line);
     }
 }
@@ -767,10 +939,10 @@ fn main() {
 mod tests {
     use super::*;
 
-    struct RepoFixture(std::path::PathBuf);
+    pub(super) struct RepoFixture(std::path::PathBuf);
 
     impl RepoFixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
                 "caerus-helper-repos-{}-{}",
                 std::process::id(),
@@ -783,7 +955,7 @@ mod tests {
             Self(path)
         }
 
-        fn etc(&self) -> std::path::PathBuf {
+        pub(super) fn etc(&self) -> std::path::PathBuf {
             self.0.join("etc")
         }
 
@@ -796,6 +968,66 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn adding_a_repository_with_a_dangling_configuration_link_fails() {
+        let fixture = RepoFixture::new();
+        let conf = fixture.etc().join("90-caerus.conf");
+        std::os::unix::fs::symlink("missing.conf", &conf).unwrap();
+        assert!(add_repo_to("https://example.org/repo", &conf).is_err());
+    }
+
+    #[test]
+    fn edits_replace_atomically_keep_the_mode_and_leave_no_temporary_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = RepoFixture::new();
+        let url = "https://repo.example/current";
+        let conf = fixture.etc().join("10-main.conf");
+        std::fs::write(&conf, format!("repository={url}\nkeep=yes\n")).expect("write");
+        std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let etc = fixture.etc();
+        remove_repo_in_dir(url, etc.to_str().expect("utf-8")).expect("remove");
+        assert_eq!(std::fs::read_to_string(&conf).expect("read"), "keep=yes\n");
+        assert_eq!(
+            std::fs::metadata(&conf).expect("meta").permissions().mode() & 0o777,
+            0o600
+        );
+        let stray: Vec<_> = std::fs::read_dir(&etc)
+            .expect("list")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(stray.is_empty());
+    }
+
+    #[test]
+    fn two_names_for_one_file_are_edited_once() {
+        let fixture = RepoFixture::new();
+        let url = "https://repo.example/current";
+        let main = fixture.etc().join("20-main.conf");
+        std::fs::write(&main, format!("repository={url}\nkeep=yes\n")).expect("write");
+        std::os::unix::fs::symlink(&main, fixture.etc().join("10-alias.conf")).expect("link");
+        let etc = fixture.etc();
+        remove_repo_in_dir(url, etc.to_str().expect("utf-8")).expect("remove through alias");
+        assert_eq!(std::fs::read_to_string(&main).expect("read"), "keep=yes\n");
+    }
+
+    #[test]
+    fn removing_a_repository_fails_when_a_config_file_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = RepoFixture::new();
+        let url = "https://repo.example/current";
+        let conf = fixture.etc().join("10-main.conf");
+        std::fs::write(&conf, format!("repository={url}\n")).expect("write");
+        std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        // Root ignores the mode; the property only holds for an ordinary user.
+        if std::fs::read_to_string(&conf).is_ok() {
+            return;
+        }
+        let etc = fixture.etc();
+        let err = remove_repo_in_dir(url, etc.to_str().expect("utf-8")).expect_err("must fail");
+        assert!(err.contains("10-main.conf"), "{err}");
     }
 
     #[test]
@@ -1079,6 +1311,90 @@ mod tests {
             flatpak_argv("FLATPAK_REMOTE_ADD", "flathub javascript:alert(1)"),
             Some(Err("invalid repository URL"))
         );
+    }
+
+    #[test]
+    fn line_reader_survives_invalid_utf8_and_keeps_the_last_line() {
+        let data: &[u8] = b"first\n\xff\xfe bad\nlast without newline";
+        let mut lines = Vec::new();
+        for_each_line_lossy(data, |l| {
+            lines.push(l);
+            true
+        });
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "first");
+        assert!(lines[1].contains('\u{fffd}') && lines[1].ends_with("bad"));
+        assert_eq!(lines[2], "last without newline");
+    }
+
+    #[test]
+    fn backend_is_identified_once_and_unknown_is_not_xbps() {
+        let none = |_: &str| false;
+        assert_eq!(detect_backend(Some("ID=void\n"), none), Backend::Xbps);
+        assert_eq!(
+            detect_backend(Some("ID=derivative\nID_LIKE=\"void\"\n"), none),
+            Backend::Xbps
+        );
+        assert_eq!(detect_backend(Some("ID=alpine\n"), none), Backend::Apk);
+        assert_eq!(detect_backend(None, none), Backend::Unknown);
+        assert_eq!(detect_backend(Some("ID=debian\n"), none), Backend::Unknown);
+        assert_eq!(detect_backend(None, |t| t == "xbps-install"), Backend::Xbps);
+        assert_eq!(detect_backend(None, |t| t == "apk"), Backend::Apk);
+        assert_eq!(detect_backend(None, |_| true), Backend::Unknown);
+    }
+
+    #[test]
+    fn reviewed_plans_are_compared_against_the_dry_run() {
+        let dry_run = "cmatrix-2.0_2 install x86_64 https://r/current 22656 9109\n\
+                       wtype-0.5_1 remove x86_64 https://r/current 25290 10152\n";
+        assert!(same_plan(
+            "cmatrix-2.0_2:install,wtype-0.5_1:remove",
+            dry_run
+        ));
+        // Order does not matter; a different version or an extra package does.
+        assert!(same_plan(
+            "wtype-0.5_1:remove,cmatrix-2.0_2:install",
+            dry_run
+        ));
+        assert!(!same_plan(
+            "cmatrix-2.0_3:install,wtype-0.5_1:remove",
+            dry_run
+        ));
+        assert!(!same_plan("cmatrix-2.0_2:install", dry_run));
+        assert!(!same_plan("", dry_run));
+        assert!(same_plan("", ""));
+        // An unrecognized or malformed row invalidates the whole dry run.
+        let odd = format!("{dry_run}odd-1_1 comment x86_64 https://r/current 1 1\n");
+        assert!(!same_plan("cmatrix-2.0_2:install,wtype-0.5_1:remove", &odd));
+        assert!(!same_plan("", "garbage\n"));
+        assert_eq!(
+            split_expect("INSTALL a b @EXPECT a-1_1:install"),
+            ("INSTALL a b", Some("a-1_1:install"))
+        );
+        assert_eq!(split_expect("INSTALL a"), ("INSTALL a", None));
+    }
+
+    #[test]
+    fn real_dry_run_output_parses_when_xbps_is_installed() {
+        let Ok(out) = Command::new("xbps-install")
+            .args(["-n", "-f", "--", "xbps"])
+            .env("LC_ALL", "C")
+            .output()
+        else {
+            return;
+        };
+        if !out.status.success() {
+            return; // no repository data or xbps not installed in this environment
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let entries = plan_entries(&text).expect("recognized rows");
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.starts_with("xbps-") && e.ends_with(":reinstall")),
+            "{entries:?} from {text:?}"
+        );
+        assert!(same_plan(&entries.join(","), &text));
     }
 
     #[test]

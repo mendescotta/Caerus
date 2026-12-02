@@ -330,8 +330,9 @@ impl FlatpakPage {
             let error_label_weak = error_label.downgrade();
             let warning_label_weak = warning_label.downgrade();
             let store_weak = store.downgrade();
-            let list_for_closure = list.clone();
-            list.connect_items_changed(move |_, _, _, _| {
+            // The signal hands us the list itself: capturing a clone would make
+            // the list own a strong reference to itself and never be freed.
+            list.connect_items_changed(move |list, _, _, _| {
                 let (Some(result_stack), Some(error_label), Some(warning_label), Some(store)) = (
                     result_stack_weak.upgrade(),
                     error_label_weak.upgrade(),
@@ -340,13 +341,7 @@ impl FlatpakPage {
                 ) else {
                     return;
                 };
-                refresh_result_page(
-                    &result_stack,
-                    &error_label,
-                    &warning_label,
-                    &store,
-                    &list_for_closure,
-                );
+                refresh_result_page(&result_stack, &error_label, &warning_label, &store, list);
             });
         }
         {
