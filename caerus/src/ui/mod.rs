@@ -19,6 +19,8 @@ pub mod flatpak_page;
 pub mod flatpak_page;
 #[cfg(feature = "flatpak")]
 pub mod flatpak_remotes;
+#[cfg(feature = "flatpak")]
+pub mod flatpak_store;
 pub mod history_dialog;
 pub mod package_list;
 pub mod remove_confirm;

@@ -20,6 +20,7 @@ xbps-sys = { path = "../xbps-sys", optional = true }
 serde_json = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 sha2 = { version = "0.10", optional = true }
+quick-xml = { version = "0.37", optional = true }
 
 # Off by default: plain GTK4 has no runtime dependency on libadwaita at
 # all. Enable with `--features adwaita` when building/packaging for a
@@ -34,7 +35,7 @@ default = ["xbps", "flatpak", "appimage"]
 # per-machine build choice like `adwaita` above. Disable with
 # `--no-default-features --features xbps` (or `apk`) only to build
 # Caerus without any Flatpak code at all.
-flatpak = []
+flatpak = ["dep:quick-xml"]
 # On by default, same reasoning as `flatpak` above, but with no runtime
 # probe at all: this feature never shells out to an external AppImage
 # tool, it only ever acts on files the user explicitly picks. Reuses the
