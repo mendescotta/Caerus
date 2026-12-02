@@ -222,6 +222,9 @@ fn repo_dir_lock(dir: &str) -> Result<std::fs::File, String> {
 
 use flatpak_args::valid_repo_url;
 
+/// Makes each staged temporary name unique within the process.
+static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A complete replacement for one file, written beside it but not yet visible.
 struct Staged {
     tmp: std::path::PathBuf,
@@ -252,7 +255,8 @@ fn stage(dest: &std::path::Path, contents: &str, create_new: bool) -> Result<Sta
         .parent()
         .ok_or_else(|| format!("{}: no parent", dest.display()))?;
     let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("conf");
-    let tmp = dir.join(format!(".{name}.caerus-{}.tmp", std::process::id()));
+    let n = STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.caerus-{}-{n}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -305,9 +309,17 @@ fn commit_all(staged: Vec<Staged>) -> Result<(), String> {
         .filter_map(|s| s.dest.parent().map(std::path::Path::to_path_buf))
         .collect();
     for dir in dirs {
+        // Publication has already happened: say so, and which files changed.
         std::fs::File::open(&dir)
             .and_then(|d| d.sync_all())
-            .map_err(|e| format!("{}: {e}", dir.display()))?;
+            .map_err(|e| {
+                format!(
+                    "{}: {e} (the changes were published but could not be flushed to disk; \
+                     already changed: {})",
+                    dir.display(),
+                    done.join(", ")
+                )
+            })?;
     }
     Ok(())
 }
@@ -408,11 +420,13 @@ fn toggle_repo_in_dirs(
     let _repo_lock = repo_dir_lock(etc_dir)?;
     // Stage every affected file first so a failure leaves all of them intact.
     let mut staged = Vec::new();
+    // Two names can resolve to one file (a symlink): stage it once.
+    let mut seen = std::collections::HashSet::new();
     for path in conf_paths(etc_dir)? {
         let contents =
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let (updated, hit) = rewrite_repo_lines(&contents, url, enable);
-        if hit {
+        if hit && seen.insert(std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
             staged.push(stage(&path, &updated, false)?);
         }
     }
@@ -447,6 +461,7 @@ fn remove_repo_in_dir(url: &str, etc_dir: &str) -> Result<(), String> {
     use std::fmt::Write as _;
     let _repo_lock = repo_dir_lock(etc_dir)?;
     let mut staged = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for path in conf_paths(etc_dir)? {
         // An unreadable file may still define the repository: fail, don't skip.
         let contents =
@@ -460,7 +475,7 @@ fn remove_repo_in_dir(url: &str, etc_dir: &str) -> Result<(), String> {
                 let _ = writeln!(updated, "{line}");
             }
         }
-        if hit {
+        if hit && seen.insert(std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
             staged.push(stage(&path, &updated, false)?);
         }
     }
@@ -830,6 +845,18 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(stray.is_empty());
+    }
+
+    #[test]
+    fn two_names_for_one_file_are_edited_once() {
+        let fixture = RepoFixture::new();
+        let url = "https://repo.example/current";
+        let main = fixture.etc().join("20-main.conf");
+        std::fs::write(&main, format!("repository={url}\nkeep=yes\n")).expect("write");
+        std::os::unix::fs::symlink(&main, fixture.etc().join("10-alias.conf")).expect("link");
+        let etc = fixture.etc();
+        remove_repo_in_dir(url, etc.to_str().expect("utf-8")).expect("remove through alias");
+        assert_eq!(std::fs::read_to_string(&main).expect("read"), "keep=yes\n");
     }
 
     #[test]

@@ -74,10 +74,11 @@ icon_owned() {
     [ -f "$ICON_MANIFEST" ] && grep -qxF "$1" "$ICON_MANIFEST"
 }
 
-# True when $1 (relative icon path) may be written: absent, or ours.
+# True when $1 (relative icon path) may be written: absent, ours, or an
+# unchanged copy from an install that predates the manifest.
 icon_writable() {
     dest="$DATADIR/icons/$1"
-    { [ ! -e "$dest" ] && [ ! -L "$dest" ]; } || icon_owned "$1"
+    { [ ! -e "$dest" ] && [ ! -L "$dest" ]; } || icon_owned "$1" || legacy_icon_is_ours "$1"
 }
 
 record_icon() {

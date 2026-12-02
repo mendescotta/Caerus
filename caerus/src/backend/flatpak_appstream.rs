@@ -346,7 +346,16 @@ pub fn parse_checked(xml: &[u8], dir: &Path) -> (Catalogue, Option<String>) {
                 }
                 text_kind = Text::None;
             }
-            Event::Eof => break,
+            Event::Eof => {
+                // quick-xml reports a plain EOF even inside open elements.
+                if !stack.is_empty() {
+                    error = Some(format!(
+                        "the file ends inside {} open element(s)",
+                        stack.len()
+                    ));
+                }
+                break;
+            }
             _ => {}
         }
         buf.clear();
@@ -543,6 +552,12 @@ mod tests {
         // A cut inside a tag is reported rather than treated as complete.
         let cut = &SAMPLE[..SAMPLE.find("<id>org.example.Bare").unwrap() + 2];
         let (_, error) = parse_checked(cut.as_bytes(), Path::new("/nonexistent"));
+        assert!(error.is_some());
+        // A clean EOF inside open elements is an error too.
+        let (_, error) = parse_checked(
+            b"<components><component><id>a</id></component><component><id>b",
+            Path::new("/nonexistent"),
+        );
         assert!(error.is_some());
     }
 

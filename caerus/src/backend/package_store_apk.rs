@@ -1208,6 +1208,10 @@ fn parse_simulation(
         if ordinal != items.len() + 1 || ordinal > total {
             return None;
         }
+        // Every row repeats the same announced total.
+        if expected_total.is_some_and(|first| first != total) {
+            return None;
+        }
         expected_total = Some(total);
         let (verb, package) = rest.trim().split_once(' ')?;
         let (name, version) = package.split_once(' ')?;
@@ -1420,6 +1424,12 @@ mod tests {
 
         assert!(plan_records(|_| Err("apk failed".into()), &["app"]).is_err());
         assert!(plan_records(|_| Ok("not json".into()), &["app"]).is_err());
+    }
+
+    #[test]
+    fn a_changing_announced_total_is_refused() {
+        let output = "(1/3) Installing alpha (1-r0)\n(2/2) Installing beta (1-r0)\nOK: 1 MiB in 2 packages\n";
+        assert!(parse_simulation(output).is_none());
     }
 
     #[test]
