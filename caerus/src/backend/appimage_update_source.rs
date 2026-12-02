@@ -119,13 +119,25 @@ pub fn glob_matches(pattern: &str, name: &str) -> bool {
     true
 }
 
-/// Returns the first `(filename, download_url)` tuple whose filename
-/// matches `glob`.
+/// Returns the one `(filename, download_url)` tuple whose filename matches
+/// `glob`. Several matches are refused rather than resolved by their order in
+/// the release: a release listing more than one architecture would otherwise
+/// pick whichever came first.
 pub fn find_matching_asset<'a>(
     assets: &'a [(String, String)],
     glob: &str,
-) -> Option<&'a (String, String)> {
-    assets.iter().find(|(name, _)| glob_matches(glob, name))
+) -> Result<&'a (String, String), String> {
+    let mut matches = assets.iter().filter(|(name, _)| glob_matches(glob, name));
+    let first = matches
+        .next()
+        .ok_or_else(|| format!("no release asset matches pattern {glob}"))?;
+    if matches.next().is_some() {
+        return Err(format!(
+            "more than one release asset matches pattern {glob}; \
+             the update information must name exactly one"
+        ));
+    }
+    Ok(first)
 }
 
 #[cfg(test)]
@@ -192,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn find_matching_asset_returns_first_match() {
+    fn find_matching_asset_requires_exactly_one_match() {
         let assets = vec![
             ("checksums.txt".to_string(), "url1".to_string()),
             ("App-1.0-x86_64.AppImage".to_string(), "url2".to_string()),
@@ -203,5 +215,11 @@ mod tests {
                 .1,
             "url2"
         );
+        let two = vec![
+            ("App-1.0-x86_64.AppImage".to_string(), "a".to_string()),
+            ("App-1.0-aarch64.AppImage".to_string(), "b".to_string()),
+        ];
+        assert!(find_matching_asset(&two, "App-*.AppImage").is_err());
+        assert!(find_matching_asset(&two, "Other-*.AppImage").is_err());
     }
 }

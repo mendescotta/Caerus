@@ -1287,6 +1287,10 @@ fn wire_up(state: &Rc<WindowState>) {
     {
         let store = state.store.clone();
         let state = state.clone();
+        store.connect_load_warning({
+            let state = state.clone();
+            move |msg| show_toast(&state, msg)
+        });
         store.connect_load_error(move |msg| {
             set_loading(&state, false);
             state.workflows.load_error(msg);
@@ -2240,6 +2244,16 @@ fn on_remove_orphans_clicked(state: &Rc<WindowState>) {
         return;
     }
     orphans.sort();
+    // Names travel on a whitespace-separated protocol line.
+    if orphans.iter().any(|n| {
+        n.is_empty() || n.starts_with('-') || n.chars().any(|c| c.is_whitespace() || c.is_control())
+    }) {
+        show_toast(
+            state,
+            "An orphaned package has an unusable name; nothing was removed.",
+        );
+        return;
+    }
 
     let (dlg, outer) = crate::ui::dialog_util::modal_window(
         "Remove Orphaned Packages?",
@@ -2287,9 +2301,18 @@ fn on_remove_orphans_clicked(state: &Rc<WindowState>) {
     {
         let state = state.clone();
         let dlg = dlg.clone();
+        let approved = orphans.clone();
         remove_btn.connect_clicked(move |_| {
             dlg.destroy();
-            run_maintenance_command(&state, "ORPHANS", "Removing Orphaned Packages");
+            // Remove exactly the packages listed in the dialog. A bare
+            // orphan sweep would remove whatever is orphaned by the time it
+            // runs; xbps-remove refuses a listed package that has since
+            // gained a dependent.
+            run_maintenance_command(
+                &state,
+                &format!("REMOVE {}", approved.join(" ")),
+                "Removing Orphaned Packages",
+            );
         });
     }
 

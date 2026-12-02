@@ -322,7 +322,8 @@ unsafe extern "C" fn pkgdb_cb(
         p.repository = Some(repo);
     }
 
-    p.is_repolocked = dict_str(dict, "repolock").as_deref() == Some("yes");
+    // pkgdb stores both modes as proplib booleans; a string getter yields None.
+    p.is_repolocked = dict_bool(dict, "repolock");
 
     let mut essential: bool = false;
     xbps_sys::xbps_dictionary_get_bool(dict, cstr("essential").as_ptr(), &mut essential);
@@ -332,8 +333,17 @@ unsafe extern "C" fn pkgdb_cb(
         p.arch = Some(arch);
     }
 
-    let hold = dict_str(dict, "hold");
-    if hold.as_deref() == Some("yes") {
+    // pkgdb records interrupted transactions in "state"; such a package is
+    // present but not usable, which is exactly what recovery needs to show.
+    if matches!(
+        dict_str(dict, "state").as_deref(),
+        Some("unpacked" | "half-removed" | "broken")
+    ) {
+        p.state = PkgState::Broken;
+        return 0;
+    }
+
+    if dict_bool(dict, "hold") {
         p.state = PkgState::OnHold;
         return 0;
     }
@@ -356,6 +366,13 @@ unsafe extern "C" fn pkgdb_cb(
     }
 
     0
+}
+
+/// Reads a proplib boolean; an absent key is `false`.
+unsafe fn dict_bool(dict: xbps_sys::xbps_dictionary_t, key: &str) -> bool {
+    let mut v = false;
+    xbps_sys::xbps_dictionary_get_bool(dict, cstr(key).as_ptr(), &mut v);
+    v
 }
 
 fn do_reload(xh: &mut xbps_sys::xbps_handle, inited: &mut bool) -> LoadResult {
@@ -423,7 +440,17 @@ fn do_reload(xh: &mut xbps_sys::xbps_handle, inited: &mut bool) -> LoadResult {
             xbps_sys::xbps_object_release(orphans.cast());
         }
 
-        LoadResult::Ok(ht.into_values().collect())
+        let packages: Vec<Package> = ht.into_values().collect();
+        if rpool_rc != 0 {
+            return LoadResult::Partial(
+                packages,
+                format!(
+                    "One or more repositories could not be read (error {rpool_rc}); \
+                     available versions and upgrades may be incomplete."
+                ),
+            );
+        }
+        LoadResult::Ok(packages)
     }
 }
 
@@ -902,6 +929,17 @@ unsafe fn run_preview_ops(
             let pkgver = dict_str(pkgd, "pkgver").unwrap_or_default();
             let mut ttype: u8 = 0;
             xbps_sys::xbps_dictionary_get_uint8(pkgd, cstr("transaction").as_ptr(), &mut ttype);
+            // The confirmation dialog renders nothing for an action it cannot
+            // name, so an incomplete plan must not look like a valid one.
+            if pkgname.is_empty()
+                || pkgver.is_empty()
+                || TransAction::from_raw(ttype) == TransAction::Unknown
+            {
+                return Err(TransactionError::Other(format!(
+                    "the transaction contains an entry Caerus cannot display \
+                     (package \"{pkgname}\", action {ttype}); nothing was changed"
+                )));
+            }
             let mut installed_size: u64 = 0;
             xbps_sys::xbps_dictionary_get_uint64(
                 pkgd,
@@ -1064,5 +1102,78 @@ mod tests {
             EBUSY
         ));
         assert!(preview_enqueue_succeeded(&PreviewOp::UpdateAll, EEXIST));
+    }
+}
+
+#[test]
+fn review_native_boolean_package_modes_survive_inventory_load() {
+    // XBPS writes these pkgdb properties as proplib booleans.
+    let mut packages: HashMap<String, Package> = HashMap::new();
+    unsafe {
+        let dict = xbps_sys::xbps_dictionary_create();
+        assert!(!dict.is_null());
+        assert!(xbps_sys::xbps_dictionary_set_cstring(
+            dict,
+            c"pkgname".as_ptr(),
+            c"fixture".as_ptr()
+        ));
+        assert!(xbps_sys::xbps_dictionary_set_bool(
+            dict,
+            c"hold".as_ptr(),
+            true
+        ));
+        assert!(xbps_sys::xbps_dictionary_set_bool(
+            dict,
+            c"repolock".as_ptr(),
+            true
+        ));
+        // The callback reads only the dictionary and the map during this call.
+        pkgdb_cb(
+            std::ptr::null_mut(),
+            dict.cast(),
+            std::ptr::null(),
+            std::ptr::from_mut(&mut packages).cast(),
+            std::ptr::null_mut(),
+        );
+        xbps_sys::xbps_object_release(dict.cast());
+    }
+    let package = &packages["fixture"];
+    assert_eq!(
+        (package.state, package.is_repolocked),
+        (PkgState::OnHold, true)
+    );
+}
+
+#[test]
+fn review_incomplete_package_states_are_not_reported_as_installed() {
+    for (state, expected) in [
+        ("installed", PkgState::Installed),
+        ("unpacked", PkgState::Broken),
+        ("half-removed", PkgState::Broken),
+    ] {
+        let mut packages: HashMap<String, Package> = HashMap::new();
+        unsafe {
+            let dict = xbps_sys::xbps_dictionary_create();
+            assert!(xbps_sys::xbps_dictionary_set_cstring(
+                dict,
+                c"pkgname".as_ptr(),
+                c"fixture".as_ptr()
+            ));
+            let value = cstr(state);
+            assert!(xbps_sys::xbps_dictionary_set_cstring(
+                dict,
+                c"state".as_ptr(),
+                value.as_ptr()
+            ));
+            pkgdb_cb(
+                std::ptr::null_mut(),
+                dict.cast(),
+                std::ptr::null(),
+                std::ptr::from_mut(&mut packages).cast(),
+                std::ptr::null_mut(),
+            );
+            xbps_sys::xbps_object_release(dict.cast());
+        }
+        assert_eq!(packages["fixture"].state, expected, "state {state}");
     }
 }

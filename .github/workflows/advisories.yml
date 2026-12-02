@@ -1,0 +1,28 @@
+name: Advisories
+
+# Checks the whole Cargo.lock against the RustSec database on a schedule, so
+# an advisory published after a PR merged still surfaces. dependency-review
+# only looks at what a pull request changes.
+on:
+  schedule:
+    - cron: '0 5 * * 1' # weekly
+  pull_request:
+    paths: ['Cargo.lock', '**/Cargo.toml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Audit the lockfile
+        run: cargo audit

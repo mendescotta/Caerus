@@ -15,6 +15,9 @@
 # the apk variant, run unit tests, probe every `apk query` the backend issues,
 # drive caerus-helper over its line protocol (installs/removes `tree` inside
 # the container only) and optionally screenshot the GUI under Xvfb.
+#
+# Exit status: 0 only if every image ran and reported zero failures; any
+# FAIL line, container error or missing SUMMARY makes the script fail.
 set -eu
 
 here=${SRC:-$(cd "$(dirname "$0")/.." && pwd)}
@@ -45,9 +48,9 @@ echo "rustc: $(rustc --version 2>&1)"
 mkdir -p /build && for f in /src/* /src/.[!.]*; do case ${f##*/} in target|temp|.git) ;; *) cp -a "$f" /build/ ;; esac; done
 cd /build
 step build
-if cargo build --release --locked -q -p caerus -p caerus-helper --no-default-features --features caerus/apk 2>&1 | tail -30; [ -x target/release/caerus ]; then ok build; else bad build; fi
+if cargo build --release --locked -q -p caerus -p caerus-helper --no-default-features --features caerus/apk,caerus/flatpak,caerus/appimage 2>&1 | tail -30; [ -x target/release/caerus ]; then ok build; else bad build; fi
 step "unit tests (caerus apk)"
-if cargo test -q --locked -p caerus --no-default-features --features apk >/tmp/t.log 2>&1; then ok "caerus tests"; else bad "caerus tests"; fi
+if cargo test -q --locked -p caerus --no-default-features --features apk,flatpak,appimage >/tmp/t.log 2>&1; then ok "caerus tests"; else bad "caerus tests"; fi
 grep -E "^test result|FAILED|panicked" /tmp/t.log
 step "unit tests (helper)"
 if cargo test -q --locked -p caerus-helper >/tmp/t.log 2>&1; then ok "helper tests"; else bad "helper tests"; fi
@@ -76,11 +79,19 @@ LC_ALL=C apk del --simulate --no-progress -- jq 2>&1 | head -5
 LC_ALL=C apk del --simulate --no-progress -- musl 2>&1 | head -5
 
 step "helper protocol"
-printf "%s\n" "SYNC" "INSTALL tree" "REMOVE tree" "PURGE tree" "HOLD tree" "ADDREPO https://example.invalid" "INSTALL --help" "UPGRADE" "QUIT" \
-    | target/release/caerus-helper >/tmp/helper.log 2>&1
-grep -v "^LOG" /tmp/helper.log | grep -v "^EVENT" ; echo "--- LOG lines: $(grep -c ^LOG /tmp/helper.log)"
-grep -E "^LOG .*(xbps|not found|No such)" /tmp/helper.log | head -5
-if apk info -e tree >/dev/null 2>&1; then bad "tree still installed after REMOVE"; fi
+# One helper session per step, with the package state checked in between, so
+# a failed install followed by a failed remove cannot pass as "tree is absent".
+helper() { printf "%s\n" "$@" "QUIT" | target/release/caerus-helper >/tmp/helper.log 2>&1; }
+apk del --interactive=no -q tree >/dev/null 2>&1 || true
+helper "SYNC"
+grep -q "^OK" /tmp/helper.log && ok "SYNC answered OK" || bad "SYNC not acknowledged: $(grep -v "^LOG" /tmp/helper.log | head -3)"
+helper "INSTALL tree"
+grep -q "^OK" /tmp/helper.log && apk info -e tree >/dev/null 2>&1 && ok "INSTALL tree installed it" || bad "INSTALL tree: $(grep -v "^LOG" /tmp/helper.log | head -3)"
+helper "REMOVE tree"
+grep -q "^OK" /tmp/helper.log && ! apk info -e tree >/dev/null 2>&1 && ok "REMOVE tree removed it" || bad "REMOVE tree: $(grep -v "^LOG" /tmp/helper.log | head -3)"
+helper "ADDREPO https://example.invalid" "INSTALL --help"
+grep -c "^ERROR" /tmp/helper.log | grep -qx 1 && ok "option-like package name refused" || bad "INSTALL --help not refused exactly once"
+helper "PURGE tree" "HOLD tree" "UPGRADE"
 grep -q "^ERROR.*not supported by the APK backend" /tmp/helper.log && ok "void-only verbs refused" || bad "void-only verbs not refused (helper does not detect APK on $ID)"
 
 step "install.sh round trip"
@@ -121,23 +132,39 @@ if [ "$GUI" = 1 ]; then
     echo "--- gui log (tail)"; tail -15 /tmp/gui.log
 fi
 printf "\nSUMMARY %s %s: %d failure(s)\n" "$ID" "$VERSION_ID" "$fails"
+[ "$fails" -eq 0 ]
 '
 
+status=0
 for img in "$@"; do
     tag=$(echo "$img" | tr '/:' '__')
     echo "##### $img -> $out/$tag.log"
-    case $img in ssh:*)
-        host=${img#ssh:}
-        tar -C "$here" --exclude=./target --exclude=./.git --exclude=./temp -cf - . |
-            ssh "$host" 'rm -rf /src /out && mkdir -p /src /out && tar -xf - -C /src'
-        printf '%s' "$inner" | ssh "$host" "GUI=$gui sh -s" >"$out/$tag.log" 2>&1 || true
-        scp -q "$host:/out/*.png" "$out/" 2>/dev/null || true
-        grep -E '^(PASS|FAIL|SUMMARY)' "$out/$tag.log" || true
-        continue
+    rc=0
+    case $img in
+        ssh:*)
+            host=${img#ssh:}
+            # A unique scratch directory per run: never delete a fixed path.
+            remote=$(ssh "$host" 'mktemp -d /tmp/caerus-apk-test.XXXXXX') || { status=1; continue; }
+            tar -C "$here" --exclude=./target --exclude=./.git --exclude=./temp -cf - . |
+                ssh "$host" "mkdir -p '$remote/src' '$remote/out' && tar -xf - -C '$remote/src'" || rc=1
+            if [ $rc -eq 0 ]; then
+                # The inner script refers to /src and /out; bind them to the scratch dir.
+                printf '%s' "$inner" | sed "s|/src|$remote/src|g; s|/out|$remote/out|g" |
+                    ssh "$host" "GUI=$gui sh -s" >"$out/$tag.log" 2>&1 || rc=$?
+                scp -q "$host:$remote/out/*.png" "$out/" 2>/dev/null || true
+            fi
+            ssh "$host" "rm -rf '$remote'" || true
+            ;;
+        *)
+            podman run --rm --net=host -e GUI="$gui" \
+                -v "$here:/src:ro" -v "$out:/out" \
+                -v "caerus-cargo-$tag:/root/.cargo" \
+                "$img" sh -c "$inner" >"$out/$tag.log" 2>&1 || rc=$?
+            ;;
     esac
-    podman run --rm --net=host -e GUI="$gui" \
-        -v "$here:/src:ro" -v "$out:/out" \
-        -v "caerus-cargo-$tag:/root/.cargo" \
-        "$img" sh -c "$inner" >"$out/$tag.log" 2>&1 || true
     grep -E '^(PASS|FAIL|SUMMARY)' "$out/$tag.log" || true
+    # A run without its SUMMARY line died before finishing: that is a failure.
+    grep -q '^SUMMARY .*: 0 failure(s)' "$out/$tag.log" || rc=1
+    if [ $rc -ne 0 ]; then echo "FAILED: $img" >&2; status=1; fi
 done
+exit $status

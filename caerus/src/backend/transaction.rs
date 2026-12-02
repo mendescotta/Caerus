@@ -194,11 +194,29 @@ impl Transaction {
         self.initiate_shutdown(None);
     }
 
+    /// Development mode: a checkout or `install.sh --user` run from the build
+    /// tree, where the helper sits beside the binary instead of in /usr. Debug
+    /// builds are always in it; a release build must be told with
+    /// `CAERUS_DEV=1`, so an installed GUI never goes looking for a helper
+    /// next to itself, in `PATH` or in the environment.
+    fn dev_mode() -> bool {
+        cfg!(debug_assertions) || std::env::var_os("CAERUS_DEV").is_some_and(|v| v == "1")
+    }
+
     fn find_helper_path() -> Option<PathBuf> {
         const INSTALL_PATH: &str = "/usr/libexec/caerus-helper";
 
-        // Development overrides may be owned by the current user; the system
-        // install and PATH lookups must be root-owned end to end.
+        // The installed helper is the one the polkit action names. It must be
+        // root-owned end to end. Everything below is for development only.
+        let p = PathBuf::from(INSTALL_PATH);
+        if is_executable(&p) && helper_is_trusted(&p, false) {
+            return Some(p);
+        }
+        if !Self::dev_mode() {
+            return None;
+        }
+
+        // Development overrides may be owned by the current user.
         if let Ok(over) = std::env::var("CAERUS_HELPER_PATH") {
             let p = PathBuf::from(&over);
             if is_executable(&p) && helper_is_trusted(&p, true) {
@@ -215,12 +233,21 @@ impl Transaction {
             }
         }
 
-        let p = PathBuf::from(INSTALL_PATH);
-        if is_executable(&p) && helper_is_trusted(&p, false) {
-            return Some(p);
-        }
-
         which("caerus-helper").filter(|p| helper_is_trusted(p, false))
+    }
+
+    /// `pkexec` at its fixed system location; `PATH` is consulted only in
+    /// development mode.
+    fn find_pkexec_path() -> Option<PathBuf> {
+        let fixed = PathBuf::from("/usr/bin/pkexec");
+        if is_executable(&fixed) && helper_is_trusted(&fixed, false) {
+            return Some(fixed);
+        }
+        if Self::dev_mode() {
+            which("pkexec")
+        } else {
+            None
+        }
     }
 
     fn spawn_helper(&self) -> bool {
@@ -228,7 +255,10 @@ impl Transaction {
             self.emit_log("ERROR caerus-helper not found");
             return false;
         };
-        let Some(pkexec_path) = which("pkexec") else {
+        // Hand pkexec the path that was checked, not a symlink that could be
+        // repointed between the check and the launch.
+        let helper_path = std::fs::canonicalize(&helper_path).unwrap_or(helper_path);
+        let Some(pkexec_path) = Self::find_pkexec_path() else {
             self.emit_log("ERROR pkexec not found");
             return false;
         };

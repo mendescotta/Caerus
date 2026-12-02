@@ -6,7 +6,7 @@ mod proc_ids;
 #[path = "../../shared/progress.rs"]
 mod progress;
 
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -222,6 +222,96 @@ fn repo_dir_lock(dir: &str) -> Result<std::fs::File, String> {
 
 use flatpak_args::valid_repo_url;
 
+/// A complete replacement for one file, written beside it but not yet visible.
+struct Staged {
+    tmp: std::path::PathBuf,
+    dest: std::path::PathBuf,
+    /// Publish only if `dest` does not exist (a new vendor override).
+    create_new: bool,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        // Already renamed or linked into place this is a harmless no-op error.
+        let _ = std::fs::remove_file(&self.tmp);
+    }
+}
+
+/// Writes `contents` to a hidden temporary file in `dest`'s directory,
+/// copying the mode and owner of the file it will replace (0644 for a new
+/// one) and flushing it to disk. A symlinked `dest` is replaced at its target.
+fn stage(dest: &std::path::Path, contents: &str, create_new: bool) -> Result<Staged, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let fail = |e: io::Error| format!("{}: {e}", dest.display());
+    let dest = if create_new {
+        dest.to_path_buf()
+    } else {
+        std::fs::canonicalize(dest).map_err(fail)?
+    };
+    let dir = dest
+        .parent()
+        .ok_or_else(|| format!("{}: no parent", dest.display()))?;
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("conf");
+    let tmp = dir.join(format!(".{name}.caerus-{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&tmp)
+        .map_err(fail)?;
+    let staged = Staged {
+        tmp,
+        dest: dest.clone(),
+        create_new,
+    };
+    if !create_new {
+        let meta = std::fs::metadata(&dest).map_err(fail)?;
+        file.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o7777))
+            .map_err(fail)?;
+        std::os::unix::fs::fchown(&file, Some(meta.uid()), Some(meta.gid())).map_err(fail)?;
+    }
+    file.write_all(contents.as_bytes()).map_err(fail)?;
+    file.sync_all().map_err(fail)?;
+    Ok(staged)
+}
+
+/// Publishes every staged file, then syncs the directories. If one fails, the
+/// error names which destinations were already replaced.
+fn commit_all(staged: Vec<Staged>) -> Result<(), String> {
+    let mut done: Vec<String> = Vec::new();
+    for item in &staged {
+        let result = if item.create_new {
+            // Fails if the path appeared since staging: a local override wins.
+            std::fs::hard_link(&item.tmp, &item.dest)
+        } else {
+            std::fs::rename(&item.tmp, &item.dest)
+        };
+        match result {
+            Ok(()) => done.push(item.dest.display().to_string()),
+            Err(e) if item.create_new && e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                let committed = if done.is_empty() {
+                    "no file was changed".to_string()
+                } else {
+                    format!("already changed: {}", done.join(", "))
+                };
+                return Err(format!("{}: {e} ({committed})", item.dest.display()));
+            }
+        }
+    }
+    let dirs: std::collections::BTreeSet<_> = staged
+        .iter()
+        .filter_map(|s| s.dest.parent().map(std::path::Path::to_path_buf))
+        .collect();
+    for dir in dirs {
+        std::fs::File::open(&dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
 fn add_repo(url: &str) -> Result<(), String> {
     if has_control_char(url) {
         return Err("refusing to add a repository URL with control characters".to_string());
@@ -230,24 +320,26 @@ fn add_repo(url: &str) -> Result<(), String> {
         return Err("repository must be an http(s)/ftp/file URL or an absolute path".to_string());
     }
     let _repo_lock = repo_dir_lock(ETC_XBPS_D)?;
-    let mut file = open_locked(std::path::Path::new(MANAGED_REPO_CONF))?;
-    let mut existing = String::new();
-    file.read_to_string(&mut existing)
-        .map_err(|e| e.to_string())?;
+    add_repo_to(url, std::path::Path::new(MANAGED_REPO_CONF))
+}
+
+fn add_repo_to(url: &str, conf: &std::path::Path) -> Result<(), String> {
+    let existing = match std::fs::read_to_string(conf) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", conf.display())),
+    };
     let line = format!("repository={url}");
-    if existing.lines().any(|l| l == line) {
+    let mut updated = existing.clone().unwrap_or_default();
+    if updated.lines().any(|l| l == line) {
         return Ok(());
     }
-    let mut updated = existing;
     if !updated.is_empty() && !updated.ends_with('\n') {
         updated.push('\n');
     }
     updated.push_str(&line);
     updated.push('\n');
-    file.set_len(0).map_err(|e| e.to_string())?;
-    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-    file.write_all(updated.as_bytes())
-        .map_err(|e| e.to_string())
+    commit_all(vec![stage(conf, &updated, existing.is_none())?])
 }
 
 fn conf_paths(dir: &str) -> Result<Vec<std::path::PathBuf>, String> {
@@ -266,50 +358,6 @@ fn conf_paths(dir: &str) -> Result<Vec<std::path::PathBuf>, String> {
     }
     paths.sort();
     Ok(paths)
-}
-
-fn open_locked_existing(path: &std::path::Path) -> Option<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .ok()?;
-    file.lock().is_ok().then_some(file)
-}
-
-fn rewrite_conf(
-    path: &std::path::Path,
-    map: impl Fn(&str) -> Option<String>,
-) -> Result<bool, String> {
-    use std::fmt::Write as _;
-    let Some(mut file) = open_locked_existing(path) else {
-        return Ok(false);
-    };
-    let mut existing = String::new();
-    file.read_to_string(&mut existing)
-        .map_err(|e| e.to_string())?;
-    let mut hit = false;
-    let mut updated = String::new();
-    for l in existing.lines() {
-        match map(l) {
-            Some(replacement) => {
-                hit = true;
-                if !replacement.is_empty() {
-                    let _ = writeln!(updated, "{replacement}");
-                }
-            }
-            None => {
-                let _ = writeln!(updated, "{l}");
-            }
-        }
-    }
-    if hit {
-        file.set_len(0).map_err(|e| e.to_string())?;
-        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-        file.write_all(updated.as_bytes())
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(hit)
 }
 
 fn repo_line_state(line: &str, url: &str) -> Option<bool> {
@@ -358,80 +406,34 @@ fn toggle_repo_in_dirs(
     vendor_dir: &str,
 ) -> Result<(), String> {
     let _repo_lock = repo_dir_lock(etc_dir)?;
+    // Stage every affected file first so a failure leaves all of them intact.
+    let mut staged = Vec::new();
     for path in conf_paths(etc_dir)? {
         let contents =
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if !rewrite_repo_lines(&contents, url, enable).1 {
-            continue;
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        file.lock()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut contents = String::new();
-        file.read_to_string(&mut contents)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
         let (updated, hit) = rewrite_repo_lines(&contents, url, enable);
         if hit {
-            file.set_len(0).map_err(|e| e.to_string())?;
-            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-            file.write_all(updated.as_bytes())
-                .map_err(|e| e.to_string())?;
+            staged.push(stage(&path, &updated, false)?);
         }
     }
-    if enable {
-        return Ok(());
-    }
-
-    for path in conf_paths(vendor_dir)? {
-        let contents =
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let (copy, hit) = rewrite_repo_lines(&contents, url, false);
-        if !hit {
-            continue;
-        }
-        let Some(name) = path.file_name() else {
-            continue;
-        };
-        let target = std::path::Path::new(etc_dir).join(name);
-        // An /etc file shadows its vendor counterpart even when it contains no
-        // matching repository. Never truncate or replace that user override.
-        if target.exists() {
-            continue;
-        }
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-        {
-            Ok(mut file) => {
-                file.lock()
-                    .map_err(|e| format!("{}: {e}", target.display()))?;
-                file.write_all(copy.as_bytes()).map_err(|e| e.to_string())?;
+    if !enable {
+        for path in conf_paths(vendor_dir)? {
+            let contents =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let (copy, hit) = rewrite_repo_lines(&contents, url, false);
+            let Some(name) = path.file_name().filter(|_| hit) else {
+                continue;
+            };
+            let target = std::path::Path::new(etc_dir).join(name);
+            // An /etc file shadows its vendor counterpart even when it
+            // contains no matching repository: never replace that override.
+            if target.exists() {
+                continue;
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                // The path appeared after the shadow check. Treat it as a local
-                // override and only rewrite matching repository lines there.
-                let mut file = open_locked_existing(&target)
-                    .ok_or_else(|| format!("{}: override could not be opened", target.display()))?;
-                let mut contents = String::new();
-                file.read_to_string(&mut contents)
-                    .map_err(|e| format!("{}: {e}", target.display()))?;
-                let (updated, hit) = rewrite_repo_lines(&contents, url, false);
-                if hit {
-                    file.set_len(0).map_err(|e| e.to_string())?;
-                    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-                    file.write_all(updated.as_bytes())
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-            Err(error) => return Err(format!("{}: {error}", target.display())),
+            staged.push(stage(&target, &copy, true)?);
         }
     }
-    Ok(())
+    commit_all(staged)
 }
 
 fn remove_repo(url: &str) -> Result<(), String> {
@@ -442,13 +444,27 @@ fn remove_repo(url: &str) -> Result<(), String> {
 }
 
 fn remove_repo_in_dir(url: &str, etc_dir: &str) -> Result<(), String> {
+    use std::fmt::Write as _;
     let _repo_lock = repo_dir_lock(etc_dir)?;
+    let mut staged = Vec::new();
     for path in conf_paths(etc_dir)? {
-        rewrite_conf(&path, |line| {
-            repo_line_state(line, url).map(|_| String::new())
-        })?;
+        // An unreadable file may still define the repository: fail, don't skip.
+        let contents =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut updated = String::new();
+        let mut hit = false;
+        for line in contents.lines() {
+            if repo_line_state(line, url).is_some() {
+                hit = true;
+            } else {
+                let _ = writeln!(updated, "{line}");
+            }
+        }
+        if hit {
+            staged.push(stage(&path, &updated, false)?);
+        }
     }
-    Ok(())
+    commit_all(staged)
 }
 
 const PKG_VERBS: &[(&str, &str)] = &[
@@ -472,11 +488,6 @@ const PKG_VERBS: &[(&str, &str)] = &[
 
 const FIXED_VERBS: &[(&str, &[&str], &str)] = &[
     ("SYNC", &["xbps-install", "-S"], "sync failed"),
-    (
-        "ORPHANS",
-        &["xbps-remove", "-y", "-o"],
-        "orphan removal failed",
-    ),
     ("CLEANCACHE", &["xbps-remove", "-O"], "cache cleanup failed"),
     (
         "RECONFIGURE_ALL",
@@ -796,6 +807,46 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn edits_replace_atomically_keep_the_mode_and_leave_no_temporary_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = RepoFixture::new();
+        let url = "https://repo.example/current";
+        let conf = fixture.etc().join("10-main.conf");
+        std::fs::write(&conf, format!("repository={url}\nkeep=yes\n")).expect("write");
+        std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let etc = fixture.etc();
+        remove_repo_in_dir(url, etc.to_str().expect("utf-8")).expect("remove");
+        assert_eq!(std::fs::read_to_string(&conf).expect("read"), "keep=yes\n");
+        assert_eq!(
+            std::fs::metadata(&conf).expect("meta").permissions().mode() & 0o777,
+            0o600
+        );
+        let stray: Vec<_> = std::fs::read_dir(&etc)
+            .expect("list")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(stray.is_empty());
+    }
+
+    #[test]
+    fn removing_a_repository_fails_when_a_config_file_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = RepoFixture::new();
+        let url = "https://repo.example/current";
+        let conf = fixture.etc().join("10-main.conf");
+        std::fs::write(&conf, format!("repository={url}\n")).expect("write");
+        std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        // Root ignores the mode; the property only holds for an ordinary user.
+        if std::fs::read_to_string(&conf).is_ok() {
+            return;
+        }
+        let etc = fixture.etc();
+        let err = remove_repo_in_dir(url, etc.to_str().expect("utf-8")).expect_err("must fail");
+        assert!(err.contains("10-main.conf"), "{err}");
     }
 
     #[test]

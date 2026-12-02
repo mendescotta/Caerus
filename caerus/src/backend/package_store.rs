@@ -10,6 +10,10 @@ use std::time::Duration;
 
 pub(super) enum LoadResult {
     Ok(Vec<Package>),
+    /// An inventory that loaded, but incompletely (for example one repository
+    /// failed): published like `Ok`, with the problem reported to the user.
+    #[cfg(feature = "xbps")]
+    Partial(Vec<Package>, String),
     Err(String),
 }
 
@@ -66,6 +70,7 @@ struct Inner {
     on_load_started: LoadStartedCbs,
     on_load_finished: LoadFinishedCbs,
     on_load_error: LoadErrorCbs,
+    on_load_warning: LoadErrorCbs,
     next_load_cb: NextLoadCb,
 }
 
@@ -86,10 +91,14 @@ impl PackageStore {
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
         let (result_tx, result_rx) = mpsc::channel::<LoadResult>();
 
-        thread::Builder::new()
+        // A failed spawn drops both channel ends held by the closure; the
+        // first load then reports "worker stopped" instead of panicking.
+        if let Err(e) = thread::Builder::new()
             .name("caerus-xbps-worker".into())
             .spawn(move || crate::backend::xbps_ffi::worker_main(cmd_rx, result_tx))
-            .expect("failed to spawn xbps worker thread");
+        {
+            eprintln!("caerus: could not start the package worker: {e}");
+        }
 
         let inner = Rc::new(Inner {
             list,
@@ -99,6 +108,7 @@ impl PackageStore {
             on_load_started: RefCell::new(Vec::new()),
             on_load_finished: RefCell::new(Vec::new()),
             on_load_error: RefCell::new(Vec::new()),
+            on_load_warning: RefCell::new(Vec::new()),
             next_load_cb: RefCell::new(None),
         });
 
@@ -108,9 +118,36 @@ impl PackageStore {
                 let Some(inner) = inner_weak.upgrade() else {
                     return glib::ControlFlow::Break;
                 };
-                while let Ok(result) = result_rx.try_recv() {
+                loop {
+                    let result = match result_rx.try_recv() {
+                        Ok(result) => result,
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            // The worker is gone: settle a pending load once
+                            // instead of leaving the window disabled.
+                            if inner.loading.replace(false) {
+                                let msg = "the package worker stopped unexpectedly";
+                                for cb in inner.on_load_error.borrow().iter() {
+                                    cb(msg);
+                                }
+                                if let Some(cb) = inner.next_load_cb.borrow_mut().take() {
+                                    cb(Err(msg.to_string()));
+                                }
+                            }
+                            return glib::ControlFlow::Break;
+                        }
+                    };
                     inner.loading.set(false);
                     let next_load_cb = inner.next_load_cb.borrow_mut().take();
+                    #[cfg(feature = "xbps")]
+                    let (result, warning) = match result {
+                        LoadResult::Partial(packages, warning) => {
+                            (LoadResult::Ok(packages), Some(warning))
+                        }
+                        other => (other, None),
+                    };
+                    #[cfg(not(feature = "xbps"))]
+                    let warning: Option<String> = None;
                     match result {
                         LoadResult::Ok(packages) => {
                             let n = packages.len() as u32;
@@ -145,10 +182,17 @@ impl PackageStore {
                             for cb in inner.on_load_finished.borrow().iter() {
                                 cb(n);
                             }
+                            if let Some(warning) = &warning {
+                                for cb in inner.on_load_warning.borrow().iter() {
+                                    cb(warning);
+                                }
+                            }
                             if let Some(cb) = next_load_cb {
                                 cb(Ok(()));
                             }
                         }
+                        #[cfg(feature = "xbps")]
+                        LoadResult::Partial(..) => unreachable!("converted above"),
                         LoadResult::Err(msg) => {
                             for cb in inner.on_load_error.borrow().iter() {
                                 cb(&msg);
@@ -181,6 +225,10 @@ impl PackageStore {
     pub fn connect_load_finished(&self, f: impl Fn(u32) + 'static) {
         self.inner.on_load_finished.borrow_mut().push(Box::new(f));
     }
+    /// The inventory loaded but incomplete; the list stays usable.
+    pub fn connect_load_warning(&self, f: impl Fn(&str) + 'static) {
+        self.inner.on_load_warning.borrow_mut().push(Box::new(f));
+    }
     pub fn connect_load_error(&self, f: impl Fn(&str) + 'static) {
         self.inner.on_load_error.borrow_mut().push(Box::new(f));
     }
@@ -210,9 +258,15 @@ impl PackageStore {
         }
         if self.inner.cmd_tx.send(Cmd::Reload).is_err() {
             self.inner.loading.set(false);
+            // Load-started handlers already disabled the UI: tell the error
+            // handlers too so they re-enable it.
+            let msg = "package database worker stopped";
+            for cb in self.inner.on_load_error.borrow().iter() {
+                cb(msg);
+            }
             let cb = self.inner.next_load_cb.borrow_mut().take();
             if let Some(cb) = cb {
-                cb(Err("package database worker stopped".to_string()));
+                cb(Err(msg.to_string()));
             }
         }
     }
