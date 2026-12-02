@@ -49,6 +49,7 @@ struct Inner {
     batches: RefCell<VecDeque<Batch>>,
     state: Cell<TxnState>,
     intentional_quit: Cell<bool>,
+    reviewed_supported: Cell<bool>,
     idle_timeout_id: RefCell<Option<glib::SourceId>>,
 
     next_listener_id: Cell<u64>,
@@ -85,6 +86,7 @@ impl Transaction {
             batches: RefCell::new(VecDeque::new()),
             state: Cell::new(TxnState::NotRunning),
             intentional_quit: Cell::new(false),
+            reviewed_supported: Cell::new(false),
             idle_timeout_id: RefCell::new(None),
             next_listener_id: Cell::new(0),
             on_log: RefCell::new(Vec::new()),
@@ -413,6 +415,14 @@ impl Transaction {
             };
             match step {
                 Step::Send(cmd) => {
+                    if cmd.contains(" @EXPECT ") && !self.inner.reviewed_supported.get() {
+                        self.emit_log(
+                            "ERROR Update the installed helper to verify reviewed transactions.",
+                        );
+                        self.fail_all_batches();
+                        self.shutdown();
+                        return;
+                    }
                     self.inner.state.set(TxnState::Busy);
                     self.write_line(&cmd);
                     return;
@@ -452,6 +462,9 @@ impl Transaction {
                     return;
                 }
             }
+            self.inner
+                .reviewed_supported
+                .set(line.split_whitespace().any(|token| token == "reviewed=1"));
             self.send_next_command();
             return;
         }
@@ -527,7 +540,7 @@ impl Transaction {
 /// The package manager this build drives; the helper must report the same.
 const EXPECTED_BACKEND: &str = if cfg!(feature = "apk") { "apk" } else { "xbps" };
 
-/// Longest line read from the helper; longer ones continue as further lines.
+/// Longest line read from the helper; oversized records are discarded.
 const MAX_LINE_BYTES: usize = 64 * 1024;
 /// Lines handled per GTK poll, so a flood cannot starve the main loop.
 const MAX_LINES_PER_POLL: usize = 256;
@@ -544,6 +557,17 @@ fn for_each_line_lossy(reader: impl std::io::Read, mut f: impl FnMut(String) -> 
         match limited.read_until(b'\n', &mut buf) {
             Ok(0) | Err(_) => return,
             Ok(_) => {}
+        }
+        if buf.len() == MAX_LINE_BYTES && !buf.ends_with(b"\n") {
+            // Discard the rest of this physical record. A continuation of a
+            // LOG record can never become a separate protocol response.
+            if reader.skip_until(b'\n').is_err() {
+                return;
+            }
+            if !f("LOG Oversized helper record omitted".into()) {
+                return;
+            }
+            continue;
         }
         while matches!(buf.last(), Some(b'\n' | b'\r')) {
             buf.pop();
@@ -650,6 +674,52 @@ mod tests {
         assert_eq!(txn.inner.batches.borrow()[0].commands.len(), 1);
         txn.fail_all_batches();
         assert_eq!(result.get(), Some(false));
+    }
+
+    #[test]
+    fn oversized_records_never_become_protocol_lines() {
+        let mut input = b"LOG ".to_vec();
+        input.extend(std::iter::repeat_n(b'a', MAX_LINE_BYTES + 10));
+        input.extend(b"\nOK\nERROR tail\n");
+        let mut lines = Vec::new();
+        for_each_line_lossy(&input[..], |line| {
+            lines.push(line);
+            true
+        });
+        assert_eq!(
+            lines,
+            ["LOG Oversized helper record omitted", "OK", "ERROR tail"]
+        );
+        // A continuation that happens to look like a response is dropped.
+        let mut input = vec![b'x'; MAX_LINE_BYTES];
+        input.extend(b"OK\n");
+        let mut lines = Vec::new();
+        for_each_line_lossy(&input[..], |line| {
+            lines.push(line);
+            true
+        });
+        assert_eq!(lines, ["LOG Oversized helper record omitted"]);
+    }
+
+    #[test]
+    fn reviewed_commands_are_refused_by_a_helper_without_the_capability() {
+        let txn = Transaction::without_poll();
+        let result = Rc::new(Cell::new(None));
+        let callback = result.clone();
+        txn.inner.batches.borrow_mut().push_back(Batch {
+            commands: VecDeque::from(["INSTALL a @EXPECT a-1_1:install".into()]),
+            on_finished: Some(Box::new(move |ok| callback.set(Some(ok)))),
+        });
+        txn.handle_line("READY");
+        assert_eq!(result.get(), Some(false));
+        assert!(!txn.inner.reviewed_supported.get());
+    }
+
+    #[test]
+    fn reviewed_commands_are_sent_once_the_helper_advertises_them() {
+        let txn = Transaction::without_poll();
+        txn.handle_line(&format!("READY backend={EXPECTED_BACKEND} reviewed=1"));
+        assert!(txn.inner.reviewed_supported.get());
     }
 
     /// Scratch directory under the system temp dir, removed on drop.

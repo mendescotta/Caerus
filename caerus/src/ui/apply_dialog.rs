@@ -234,6 +234,9 @@ fn set_phase_chip(chip: &gtk::Label, state: ChipState) {
 fn requested_names(commands: &[String]) -> Vec<String> {
     let mut names = std::collections::BTreeSet::new();
     for command in commands {
+        let command = command
+            .split_once(" @EXPECT ")
+            .map_or(command.as_str(), |(cmd, _)| cmd);
         let (verb, rest) = command.split_once(' ').unwrap_or((command, ""));
         // Forced variants target the same packages as their plain verbs.
         let verb = verb.strip_suffix("_FORCE").unwrap_or(verb);
@@ -851,6 +854,14 @@ done
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reviewed_plan_is_not_a_package_row() {
+        assert_eq!(
+            requested_names(&["INSTALL a @EXPECT a-1_1:install".into()]),
+            ["a"]
+        );
+    }
+
     #[test]
     fn partial_failure_preserves_completed_and_unprocessed_states() {
         assert_eq!(ResultState::Completed.finish(false), ResultState::Completed);

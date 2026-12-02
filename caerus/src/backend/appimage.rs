@@ -282,10 +282,17 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Bounded by `EXTRACT_TIMEOUT`: the runtime is the AppImage's own code, so
 /// one that never exits (or isn't a well-behaved runtime) is killed rather
 /// than leaving the integration, and the Add button, waiting forever.
-fn extract_matching(source: &Path, dir: &Path, pattern: &str) -> Result<(), String> {
-    match static_offset(source) {
-        Some(offset) => extract_matching_static(source, dir, pattern, offset),
-        None => extract_matching_running(source, dir, pattern),
+enum Extractor<'a> {
+    Static(&'a Path, u64),
+    Runtime(&'a Path),
+}
+
+impl Extractor<'_> {
+    fn extract(&self, dir: &Path, pattern: &str) -> Result<(), String> {
+        match self {
+            Self::Static(path, offset) => extract_matching_static(path, dir, pattern, *offset),
+            Self::Runtime(path) => extract_matching_running(path, dir, pattern),
+        }
     }
 }
 
@@ -514,7 +521,7 @@ fn image_relative(link_dir: &Path, target: &Path) -> Option<PathBuf> {
 /// each link's target in turn, since a pattern extraction leaves a link
 /// to a nested file dangling. Returns the last path reached; a hop that
 /// would leave the image or can't be extracted stops the walk there.
-fn follow_links(source: &Path, dir: &Path, mut relative: PathBuf) -> PathBuf {
+fn follow_links(source: &Extractor<'_>, dir: &Path, mut relative: PathBuf) -> PathBuf {
     let root = dir.join("squashfs-root");
     for _ in 0..4 {
         let Ok(target) = std::fs::read_link(root.join(&relative)) else {
@@ -527,7 +534,7 @@ fn follow_links(source: &Path, dir: &Path, mut relative: PathBuf) -> PathBuf {
         let Some(pattern) = next.to_str().filter(|p| icon_pattern(p).is_some()) else {
             break;
         };
-        if extract_matching(source, dir, pattern).is_err() {
+        if source.extract(dir, pattern).is_err() {
             break;
         }
         relative = next;
@@ -537,9 +544,9 @@ fn follow_links(source: &Path, dir: &Path, mut relative: PathBuf) -> PathBuf {
 
 /// Extracts the icon `icon` names. Root-level icons are often symlinks
 /// into `usr/share/icons`, which are followed (see `follow_links`).
-fn extract_icon(source: &Path, dir: &Path, icon: &str) -> Option<(PathBuf, String)> {
+fn extract_icon(source: &Extractor<'_>, dir: &Path, icon: &str) -> Option<(PathBuf, String)> {
     let root = dir.join("squashfs-root");
-    extract_matching(source, dir, &icon_pattern(icon)?).ok()?;
+    source.extract(dir, &icon_pattern(icon)?).ok()?;
     for candidate in [
         PathBuf::from(icon),
         PathBuf::from(format!("{icon}.png")),
@@ -553,7 +560,7 @@ fn extract_icon(source: &Path, dir: &Path, icon: &str) -> Option<(PathBuf, Strin
 /// Reads the root desktop entry `name`. It may be a symlink into
 /// `usr/share/applications`, which is followed (see `follow_links`); the
 /// file finally read must be a regular file inside the image.
-fn read_desktop_entry(source: &Path, dir: &Path, name: &Path) -> Option<String> {
+fn read_desktop_entry(source: &Extractor<'_>, dir: &Path, name: &Path) -> Option<String> {
     let root = dir.join("squashfs-root");
     let real_root = root.canonicalize().ok()?;
     let target = follow_links(source, dir, name.to_path_buf());
@@ -631,7 +638,7 @@ fn exec_capable_runner_dir(preferred: &Path) -> Result<(PathBuf, Option<ScratchG
 /// Extracts only `source_path`'s root desktop entry and its icon (never
 /// the whole image). Fails, touching nothing, if the file can't be
 /// extracted or carries no desktop entry.
-fn extract(source_path: &Path) -> Result<Extracted, String> {
+fn extract(source_path: &Path, allow_runtime: bool) -> Result<Extracted, String> {
     use std::os::unix::fs::OpenOptionsExt;
     // Extraction runs the file itself, so never run one that isn't an
     // AppImage: an arbitrary program or script renamed `.AppImage` would
@@ -647,10 +654,17 @@ fn extract(source_path: &Path) -> Result<Extracted, String> {
         .map_err(|e| format!("could not create a scratch directory: {e}"))?;
     let scratch = ScratchGuard(tmp_dir.clone());
     let mut runner_scratch = None;
-    let mut runner = tmp_dir.join("runner.AppImage");
+    let runner;
     // A squashfs image is read in place by `unsquashfs`: no copy is needed
     // because nothing is started.
-    if static_offset(source_path).is_none() {
+    let extractor = if let Some(offset) = static_offset(source_path) {
+        Extractor::Static(source_path, offset)
+    } else {
+        if !allow_runtime {
+            return Err(
+                "The AppImage now requires execution. Add it again to review this change.".into(),
+            );
+        }
         let (runner_dir, guard) = exec_capable_runner_dir(&tmp_dir)?;
         runner_scratch = guard;
         runner = runner_dir.join("runner.AppImage");
@@ -664,17 +678,13 @@ fn extract(source_path: &Path) -> Result<Extracted, String> {
             .map_err(|e| format!("could not read {}: {e}", source_path.display()))?;
         std::io::copy(&mut input, &mut out)
             .map_err(|e| format!("could not stage {}: {e}", source_path.display()))?;
-    }
+        Extractor::Runtime(&runner)
+    };
     let work_dir = tmp_dir.join("work");
     std::fs::create_dir(&work_dir)
         .map_err(|e| format!("could not create {}: {e}", work_dir.display()))?;
     let tmp_dir = work_dir;
-    let source_path = if runner.exists() {
-        runner.as_path()
-    } else {
-        source_path
-    };
-    extract_matching(source_path, &tmp_dir, "*.desktop")?;
+    extractor.extract(&tmp_dir, "*.desktop")?;
 
     let squashfs_root = tmp_dir.join("squashfs-root");
     let desktop_file = std::fs::read_dir(&squashfs_root)
@@ -691,7 +701,7 @@ fn extract(source_path: &Path) -> Result<Extracted, String> {
             source_path.display()
         ));
     };
-    let Some(desktop_contents) = read_desktop_entry(source_path, &tmp_dir, &desktop_file) else {
+    let Some(desktop_contents) = read_desktop_entry(&extractor, &tmp_dir, &desktop_file) else {
         return Err(format!(
             "could not read the desktop entry inside {}",
             source_path.display()
@@ -701,7 +711,7 @@ fn extract(source_path: &Path) -> Result<Extracted, String> {
     let icon = entry
         .icon
         .as_deref()
-        .and_then(|icon| extract_icon(source_path, &tmp_dir, icon));
+        .and_then(|icon| extract_icon(&extractor, &tmp_dir, icon));
     Ok(Extracted {
         entry,
         icon,
@@ -870,14 +880,15 @@ fn install(
     if let Err(e) = staged {
         // Whatever reached the staging path must go back (a moved source)
         // or be removed (a copy), never just deleted.
-        if moved {
-            discard_staged(true);
+        let restore = if moved {
+            discard_staged(true).unwrap_or_default()
         } else {
             let _ = std::fs::remove_file(&appimage_staged);
             discard_staged(false);
-        }
+            String::new()
+        };
         return Err(format!(
-            "could not {} the AppImage into {}: {e}",
+            "could not {} the AppImage into {}: {e}{restore}",
             if target.keep_source { "copy" } else { "move" },
             dest_dir.display()
         ));
@@ -1009,7 +1020,15 @@ fn extension_of(path: &Path) -> &str {
 /// outright in a read-only folder). An AppImage that is already integrated,
 /// directly or through a link, is refused rather than moved to a new id,
 /// which would break the existing launcher.
+#[cfg(test)]
 pub fn integrate(source_path: &Path) -> Result<AppImageApp, String> {
+    integrate_with_consent(source_path, true)
+}
+
+pub fn integrate_with_consent(
+    source_path: &Path,
+    allow_runtime: bool,
+) -> Result<AppImageApp, String> {
     let _lock = writer_lock()?;
     let resolved = source_path
         .canonicalize()
@@ -1026,16 +1045,20 @@ pub fn integrate(source_path: &Path) -> Result<AppImageApp, String> {
     let is_link = source_path
         .symlink_metadata()
         .is_ok_and(|meta| meta.file_type().is_symlink());
-    integrate_file(&resolved, is_link)
+    integrate_file(&resolved, is_link, allow_runtime)
 }
 
-fn integrate_file(source_path: &Path, keep_source: bool) -> Result<AppImageApp, String> {
+fn integrate_file(
+    source_path: &Path,
+    keep_source: bool,
+    allow_runtime: bool,
+) -> Result<AppImageApp, String> {
     let file_name = source_path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| "AppImage path has no file name".to_string())?
         .to_string();
-    let extracted = extract(source_path)?;
+    let extracted = extract(source_path, allow_runtime)?;
     let extension = safe_extension(source_path);
     let id = allocate_id(&file_name, &extension);
     let update_source = read_upd_info_from_path(source_path)
@@ -1070,7 +1093,7 @@ pub(crate) fn replace(
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or_else(|| "the installed app has no desktop file name".to_string())?;
-    let extracted = extract(source_path)?;
+    let extracted = extract(source_path, true)?;
     let _lock = writer_lock()?;
     install(
         source_path,
@@ -1566,6 +1589,16 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o111, 0o111);
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn static_only_add_refuses_a_runtime_only_file() {
+        let env = TestEnv::new("static-only");
+        let path = env.source_dir().join("runtime.AppImage");
+        write_fixture_appimage(&path, DESKTOP_WITHOUT_ICON);
+        assert!(integrate_with_consent(&path, false).is_err());
+        assert!(path.exists());
     }
 
     #[test]

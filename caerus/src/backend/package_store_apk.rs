@@ -1111,6 +1111,10 @@ fn preview(ops: &[PreviewOp]) -> Result<TransactionPreview, TransactionError> {
     command
         .env("LC_ALL", "C")
         .args([verb, "--simulate", "--no-progress"]);
+    if verb == "upgrade" {
+        // The helper never self-upgrades apk mid-transaction; preview the same plan.
+        command.arg("--no-self-upgrade");
+    }
     if !full_upgrade {
         command.arg("--");
     }
