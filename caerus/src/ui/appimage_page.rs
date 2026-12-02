@@ -161,11 +161,17 @@ impl State {
         match status {
             CheckStatus::Running(_) => {
                 parts.check.set_sensitive(false);
+                // Nothing to apply until this check reports: an earlier
+                // result's Update button would do nothing meanwhile.
+                parts.update.set_visible(false);
                 parts.set_detail("Checking for updates…");
             }
             CheckStatus::Done(check) => {
-                parts.check.set_sensitive(true);
                 parts.show_check(app, &check);
+                // An app being updated or removed keeps its buttons off.
+                if self.busy.get(&app.desktop_path).is_none() {
+                    parts.set_busy(false);
+                }
             }
         }
     }
