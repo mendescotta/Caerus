@@ -139,6 +139,34 @@ fn sanitize_id(file_name: &str) -> String {
     id.trim_matches('-').to_string()
 }
 
+/// Whether `app`'s recorded binary is one this module could have installed:
+/// an absolute, `..`-free path directly inside `~/Applications`, named after
+/// the desktop entry's id, that is not a directory. The desktop file is user
+/// editable data, so its path is never trusted for a mutation without this.
+fn is_managed_binary(app: &AppImageApp) -> bool {
+    let path = &app.appimage_path;
+    let id = app
+        .desktop_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let root = home_applications_dir();
+    path.is_absolute()
+        && root.is_absolute()
+        && !path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        && path.parent() == Some(root.as_path())
+        && !id.is_empty()
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(&format!("{id}.")))
+        && path
+            .symlink_metadata()
+            .map_or(true, |m| !m.file_type().is_dir())
+}
+
 fn vendor_key(contents: &str, key: &str) -> Option<String> {
     contents.lines().find_map(|line| {
         let (k, v) = line.split_once('=')?;
@@ -457,24 +485,32 @@ fn extract(source_path: &Path) -> Result<Extracted, String> {
     if !has_appimage_magic(source_path) {
         return Err(format!("{} is not an AppImage", source_path.display()));
     }
-    // Browser-downloaded AppImages are typically saved mode 0644; make sure
-    // the file is executable before relying on it to run its own
-    // `--appimage-extract` self-extraction.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(source_path) {
-            let mut perms = meta.permissions();
-            if perms.mode() & 0o100 == 0 {
-                perms.set_mode(perms.mode() | 0o100);
-                let _ = std::fs::set_permissions(source_path, perms);
-            }
-        }
-    }
-
+    // Reading the desktop entry means running the AppImage's own runtime, so
+    // run a private copy: the user's file keeps its mode (browser downloads
+    // are typically 0644 and stay that way if integration fails), and the
+    // executable bit is only set on the staged file at commit.
     let tmp_dir = unique_scratch_dir("caerus-appimage-extract")
         .map_err(|e| format!("could not create a scratch directory: {e}"))?;
     let scratch = ScratchGuard(tmp_dir.clone());
+    let runner = tmp_dir.join("runner.AppImage");
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&runner)
+            .map_err(|e| format!("could not stage {}: {e}", source_path.display()))?;
+        let mut input = std::fs::File::open(source_path)
+            .map_err(|e| format!("could not read {}: {e}", source_path.display()))?;
+        std::io::copy(&mut input, &mut out)
+            .map_err(|e| format!("could not stage {}: {e}", source_path.display()))?;
+    }
+    let work_dir = tmp_dir.join("work");
+    std::fs::create_dir(&work_dir)
+        .map_err(|e| format!("could not create {}: {e}", work_dir.display()))?;
+    let tmp_dir = work_dir;
+    let source_path = runner.as_path();
     extract_matching(source_path, &tmp_dir, "*.desktop")?;
 
     let squashfs_root = tmp_dir.join("squashfs-root");
@@ -543,6 +579,22 @@ fn install(
         .name
         .clone()
         .unwrap_or_else(|| id.to_string());
+    if !home_applications_dir().is_absolute() || !data_home().is_absolute() {
+        return Err(
+            "HOME or XDG_DATA_HOME is not an absolute path; refusing to \
+                    install into a relative location"
+                .to_string(),
+        );
+    }
+    if let Some(old) = target.replacing {
+        if !is_managed_binary(old) {
+            return Err(format!(
+                "{} is not a Caerus-managed AppImage location; remove the stale \
+                 launcher and add the application again",
+                old.appimage_path.display()
+            ));
+        }
+    }
     let appimage_dest = match target.replacing {
         Some(old) => old.appimage_path.clone(),
         None => home_applications_dir().join(format!("{id}.{}", safe_extension(source_path))),
@@ -633,6 +685,15 @@ fn install(
     } else {
         move_file(source_path, &appimage_staged)
     };
+    // The user's file may be a 0644 download; the installed one must run.
+    let staged = staged.and_then(|()| {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&appimage_staged)?.permissions().mode();
+        std::fs::set_permissions(
+            &appimage_staged,
+            std::fs::Permissions::from_mode(mode | 0o755),
+        )
+    });
     if let Err(e) = staged {
         let _ = std::fs::remove_file(&appimage_staged);
         discard_staged(false);
@@ -909,7 +970,14 @@ fn trash_or_delete(path: &Path) -> Result<(), String> {
 /// There is deliberately no permanent-delete fallback (see
 /// `trash_or_delete`); a failure leaves the remaining files in place.
 pub fn remove(app: &AppImageApp) -> Result<(), String> {
-    remove_with(app, trash_or_delete)
+    if is_managed_binary(app) {
+        return remove_with(app, trash_or_delete);
+    }
+    // The recorded path is outside what Caerus manages (stale or edited
+    // metadata): never trash it, but still let the launcher be cleaned up.
+    let mut launcher_only = app.clone();
+    launcher_only.appimage_path = PathBuf::new();
+    remove_with(&launcher_only, trash_or_delete)
 }
 
 /// The AppImage goes first: `list_integrated` finds apps only through

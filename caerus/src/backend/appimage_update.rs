@@ -181,8 +181,9 @@ fn check_github(
             Some((name, url))
         })
         .collect();
-    let Some((asset_name, download_url)) = find_matching_asset(&assets, asset_glob) else {
-        return UpdateCheck::CheckFailed(format!("no release asset matches pattern {asset_glob}"));
+    let (asset_name, download_url) = match find_matching_asset(&assets, asset_glob) {
+        Ok(found) => found,
+        Err(e) => return UpdateCheck::CheckFailed(e),
     };
     if !download_url.starts_with("https://") {
         return UpdateCheck::CheckFailed(format!(
@@ -192,11 +193,15 @@ fn check_github(
     let asset = raw_assets
         .iter()
         .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(asset_name.as_str()));
+    let sha256 = match asset.map(asset_sha256).transpose() {
+        Ok(digest) => digest.flatten(),
+        Err(e) => return UpdateCheck::CheckFailed(e),
+    };
     let release = Release {
         tag: tag_name.to_string(),
         download_url: download_url.clone(),
         revision: asset.map(asset_revision).unwrap_or_default(),
-        sha256: asset.and_then(asset_sha256),
+        sha256,
         size: asset
             .and_then(|a| a.get("size"))
             .and_then(serde_json::Value::as_u64)
@@ -226,11 +231,26 @@ fn check_github(
 }
 
 /// GitHub's `"digest": "sha256:<hex>"` for an asset, as lowercase hex.
-/// Anything else (no digest, another algorithm, malformed hex) is `None`.
-fn asset_sha256(asset: &serde_json::Value) -> Option<String> {
-    let hex = asset.get("digest")?.as_str()?.strip_prefix("sha256:")?;
-    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| hex.to_ascii_lowercase())
+/// An asset with no digest is `Ok(None)` (legacy uploads carry none). A digest
+/// that is present but unusable, whether another algorithm or malformed hex,
+/// is an error: skipping the check then would silently drop verification.
+fn asset_sha256(asset: &serde_json::Value) -> Result<Option<String>, String> {
+    let Some(digest) = asset.get("digest").filter(|d| !d.is_null()) else {
+        return Ok(None);
+    };
+    let digest = digest
+        .as_str()
+        .ok_or("the release asset's digest is not a string")?;
+    let hex = digest
+        .strip_prefix("sha256:")
+        .ok_or_else(|| format!("unsupported digest {digest:?}: only sha256 can be verified"))?;
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(Some(hex.to_ascii_lowercase()))
+    } else {
+        Err(format!(
+            "the release asset's digest {digest:?} is malformed"
+        ))
+    }
 }
 
 /// A GitHub owner, repository or tag name as it may appear in an API path:
@@ -701,11 +721,15 @@ printf '{"tag_name":"v1.0.0","assets":[{"name":"App-1.0.0.AppImage","browser_dow
         let asset = |digest: &str| serde_json::json!({ "digest": digest });
         assert_eq!(
             asset_sha256(&asset(&format!("sha256:{}", hex.to_uppercase()))),
-            Some(hex.clone())
+            Ok(Some(hex.clone()))
         );
-        assert_eq!(asset_sha256(&asset(&format!("sha512:{hex}"))), None);
-        assert_eq!(asset_sha256(&asset("sha256:abc")), None);
-        assert_eq!(asset_sha256(&serde_json::json!({ "digest": null })), None);
+        assert!(asset_sha256(&asset(&format!("sha512:{hex}"))).is_err());
+        assert!(asset_sha256(&asset("sha256:abc")).is_err());
+        assert_eq!(
+            asset_sha256(&serde_json::json!({ "digest": null })),
+            Ok(None)
+        );
+        assert_eq!(asset_sha256(&serde_json::json!({})), Ok(None));
     }
 
     #[test]

@@ -153,6 +153,8 @@ impl PackageStore {
     pub fn connect_load_finished(&self, f: impl Fn(u32) + 'static) {
         self.inner.finished.borrow_mut().push(Box::new(f));
     }
+    /// APK inventories are read in one query and never load partially.
+    pub fn connect_load_warning(&self, _f: impl Fn(&str) + 'static) {}
     pub fn connect_load_error(&self, f: impl Fn(&str) + 'static) {
         self.inner.errors.borrow_mut().push(Box::new(f));
     }
@@ -1194,11 +1196,19 @@ fn parse_simulation(
 > {
     use crate::backend::transaction_preview::TransAction;
     let mut items = Vec::new();
+    let mut expected_total = None;
     for line in output.lines().map(str::trim) {
         if !line.starts_with('(') {
             continue;
         }
-        let (_, rest) = line.split_once(')')?;
+        let (counter, rest) = line.split_once(')')?;
+        let (ordinal, total) = counter.trim_start_matches('(').split_once('/')?;
+        let (ordinal, total): (usize, usize) = (ordinal.parse().ok()?, total.parse().ok()?);
+        // The plan must be numbered 1..=total without gaps or repeats.
+        if ordinal != items.len() + 1 || ordinal > total {
+            return None;
+        }
+        expected_total = Some(total);
         let (verb, package) = rest.trim().split_once(' ')?;
         let (name, version) = package.split_once(' ')?;
         let action = match verb {
@@ -1215,13 +1225,16 @@ fn parse_simulation(
         let version = version.rsplit_once(" -> ").map_or(version, |(_, new)| new);
         items.push((name.to_owned(), version.to_owned(), action));
     }
-    if items.is_empty() && (output.contains("OK") || output.contains("No changes")) {
-        Some(items)
-    } else if items.is_empty() {
-        None
-    } else {
-        Some(items)
+    if items.is_empty() {
+        // A genuine no-op prints only the summary line.
+        let no_op = output
+            .lines()
+            .map(str::trim)
+            .any(|l| l.starts_with("OK:") || l == "No changes");
+        return no_op.then_some(items);
     }
+    // A truncated plan (fewer rows than announced) must not be confirmable.
+    (expected_total == Some(items.len())).then_some(items)
 }
 
 /// `apk del` exits successfully but only drops the world constraint when other
@@ -1411,7 +1424,7 @@ mod tests {
 
     #[test]
     fn parses_all_solver_actions_in_apk_output() {
-        let output = "(1/2) Installing dep (1.0-r0)\n(2/2) Upgrading app (2.0-r0 -> 3.0-r0)\n(1/3) Purging old (1.0-r0)\n";
+        let output = "(1/3) Installing dep (1.0-r0)\n(2/3) Upgrading app (2.0-r0 -> 3.0-r0)\n(3/3) Purging old (1.0-r0)\n";
         let plan = parse_simulation(output).unwrap();
         assert_eq!(plan.len(), 3);
         assert_eq!(plan[0].0, "dep");
@@ -1485,4 +1498,10 @@ mod availability_tests {
             .iter()
             .all(|(_, p)| p.name != "firefox"));
     }
+}
+
+#[test]
+fn review_incomplete_numbered_simulation_is_refused() {
+    let output = "(1/2) Installing alpha (1.0-r0)\nOK: 12 MiB in 2 packages\n";
+    assert!(parse_simulation(output).is_none());
 }

@@ -45,6 +45,39 @@ class UserInstallTest(unittest.TestCase):
                 self.assertTrue(result.exists(), "the registered launcher must run the fake app")
                 self.assertEqual(json.loads(result.read_text()), [str(binary)])
 
+    def test_existing_shared_icons_survive_install_and_uninstall(self):
+        if os.getuid() == 0:
+            self.skipTest("the user installer intentionally refuses root")
+        source = Path(__file__).resolve().parents[1]
+        icons = sorted((source / "caerus/data/icons/hicolor/scalable").rglob("*.svg"))
+        shared = [i for i in icons if i.parent.name != "apps"]
+        if not shared:
+            self.skipTest("no shared symbolic icons shipped")
+        with tempfile.TemporaryDirectory(prefix="caerus-install-") as tmp:
+            root = Path(tmp)
+            checkout = root / "checkout"
+            binary = checkout / "target/release/caerus"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o755)
+            (checkout / "caerus").mkdir()
+            (checkout / "caerus/data").symlink_to(source / "caerus/data", target_is_directory=True)
+            shutil.copyfile(source / "install.sh", checkout / "install.sh")
+            data = root / "data"
+            rel = shared[0].relative_to(source / "caerus/data/icons")
+            theirs = data / "icons" / rel
+            theirs.parent.mkdir(parents=True)
+            theirs.write_text("someone else's icon")
+            env = dict(os.environ, XDG_DATA_HOME=str(data))
+            run = lambda *a: subprocess.run(["sh", str(checkout / "install.sh"), *a], env=env, check=True, capture_output=True)
+            run("--user")
+            self.assertEqual(theirs.read_text(), "someone else's icon")
+            if len(shared) > 1:
+                ours = data / "icons" / shared[1].relative_to(source / "caerus/data/icons")
+                self.assertTrue(ours.is_symlink())
+            run("--user", "--uninstall")
+            self.assertEqual(theirs.read_text(), "someone else's icon")
+
 
 if __name__ == "__main__":
     unittest.main()

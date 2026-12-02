@@ -93,6 +93,13 @@ are rejected because helper discovery and polkit authorization use fixed paths.
 To remove an older install from another prefix, run
 `PREFIX=/usr/local ./install.sh --uninstall` as root.
 
+A release build only uses the root-owned `/usr/libexec/caerus-helper` and
+`/usr/bin/pkexec`. To run a build tree that has no system install, set
+`CAERUS_DEV=1`: the helper is then also looked up beside the binary, through
+`CAERUS_HELPER_PATH` and in `PATH`. `./install.sh --user` launchers and the
+bootstrap script's "run" choices set it for you; debug builds always behave
+this way.
+
 ## APK backend (Chimera, Alpine)
 
 The helper detects Chimera, Alpine and their derivatives (`ID_LIKE`)

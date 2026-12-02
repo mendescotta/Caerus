@@ -724,30 +724,52 @@ impl AppImagePage {
                 dialog.open(parent.as_ref(), gio::Cancellable::NONE, move |result| {
                     let Ok(file) = result else { return };
                     let Some(path) = file.path() else { return };
-                    // `integrate` runs the AppImage's own
-                    // `--appimage-extract` (unpacking the whole squashfs)
-                    // and may copy the file across filesystems — on the
-                    // GTK main thread, a 100+ MB AppImage freezes the
-                    // window for seconds. Only the plain-data result
-                    // crosses back; `store.reload()` (GObject list splice)
-                    // stays on the main thread, same as Check/Apply.
-                    button.set_sensitive(false);
-                    let button = button.clone();
+                    // Reading an AppImage's menu entry means running its own
+                    // code with this user's permissions, so ask first.
+                    let ask = gtk::AlertDialog::builder()
+                        .modal(true)
+                        .message("Run this AppImage to add it?")
+                        .detail(format!(
+                            "Caerus has to start {} to read its menu entry and icon. \
+                             The program runs with your permissions and can reach your \
+                             files and the network. Only continue if you trust where \
+                             it came from.",
+                            path.display()
+                        ))
+                        .buttons(["Cancel", "Run and Add"])
+                        .cancel_button(0)
+                        .default_button(0)
+                        .build();
+                    let parent = button.root().and_downcast::<gtk::Window>();
                     let state = state.clone();
-                    run_async(
-                        move || crate::backend::appimage::integrate(&path),
-                        move |result| {
-                            button.set_sensitive(true);
-                            let Some(state) = state.upgrade() else { return };
-                            match result.and_then(|r| r) {
-                                Ok(_) => {
-                                    state.clear_error();
-                                    state.store.reload();
+                    let button = button.clone();
+                    ask.choose(parent.as_ref(), gio::Cancellable::NONE, move |choice| {
+                        if choice.ok() != Some(1) {
+                            return;
+                        }
+                        // `integrate` runs the AppImage's own
+                        // `--appimage-extract` (unpacking the whole squashfs)
+                        // and may copy the file across filesystems — on the
+                        // GTK main thread, a 100+ MB AppImage freezes the
+                        // window for seconds. Only the plain-data result
+                        // crosses back; `store.reload()` (GObject list splice)
+                        // stays on the main thread, same as Check/Apply.
+                        button.set_sensitive(false);
+                        run_async(
+                            move || crate::backend::appimage::integrate(&path),
+                            move |result| {
+                                button.set_sensitive(true);
+                                let Some(state) = state.upgrade() else { return };
+                                match result.and_then(|r| r) {
+                                    Ok(_) => {
+                                        state.clear_error();
+                                        state.store.reload();
+                                    }
+                                    Err(e) => state.show_error(&e),
                                 }
-                                Err(e) => state.show_error(&e),
-                            }
-                        },
-                    );
+                            },
+                        );
+                    });
                 });
             });
         }
