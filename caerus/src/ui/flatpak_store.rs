@@ -30,8 +30,13 @@ fn app_of(obj: &glib::Object) -> FlatpakApp {
 
 /// An app's identity in the catalogue: the same ID can come from two
 /// remotes or on two branches.
-fn key(app: &FlatpakApp) -> (String, String, String) {
-    (app.id.clone(), app.branch.clone(), app.remote.clone())
+fn key(app: &FlatpakApp) -> (String, String, String, String) {
+    (
+        app.id.clone(),
+        app.arch.clone(),
+        app.branch.clone(),
+        app.remote.clone(),
+    )
 }
 
 fn display_name(app: &FlatpakApp) -> &str {
@@ -297,7 +302,7 @@ struct Inner {
     category_filter: gtk::CustomFilter,
     category_model: gtk::FilterListModel,
     app: AppPage,
-    current_app: RefCell<Option<(String, String, String)>>,
+    current_app: RefCell<Option<(String, String, String, String)>>,
     app_return: Cell<&'static str>,
     dirty: Cell<bool>,
 }
@@ -874,6 +879,19 @@ mod tests {
             })),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn store_selection_distinguishes_architectures() {
+        let app = FlatpakApp {
+            arch: "x86_64".into(),
+            ..FlatpakApp::default()
+        };
+        let other = FlatpakApp {
+            arch: "aarch64".into(),
+            ..app.clone()
+        };
+        assert_ne!(key(&app), key(&other));
     }
 
     #[test]

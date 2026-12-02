@@ -127,12 +127,17 @@ impl Checks {
 /// file (100+ MB across filesystems, say) would freeze the window for
 /// seconds. Only the plain-data result crosses back; `store.reload()` (a
 /// GObject list splice) stays on the main thread, same as Check/Apply.
-fn add_appimage(button: &gtk::Button, state: &std::rc::Weak<State>, path: std::path::PathBuf) {
+fn add_appimage(
+    button: &gtk::Button,
+    state: &std::rc::Weak<State>,
+    path: std::path::PathBuf,
+    allow_runtime: bool,
+) {
     button.set_sensitive(false);
     let button = button.clone();
     let state = state.clone();
     run_async(
-        move || crate::backend::appimage::integrate(&path),
+        move || crate::backend::appimage::integrate_with_consent(&path, allow_runtime),
         move |result| {
             button.set_sensitive(true);
             let Some(state) = state.upgrade() else { return };
@@ -752,7 +757,7 @@ impl AppImagePage {
                     // code with this user's permissions, so ask first.
                     if !crate::backend::appimage::extraction_runs_the_appimage(&path) {
                         // Read straight from the image: nothing is executed.
-                        add_appimage(&button, &state, path);
+                        add_appimage(&button, &state, path, false);
                         return;
                     }
                     let ask = gtk::AlertDialog::builder()
@@ -776,7 +781,7 @@ impl AppImagePage {
                         if choice.ok() != Some(1) {
                             return;
                         }
-                        add_appimage(&button, &state, path);
+                        add_appimage(&button, &state, path, true);
                     });
                 });
             });

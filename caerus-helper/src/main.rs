@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
+mod apk_guard;
 #[path = "../../shared/flatpak_args.rs"]
 mod flatpak_args;
 #[path = "../../shared/proc_ids.rs"]
 mod proc_ids;
 #[path = "../../shared/progress.rs"]
 mod progress;
+mod reviewed;
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
@@ -267,7 +269,15 @@ fn run_pkg_command(verb: &str, pkgs: &[String], err_msg: &str) {
 const EXPECT_MARK: &str = " @EXPECT ";
 
 /// Plan actions the GUI's preview and `xbps-* -n` both report.
-const REVIEWED_ACTIONS: &[&str] = &["install", "update", "reinstall", "remove"];
+const REVIEWED_ACTIONS: &[&str] = &[
+    "install",
+    "update",
+    "reinstall",
+    "remove",
+    "configure",
+    "hold",
+    "download",
+];
 
 fn split_expect(line: &str) -> (&str, Option<&str>) {
     match line.split_once(EXPECT_MARK) {
@@ -278,20 +288,21 @@ fn split_expect(line: &str) -> (&str, Option<&str>) {
 
 /// Sorted `pkgver:action` entries of an `xbps-install -n` / `xbps-remove -n`
 /// listing (`pkgver action arch repository installed-size download-size`).
-fn plan_entries(output: &str) -> Vec<String> {
-    let mut entries: Vec<String> = output
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let (pkgver, action) = (fields.next()?, fields.next()?);
-            REVIEWED_ACTIONS
-                .contains(&action)
-                .then(|| format!("{pkgver}:{action}"))
-        })
-        .collect();
+/// `None` if any non-blank row is not a recognized transaction row, so an
+/// unknown action can never be silently dropped from the comparison.
+fn plan_entries(output: &str) -> Option<Vec<String>> {
+    let mut entries = Vec::new();
+    for line in output.lines().filter(|l| !l.trim().is_empty()) {
+        let mut fields = line.split_whitespace();
+        let (pkgver, action) = (fields.next()?, fields.next()?);
+        if !REVIEWED_ACTIONS.contains(&action) {
+            return None;
+        }
+        entries.push(format!("{pkgver}:{action}"));
+    }
     entries.sort();
     entries.dedup();
-    entries
+    Some(entries)
 }
 
 fn same_plan(expected: &str, actual_output: &str) -> bool {
@@ -302,39 +313,7 @@ fn same_plan(expected: &str, actual_output: &str) -> bool {
         .collect();
     expected.sort();
     expected.dedup();
-    expected == plan_entries(actual_output)
-}
-
-/// Re-resolves the transaction with the package manager's dry run and checks
-/// it is exactly the one the user reviewed. Replies and returns `false` when
-/// it is not, so nothing is changed on a stale review.
-fn verify_reviewed_plan(verb: &str, pkgs: &[String], expected: &str) -> bool {
-    if !["INSTALL", "UPDATE", "REINSTALL", "REMOVE", "PURGE"].contains(&verb) {
-        return true;
-    }
-    let Some(base) = argv_for(verb) else {
-        return true;
-    };
-    let output = Command::new(base[0])
-        .arg("-n")
-        .args(&base[1..])
-        .args(pkgs)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .output();
-    let ok = match &output {
-        Ok(out) if out.status.success() => {
-            same_plan(expected, &String::from_utf8_lossy(&out.stdout))
-        }
-        _ => false,
-    };
-    if !ok {
-        respond_ok_or(
-            false,
-            "the transaction changed since it was reviewed; nothing was run. Review the changes again",
-        );
-    }
-    ok
+    plan_entries(actual_output).is_some_and(|actual| expected == actual)
 }
 
 fn respond_ok_or(success: bool, err_msg: &str) {
@@ -445,7 +424,6 @@ fn commit_all(staged: Vec<Staged>) -> Result<(), String> {
         };
         match result {
             Ok(()) => done.push(item.dest.display().to_string()),
-            Err(e) if item.create_new && e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => {
                 let committed = if done.is_empty() {
                     "no file was changed".to_string()
@@ -920,7 +898,7 @@ fn main() {
 
     // The GUI compares this with the backend it was built for before it
     // sends any command.
-    reply(&format!("READY backend={}", backend().name()));
+    reply(&format!("READY backend={} reviewed=1", backend().name()));
 
     let stdin = io::stdin();
     for line in stdin.lock().lines() {
@@ -944,11 +922,14 @@ fn main() {
         .encode();
         debug_assert!(progress::Event::parse(&event).is_some());
         reply(&event);
-        // Only XBPS can re-resolve its plan here; other backends ignore it.
-        if let Some(expected) = expected.filter(|_| backend() == Backend::Xbps) {
-            if !verify_reviewed_plan(verb, &split_pkgnames(rest), expected) {
-                continue;
-            }
+        if let Some(expected) = expected {
+            respond_result(reviewed::run(
+                backend(),
+                verb,
+                &split_pkgnames(rest),
+                expected,
+            ));
+            continue;
         }
         handle_line(line);
     }
@@ -958,10 +939,10 @@ fn main() {
 mod tests {
     use super::*;
 
-    struct RepoFixture(std::path::PathBuf);
+    pub(super) struct RepoFixture(std::path::PathBuf);
 
     impl RepoFixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
                 "caerus-helper-repos-{}-{}",
                 std::process::id(),
@@ -974,7 +955,7 @@ mod tests {
             Self(path)
         }
 
-        fn etc(&self) -> std::path::PathBuf {
+        pub(super) fn etc(&self) -> std::path::PathBuf {
             self.0.join("etc")
         }
 
@@ -987,6 +968,14 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn adding_a_repository_with_a_dangling_configuration_link_fails() {
+        let fixture = RepoFixture::new();
+        let conf = fixture.etc().join("90-caerus.conf");
+        std::os::unix::fs::symlink("missing.conf", &conf).unwrap();
+        assert!(add_repo_to("https://example.org/repo", &conf).is_err());
     }
 
     #[test]
@@ -1357,8 +1346,7 @@ mod tests {
     #[test]
     fn reviewed_plans_are_compared_against_the_dry_run() {
         let dry_run = "cmatrix-2.0_2 install x86_64 https://r/current 22656 9109\n\
-                       wtype-0.5_1 remove x86_64 https://r/current 25290 10152\n\
-                       odd-1_1 configure x86_64 https://r/current 1 1\n";
+                       wtype-0.5_1 remove x86_64 https://r/current 25290 10152\n";
         assert!(same_plan(
             "cmatrix-2.0_2:install,wtype-0.5_1:remove",
             dry_run
@@ -1375,6 +1363,10 @@ mod tests {
         assert!(!same_plan("cmatrix-2.0_2:install", dry_run));
         assert!(!same_plan("", dry_run));
         assert!(same_plan("", ""));
+        // An unrecognized or malformed row invalidates the whole dry run.
+        let odd = format!("{dry_run}odd-1_1 comment x86_64 https://r/current 1 1\n");
+        assert!(!same_plan("cmatrix-2.0_2:install,wtype-0.5_1:remove", &odd));
+        assert!(!same_plan("", "garbage\n"));
         assert_eq!(
             split_expect("INSTALL a b @EXPECT a-1_1:install"),
             ("INSTALL a b", Some("a-1_1:install"))
@@ -1395,7 +1387,7 @@ mod tests {
             return; // no repository data or xbps not installed in this environment
         }
         let text = String::from_utf8_lossy(&out.stdout);
-        let entries = plan_entries(&text);
+        let entries = plan_entries(&text).expect("recognized rows");
         assert!(
             entries
                 .iter()
