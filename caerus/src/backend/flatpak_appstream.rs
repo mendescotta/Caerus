@@ -14,6 +14,8 @@ use std::time::SystemTime;
 /// What AppStream says about one app.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AppMeta {
+    /// The untranslated `<name>`, for apps Flatpak lists without one.
+    pub name: String,
     pub summary: String,
     /// Paragraphs separated by blank lines; list items start with "• ".
     pub description: String,
@@ -46,7 +48,11 @@ pub fn appstream_dir(installation: &Path, remote: &str, arch: &str) -> PathBuf {
 /// re-parse tens of megabytes).
 pub fn load(dir: &Path) -> Result<Arc<Catalogue>, String> {
     static CACHE: Mutex<Vec<(PathBuf, SystemTime, Arc<Catalogue>)>> = Mutex::new(Vec::new());
-    let path = dir.join("appstream.xml");
+    // `active` is a symlink to the deployed commit, and the deployed file's
+    // mtime is always the epoch (OSTree checkouts): the resolved path is
+    // what changes when Flatpak deploys new data.
+    let path = std::fs::canonicalize(dir.join("appstream.xml"))
+        .map_err(|e| format!("no AppStream data in {}: {e}", dir.display()))?;
     let modified = std::fs::metadata(&path)
         .and_then(|m| m.modified())
         .map_err(|e| format!("no AppStream data at {}: {e}", path.display()))?;
@@ -62,17 +68,28 @@ pub fn load(dir: &Path) -> Result<Arc<Catalogue>, String> {
         std::fs::read(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
     let catalogue = Arc::new(parse(&xml, dir));
     if let Ok(mut cache) = CACHE.lock() {
-        cache.retain(|(cached, _, _)| *cached != path);
+        // One entry per remote: drop the commit this one replaced.
+        cache.retain(|(cached, _, _)| {
+            cached.parent().and_then(Path::parent) != path.parent().and_then(Path::parent)
+        });
         cache.push((path, modified, catalogue.clone()));
     }
     Ok(catalogue)
 }
 
 /// Whether `dir`'s AppStream data is missing or older than `max_age`.
+/// Age comes from the `.timestamp` file Flatpak touches beside `active` on
+/// every AppStream update (else the `active` link itself): the deployed
+/// `appstream.xml` always carries the epoch as its mtime.
 pub fn is_stale(dir: &Path, max_age: std::time::Duration) -> bool {
-    std::fs::metadata(dir.join("appstream.xml"))
-        .and_then(|m| m.modified())
-        .ok()
+    if !dir.join("appstream.xml").is_file() {
+        return true;
+    }
+    let stamp = dir.parent().map(|arch| arch.join(".timestamp"));
+    stamp
+        .and_then(|stamp| std::fs::metadata(stamp).ok())
+        .or_else(|| std::fs::symlink_metadata(dir).ok())
+        .and_then(|m| m.modified().ok())
         .and_then(|time| time.elapsed().ok())
         .is_none_or(|age| age > max_age)
 }
@@ -95,13 +112,23 @@ enum Text {
 #[derive(Default)]
 struct Component {
     id: String,
-    name: String,
     meta: AppMeta,
     /// The cached icon's file name and size.
     icon: Option<(String, u32)>,
     pending_icon_size: u32,
     paragraphs: Vec<String>,
-    seen_release: bool,
+}
+
+/// Keeps the newest release seen: catalogs usually list releases newest
+/// first, but not every metainfo file does.
+fn note_release(c: &mut Component, tag: &BytesStart) {
+    let time = attr(tag, b"timestamp")
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(0);
+    if c.meta.release_version.is_empty() || time > c.meta.release_time {
+        c.meta.release_version = attr(tag, b"version").unwrap_or_default();
+        c.meta.release_time = time;
+    }
 }
 
 fn attr(tag: &BytesStart, name: &[u8]) -> Option<String> {
@@ -187,31 +214,25 @@ pub fn parse(xml: &[u8], dir: &Path) -> Catalogue {
                         text_depth = stack.len();
                         text.clear();
                     }
-                    if name == b"release" && !c.seen_release {
-                        // Releases are listed newest first.
-                        c.seen_release = true;
-                        c.meta.release_version = attr(&tag, b"version").unwrap_or_default();
-                        c.meta.release_time = attr(&tag, b"timestamp")
-                            .and_then(|t| t.parse().ok())
-                            .unwrap_or(0);
+                    if name == b"release" {
+                        note_release(c, &tag);
                     }
                 }
                 stack.push(name);
             }
             Event::Empty(tag) => {
                 if let (Some(c), None) = (current.as_mut(), translated_depth) {
-                    if tag.name().as_ref() == b"release" && !c.seen_release {
-                        c.seen_release = true;
-                        c.meta.release_version = attr(&tag, b"version").unwrap_or_default();
-                        c.meta.release_time = attr(&tag, b"timestamp")
-                            .and_then(|t| t.parse().ok())
-                            .unwrap_or(0);
+                    if tag.name().as_ref() == b"release" {
+                        note_release(c, &tag);
                     }
                 }
             }
             Event::Text(t) if text_kind != Text::None && translated_depth.is_none() => {
-                if let Ok(t) = t.unescape() {
-                    text.push_str(&t);
+                // An entity XML doesn't define (`&nbsp;`) keeps the raw
+                // text rather than losing the whole chunk.
+                match t.unescape() {
+                    Ok(t) => text.push_str(&t),
+                    Err(_) => text.push_str(&String::from_utf8_lossy(&t)),
                 }
             }
             Event::CData(t) if text_kind != Text::None && translated_depth.is_none() => {
@@ -242,7 +263,7 @@ pub fn parse(xml: &[u8], dir: &Path) -> Catalogue {
                 let value = collapse(&text);
                 match text_kind {
                     Text::Id => c.id = value,
-                    Text::Name if c.name.is_empty() => c.name = value,
+                    Text::Name if c.meta.name.is_empty() => c.meta.name = value,
                     Text::Summary if c.meta.summary.is_empty() => c.meta.summary = value,
                     Text::License => c.meta.license = value,
                     Text::Homepage => c.meta.homepage = value,
@@ -395,7 +416,7 @@ mod tests {
       <p>Paint is a <em>simple</em>
          painting program.</p>
       <ul><li>Layers</li><li>Brushes</li></ul>
-      <p>Made with care.</p>
+      <p>Made&nbsp;with care.</p>
     </description>
     <description xml:lang="de"><p>Ein Malprogramm.</p></description>
     <developer><name>Example Team</name></developer>
@@ -407,8 +428,8 @@ mod tests {
     <url type="homepage">https://example.org/</url>
     <categories><category>Graphics</category><category>2DGraphics</category></categories>
     <releases>
-      <release timestamp="1790000000" version="2.1"/>
       <release timestamp="1780000000" version="2.0"><description><p>Old</p></description></release>
+      <release timestamp="1790000000" version="2.1"/>
     </releases>
   </component>
   <component type="desktop-application">
@@ -426,16 +447,20 @@ mod tests {
         std::fs::write(icons.join("org.example.Paint.png"), b"png").unwrap();
         let catalogue = parse(SAMPLE.as_bytes(), &dir);
         let paint = &catalogue["org.example.Paint"];
+        assert_eq!(paint.name, "Paint", "the untranslated name");
         assert_eq!(paint.summary, "Draw & paint pictures");
         assert_eq!(
             paint.description,
-            "Paint is a simple painting program.\n• Layers\n• Brushes\n\nMade with care."
+            "Paint is a simple painting program.\n• Layers\n• Brushes\n\nMade&nbsp;with care."
         );
         assert_eq!(paint.developer, "Example Team");
         assert_eq!(paint.license, "GPL-3.0-or-later");
         assert_eq!(paint.homepage, "https://example.org/");
         assert_eq!(paint.categories, ["Graphics", "2DGraphics"]);
-        assert_eq!(paint.release_version, "2.1");
+        assert_eq!(
+            paint.release_version, "2.1",
+            "the newest, not the first listed"
+        );
         assert_eq!(paint.release_time, 1_790_000_000);
         assert_eq!(
             paint.icon.as_deref(),
@@ -498,5 +523,35 @@ mod tests {
         assert_eq!(section(&cats(&["Game", "ArcadeGame"])), Some("Games"));
         assert_eq!(section(&cats(&["Audio", "Player"])), Some("Audio & Video"));
         assert_eq!(section(&cats(&["Chat"])), None);
+    }
+
+    #[test]
+    fn staleness_follows_the_timestamp_not_the_epoch_dated_file() {
+        let arch = std::env::temp_dir().join(format!("caerus-stale-{}", std::process::id()));
+        let commit = arch.join("0123abcd");
+        std::fs::create_dir_all(&commit).unwrap();
+        let xml = commit.join("appstream.xml");
+        std::fs::write(&xml, "<components/>").unwrap();
+        // OSTree deploys files with the epoch as their mtime.
+        std::fs::File::options()
+            .write(true)
+            .open(&xml)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        std::os::unix::fs::symlink("0123abcd", arch.join("active")).unwrap();
+        std::fs::write(arch.join(".timestamp"), b"").unwrap();
+        let week = std::time::Duration::from_secs(7 * 86400);
+        let active = arch.join("active");
+        assert!(!is_stale(&active, week), "just refreshed");
+        std::fs::File::options()
+            .write(true)
+            .open(arch.join(".timestamp"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - 2 * week)
+            .unwrap();
+        assert!(is_stale(&active, week), "two weeks old");
+        assert!(is_stale(&arch.join("missing"), week));
+        std::fs::remove_dir_all(&arch).unwrap();
     }
 }

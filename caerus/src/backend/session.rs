@@ -19,7 +19,7 @@ pub trait Session {
 /// `backend::flatpak_session` (feature on) and `flatpak_session_stub`
 /// (feature off) re-export this type, so callers keep importing it from
 /// `backend::flatpak_session` either way.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum FlatpakScope {
     #[default]
     User,
