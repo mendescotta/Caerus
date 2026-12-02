@@ -608,13 +608,56 @@ mod tests {
             let store = AppImageStore::new();
             let list = store.list();
             list.remove_all();
+            // A bound row, so the row handlers' captures are exercised too.
+            list.append(&AppImageAppObject::new(AppImageApp {
+                name: "Fixture".into(),
+                desktop_path: "/nonexistent/fixture.desktop".into(),
+                appimage_path: "/nonexistent/Fixture.AppImage".into(),
+                ..Default::default()
+            }));
             let weak = list.downgrade();
-            drop(AppImagePage::new(store));
+            let page = AppImagePage::new(store);
+            let window = gtk::Window::new();
+            window.set_default_size(600, 300);
+            window.set_child(Some(page.widget()));
+            window.present();
+            let context = glib::MainContext::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !has_button(page.widget(), "Check for Updates")
+                && std::time::Instant::now() < deadline
+            {
+                context.iteration(false);
+            }
+            assert!(
+                has_button(page.widget(), "Check for Updates"),
+                "the row was never set up, so its handlers weren't exercised"
+            );
+            window.destroy();
+            drop(window);
+            drop(page);
             drop(list);
+            while context.iteration(false) {}
             assert!(
                 weak.upgrade().is_none(),
                 "the AppImage page keeps its model and widget tree alive after drop"
             );
         });
+    }
+
+    fn has_button(widget: &gtk::Widget, label: &str) -> bool {
+        if widget
+            .downcast_ref::<gtk::Button>()
+            .is_some_and(|b| b.label().as_deref() == Some(label))
+        {
+            return true;
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            if has_button(&c, label) {
+                return true;
+            }
+            child = c.next_sibling();
+        }
+        false
     }
 }

@@ -50,11 +50,17 @@ pub(crate) fn run_on_gtk_thread(test: impl FnOnce() + Send + 'static) {
     let sender = GTK_THREAD.get_or_init(|| {
         let (sender, jobs) = mpsc::channel::<Request>();
         std::thread::spawn(move || {
-            gtk::init().expect("GTK tests require a display");
+            // An init failure fails every GTK test with its real reason.
+            let init = gtk::init().map_err(|e| format!("GTK tests require a display: {e}"));
             #[cfg(feature = "adwaita")]
-            adw::init().expect("GTK tests require libadwaita");
+            let init =
+                init.and_then(|()| adw::init().map_err(|e| format!("libadwaita init failed: {e}")));
             for (job, reply) in jobs {
-                let _ = reply.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)));
+                let outcome = match &init {
+                    Ok(()) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)),
+                    Err(e) => Err(Box::new(e.clone()) as Box<dyn std::any::Any + Send>),
+                };
+                let _ = reply.send(outcome);
             }
         });
         Mutex::new(sender)

@@ -6,12 +6,6 @@
 //! tag) so this third vocabulary can't false-positive match against those.
 use crate::backend::progress::Event;
 
-// Assumption, unverified on this host (no configured remotes to run a real
-// install against): Flatpak's `-v` output logs one line per app shaped like
-// "Installing <ref>/<arch>/<branch> from <remote>" (and "Updating"/
-// "Uninstalling"), and "Changes complete." on success. Confirm and adjust
-// against real `flatpak install/update/uninstall -v` output once a machine
-// with configured remotes is available.
 /// The application/runtime ID a Flatpak ref names: `org.example.App` for
 /// `org.example.App`, `org.example.App//stable` and
 /// `app/org.example.App/x86_64/stable` alike. A full ref's ID is the
@@ -29,6 +23,12 @@ pub fn ref_id(reference: &str) -> &str {
     }
 }
 
+// Assumption, unverified on this host (no configured remotes to run a real
+// install against): Flatpak's `-v` output logs one line per app shaped like
+// "Installing <ref>/<arch>/<branch> from <remote>" (and "Updating"/
+// "Uninstalling"), and "Changes complete." on success. Confirm and adjust
+// against real `flatpak install/update/uninstall -v` output once a machine
+// with configured remotes is available.
 pub fn parse_line(line: &str) -> Option<Event> {
     let line = line.trim();
     for stage in ["Installing", "Updating", "Uninstalling"] {

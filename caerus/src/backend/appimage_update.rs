@@ -16,7 +16,10 @@ pub struct Release {
     /// Identifies the asset's content (`<id>@<updated_at>` from the GitHub
     /// API), so a rolling release such as `continuous`, which replaces its
     /// asset under an unchanged tag, is still seen to have changed. Empty
-    /// when the API reported neither.
+    /// when the API reported neither. It is the revision seen at check
+    /// time: an asset replaced again between Check and Apply installs the
+    /// newer file under this older revision, and the next check offers that
+    /// build once more, which is harmless.
     pub revision: String,
 }
 
