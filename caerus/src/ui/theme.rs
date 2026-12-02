@@ -181,7 +181,6 @@ mod imp {
     use super::resolve::{self, Reports, Source};
     use super::{BuiltinTheme, ColorScheme, ROOT_CLASS};
     use gio::prelude::*;
-    use glib::translate::{ToGlibPtr, ToGlibPtrMut};
     use gtk::prelude::*;
     use std::cell::{Cell, RefCell};
 
@@ -414,20 +413,18 @@ mod imp {
     fn read_interface_scheme(settings: &gtk::Settings) -> Option<i32> {
         settings.find_property(INTERFACE_SCHEME)?;
         let value = settings.property_value(INTERFACE_SCHEME);
-        // SAFETY: the property is an enum, checked by `find_property` above;
-        // `value` holds that enum type.
-        Some(unsafe { glib::gobject_ffi::g_value_get_enum(value.to_glib_none().0) })
+        glib::EnumValue::from_value(&value).map(|(_, enum_value)| enum_value.value())
     }
 
     fn write_interface_scheme(settings: &gtk::Settings, enum_value: i32) {
         let Some(pspec) = settings.find_property(INTERFACE_SCHEME) else {
             return;
         };
-        let mut value = glib::Value::from_type(pspec.value_type());
-        // SAFETY: `value` was created with the property's own enum type.
-        unsafe {
-            glib::gobject_ffi::g_value_set_enum(value.to_glib_none_mut().0, enum_value);
-        }
+        let Some(value) = glib::EnumClass::with_type(pspec.value_type())
+            .and_then(|class| class.to_value(enum_value))
+        else {
+            return;
+        };
         settings.set_property_from_value(INTERFACE_SCHEME, &value);
     }
 

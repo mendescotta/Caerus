@@ -13,10 +13,16 @@ pub mod package_store;
 pub mod repo_names;
 pub mod transaction;
 pub mod transaction_preview;
+/// The only module allowed `unsafe`: Caerus's libxbps FFI.
+#[cfg(feature = "xbps")]
+#[allow(unsafe_code)]
+mod xbps_ffi;
 
 #[cfg(feature = "flatpak")]
 #[path = "../../../shared/flatpak_args.rs"]
 pub mod flatpak_args;
+#[path = "../../../shared/proc_ids.rs"]
+pub mod proc_ids;
 #[path = "../../../shared/progress.rs"]
 pub mod progress;
 
