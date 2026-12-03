@@ -74,7 +74,7 @@ class UserInstallTest(unittest.TestCase):
             manifest.parent.mkdir()
             manifest.write_text(str(shared[1].relative_to(icons)) + "\n")
             app_icon = data / "icons/hicolor/scalable/apps/org.voidlinux.caerus.svg"
-            env = dict(os.environ, XDG_DATA_HOME=str(data))
+            env = dict(os.environ, XDG_DATA_HOME=str(data), TZ="UTC0")
 
             def run(*args):
                 subprocess.run(
@@ -87,6 +87,7 @@ class UserInstallTest(unittest.TestCase):
             self.assertEqual(identical.read_bytes(), shared[0].read_bytes())
             self.assertEqual(replaced.read_text(), "someone else's replacement")
             self.assertFalse(absent.exists())
+            env["TZ"] = "EST5"
             run("--uninstall")
             self.assertFalse(app_icon.is_symlink())
             self.assertEqual(identical.read_bytes(), shared[0].read_bytes())
