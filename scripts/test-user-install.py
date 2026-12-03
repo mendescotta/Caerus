@@ -49,10 +49,11 @@ class UserInstallTest(unittest.TestCase):
         if os.getuid() == 0:
             self.skipTest("the user installer intentionally refuses root")
         source = Path(__file__).resolve().parents[1]
-        icons = sorted((source / "caerus/data/icons/hicolor/scalable").rglob("*.svg"))
-        shared = [i for i in icons if i.parent.name != "apps"]
-        if not shared:
-            self.skipTest("no shared symbolic icons shipped")
+        icons = source / "caerus/data/icons"
+        shared = sorted(
+            icon for icon in icons.rglob("*-symbolic.svg") if icon.parent.name != "apps"
+        )
+        self.assertGreaterEqual(len(shared), 3)
         with tempfile.TemporaryDirectory(prefix="caerus-install-") as tmp:
             root = Path(tmp)
             checkout = root / "checkout"
@@ -64,19 +65,38 @@ class UserInstallTest(unittest.TestCase):
             (checkout / "caerus/data").symlink_to(source / "caerus/data", target_is_directory=True)
             shutil.copyfile(source / "install.sh", checkout / "install.sh")
             data = root / "data"
-            rel = shared[0].relative_to(source / "caerus/data/icons")
-            theirs = data / "icons" / rel
-            theirs.parent.mkdir(parents=True)
-            theirs.write_text("someone else's icon")
+            identical, replaced, absent = (data / "icons" / i.relative_to(icons) for i in shared[:3])
+            identical.parent.mkdir(parents=True)
+            shutil.copyfile(shared[0], identical)
+            replaced.parent.mkdir(parents=True, exist_ok=True)
+            replaced.write_text("someone else's replacement")
+            manifest = data / "caerus/installed-icons"
+            manifest.parent.mkdir()
+            manifest.write_text(str(shared[1].relative_to(icons)) + "\n")
+            app_icon = data / "icons/hicolor/scalable/apps/org.voidlinux.caerus.svg"
             env = dict(os.environ, XDG_DATA_HOME=str(data))
-            run = lambda *a: subprocess.run(["sh", str(checkout / "install.sh"), *a], env=env, check=True, capture_output=True)
-            run("--user")
-            self.assertEqual(theirs.read_text(), "someone else's icon")
-            if len(shared) > 1:
-                ours = data / "icons" / shared[1].relative_to(source / "caerus/data/icons")
-                self.assertTrue(ours.is_symlink())
-            run("--user", "--uninstall")
-            self.assertEqual(theirs.read_text(), "someone else's icon")
+
+            def run(*args):
+                subprocess.run(
+                    ["sh", str(checkout / "install.sh"), "--user", *args],
+                    env=env, check=True, capture_output=True,
+                )
+
+            run()
+            self.assertTrue(app_icon.is_symlink())
+            self.assertEqual(identical.read_bytes(), shared[0].read_bytes())
+            self.assertEqual(replaced.read_text(), "someone else's replacement")
+            self.assertFalse(absent.exists())
+            run("--uninstall")
+            self.assertFalse(app_icon.is_symlink())
+            self.assertEqual(identical.read_bytes(), shared[0].read_bytes())
+            self.assertEqual(replaced.read_text(), "someone else's replacement")
+
+            run()
+            app_icon.unlink()
+            app_icon.write_text("independent app icon")
+            run("--uninstall")
+            self.assertEqual(app_icon.read_text(), "independent app icon")
 
 
 if __name__ == "__main__":

@@ -59,43 +59,37 @@ fi
 DESKTOP_FILE="$DATADIR/applications/org.voidlinux.caerus.desktop"
 APP_ICON="$DATADIR/icons/hicolor/scalable/apps/org.voidlinux.caerus.svg"
 
-symbolic_icon_paths() {
-    find "$SRC_DIR/caerus/data/icons/hicolor/scalable" -name '*.svg' -not -path '*/apps/*' \
-        | while read -r svg; do
-        echo "${svg#"$SRC_DIR/caerus/data/icons/"}"
-    done
+# Symbolic icons are embedded in Caerus. Older path-only manifests cannot
+# establish ownership of a shared icon after another package replaces it.
+APP_ICON_RECORD="$DATADIR/caerus/installed-app-icon"
+APP_ICON_SOURCE="$SRC_DIR/caerus/data/icons/hicolor/scalable/apps/org.voidlinux.caerus.svg"
+
+app_icon_identity() {
+    # stat does not follow symlinks by default. Include ctime to detect an
+    # in-place replacement or an inode reused by a different file.
+    stat -c '%d:%i:%z' -- "$APP_ICON"
 }
 
-# Shared icon names may belong to another theme or package. Record the ones
-# this script created, and only ever replace or remove those.
-ICON_MANIFEST="$DATADIR/caerus/installed-icons"
-
-icon_owned() {
-    [ -f "$ICON_MANIFEST" ] && grep -qxF "$1" "$ICON_MANIFEST"
+owns_app_icon() {
+    [ -f "$APP_ICON_RECORD" ] &&
+        identity=$(app_icon_identity 2>/dev/null) &&
+        [ "$identity" = "$(cat "$APP_ICON_RECORD")" ]
 }
 
-# True when $1 (relative icon path) may be written: absent, ours, or an
-# unchanged copy from an install that predates the manifest.
-icon_writable() {
-    dest="$DATADIR/icons/$1"
-    { [ ! -e "$dest" ] && [ ! -L "$dest" ]; } || icon_owned "$1" || legacy_icon_is_ours "$1"
-}
-
-record_icon() {
-    mkdir -p "$(dirname "$ICON_MANIFEST")"
-    icon_owned "$1" || echo "$1" >> "$ICON_MANIFEST"
-}
-
-# An install from before the manifest existed: ours only if it is still
-# byte-identical to the shipped file, or a link into this tree.
-legacy_icon_is_ours() {
-    dest="$DATADIR/icons/$1"
-    src="$SRC_DIR/caerus/data/icons/$1"
-    if [ -L "$dest" ]; then
-        [ "$(readlink "$dest")" = "$src" ]
-    else
-        [ -f "$dest" ] && cmp -s "$dest" "$src"
+install_app_icon() {
+    if [ -e "$APP_ICON" ] || [ -L "$APP_ICON" ]; then
+        if ! owns_app_icon; then
+            echo "Keeping existing $APP_ICON."
+            return
+        fi
     fi
+    if [ "$SCOPE" = system ]; then
+        install -Dm644 "$APP_ICON_SOURCE" "$APP_ICON"
+    else
+        ln -sfT "$APP_ICON_SOURCE" "$APP_ICON"
+    fi
+    mkdir -p "$(dirname "$APP_ICON_RECORD")"
+    app_icon_identity > "$APP_ICON_RECORD"
 }
 
 refresh_desktop_caches() {
@@ -114,20 +108,15 @@ if [ "$MODE" = uninstall ]; then
             "$LIBEXECDIR/caerus-helper" \
             "$DATADIR/polkit-1/actions/org.voidlinux.caerus.policy" \
             "$DATADIR/metainfo/org.voidlinux.caerus.metainfo.xml" \
-            "$DESKTOP_FILE" \
-            "$APP_ICON"
+            "$DESKTOP_FILE"
     else
-        rm -fv "$DESKTOP_FILE" "$APP_ICON"
+        rm -fv "$DESKTOP_FILE"
     fi
-    symbolic_icon_paths | while read -r rel; do
-        if icon_owned "$rel" || { [ ! -f "$ICON_MANIFEST" ] && legacy_icon_is_ours "$rel"; }; then
-            rm -fv "$DATADIR/icons/$rel"
-        else
-            echo "Leaving $DATADIR/icons/$rel: not installed by Caerus."
-        fi
-    done
-    rm -f "$ICON_MANIFEST"
-    rmdir "$(dirname "$ICON_MANIFEST")" 2>/dev/null || true
+    if owns_app_icon; then
+        rm -fv "$APP_ICON"
+    fi
+    rm -f "$APP_ICON_RECORD" "$DATADIR/caerus/installed-icons"
+    rmdir "$(dirname "$APP_ICON_RECORD")" 2>/dev/null || true
     refresh_desktop_caches
     echo "Uninstalled ($SCOPE)."
     exit 0
@@ -147,16 +136,7 @@ if [ "$SCOPE" = system ]; then
     install -Dm644 "$SRC_DIR/caerus/data/org.voidlinux.caerus.desktop" "$DESKTOP_FILE"
     install -Dm644 "$SRC_DIR/caerus/data/org.voidlinux.caerus.metainfo.xml" \
         "$DATADIR/metainfo/org.voidlinux.caerus.metainfo.xml"
-    install -Dm644 "$SRC_DIR/caerus/data/icons/hicolor/scalable/apps/org.voidlinux.caerus.svg" \
-        "$APP_ICON"
-    symbolic_icon_paths | while read -r rel; do
-        if icon_writable "$rel"; then
-            install -Dm644 "$SRC_DIR/caerus/data/icons/$rel" "$DATADIR/icons/$rel"
-            record_icon "$rel"
-        else
-            echo "Keeping existing $DATADIR/icons/$rel (not installed by Caerus)."
-        fi
-    done
+    install_app_icon
 
     refresh_desktop_caches
     echo "Installed. Launch with: caerus"
@@ -189,16 +169,7 @@ else
             *) printf '%s\n' "$line" ;;
         esac
     done < "$SRC_DIR/caerus/data/org.voidlinux.caerus.desktop" > "$DESKTOP_FILE"
-    ln -sf "$SRC_DIR/caerus/data/icons/hicolor/scalable/apps/org.voidlinux.caerus.svg" "$APP_ICON"
-    symbolic_icon_paths | while read -r rel; do
-        if icon_writable "$rel"; then
-            mkdir -p "$DATADIR/icons/$(dirname "$rel")"
-            ln -sf "$SRC_DIR/caerus/data/icons/$rel" "$DATADIR/icons/$rel"
-            record_icon "$rel"
-        else
-            echo "Keeping existing $DATADIR/icons/$rel (not installed by Caerus)."
-        fi
-    done
+    install_app_icon
 
     refresh_desktop_caches
     echo "Registered $BIN for this user."

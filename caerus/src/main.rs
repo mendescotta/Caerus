@@ -11,15 +11,6 @@ use gtk::prelude::*;
 
 pub const APP_ID: &str = "org.voidlinux.caerus";
 
-fn find_dev_icon_search_dir() -> Option<std::path::PathBuf> {
-    let exe = std::fs::read_link("/proc/self/exe").ok()?;
-    let candidate = exe.parent()?.parent()?.parent()?.join("caerus/data/icons");
-    candidate
-        .join("hicolor/scalable/apps/org.voidlinux.caerus.svg")
-        .is_file()
-        .then_some(candidate)
-}
-
 fn main() -> glib::ExitCode {
     startup::trace("process started");
     renderer::configure_at_startup();
@@ -32,10 +23,10 @@ fn main() -> glib::ExitCode {
     let app = gtk::Application::new(Some(APP_ID), gio::ApplicationFlags::default());
 
     app.connect_startup(|_app| {
-        if let Some(dir) = find_dev_icon_search_dir() {
-            if let Some(display) = gtk::gdk::Display::default() {
-                gtk::IconTheme::for_display(&display).add_search_path(dir);
-            }
+        gio::resources_register_include!("caerus-icons.gresource")
+            .expect("could not register embedded icons");
+        if let Some(display) = gtk::gdk::Display::default() {
+            gtk::IconTheme::for_display(&display).add_resource_path("/org/voidlinux/caerus/icons");
         }
         gtk::Window::set_default_icon_name(APP_ID);
     });
