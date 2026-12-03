@@ -775,7 +775,7 @@ mod tests {
             for queued in [command, "SYNC"] {
                 let results = results.clone();
                 txn.run_batch(vec![queued.to_string()], move |ok| {
-                    results.borrow_mut().push(ok)
+                    results.borrow_mut().push(ok);
                 });
             }
 

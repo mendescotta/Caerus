@@ -2,6 +2,7 @@
 # Assemble and verify the Void x86_64 glibc release from existing release builds.
 # Run from the checkout root. Usage: scripts/package-release.sh DIST_DIRECTORY
 set -eu
+umask 022
 
 dist=${1:?Specify the release output directory}
 asset=caerus-void-linux-x86_64-glibc.tar.gz
