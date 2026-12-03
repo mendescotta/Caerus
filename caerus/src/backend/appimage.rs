@@ -11,6 +11,8 @@ use crate::backend::appimage_update_source::{embedded_info_to_source, format_upd
 use gio::prelude::*;
 use glib::subclass::prelude::*;
 use std::cell::RefCell;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +29,35 @@ pub struct AppImageApp {
     /// `appimage_update::Release::revision`); empty until Caerus applies an
     /// update.
     pub revision: String,
+    pub(crate) identity: InstallIdentity,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InstallIdentity {
+    desktop: Option<FileIdentity>,
+    binary: Option<FileIdentity>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    inode: u64,
+    changed: (i64, i64),
+}
+
+impl FileIdentity {
+    fn new(metadata: &std::fs::Metadata) -> Self {
+        Self {
+            dev: metadata.dev(),
+            inode: metadata.ino(),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+
+    fn at(path: &Path) -> Option<Self> {
+        let metadata = path.symlink_metadata().ok()?;
+        metadata.is_file().then(|| Self::new(&metadata))
+    }
 }
 
 /// Unlike `flatpak_available()`, this is not a runtime probe — the feature
@@ -124,7 +155,7 @@ impl Drop for ScratchGuard {
 }
 
 /// Held while Caerus allocates ids and commits files, so two writers (two
-/// windows, or an add racing an update) cannot pick the same id or interleave
+/// windows, or an add, update or removal racing) cannot pick the same id or interleave
 /// their renames. Released when dropped.
 fn writer_lock() -> Result<std::fs::File, String> {
     let dir = applications_dir();
@@ -171,7 +202,7 @@ fn sanitize_id(file_name: &str) -> String {
 
 /// Whether `app`'s recorded binary is one this module could have installed:
 /// an absolute, `..`-free path directly inside `~/Applications`, named after
-/// the desktop entry's id, that is not a directory. The desktop file is user
+/// the desktop entry's id, and an existing regular file. The desktop file is user
 /// editable data, so its path is never trusted for a mutation without this.
 fn is_managed_binary(app: &AppImageApp) -> bool {
     let path = &app.appimage_path;
@@ -188,13 +219,9 @@ fn is_managed_binary(app: &AppImageApp) -> bool {
             .any(|c| matches!(c, std::path::Component::ParentDir))
         && path.parent() == Some(root.as_path())
         && !id.is_empty()
-        && path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with(&format!("{id}.")))
-        && path
-            .symlink_metadata()
-            .map_or(true, |m| !m.file_type().is_dir())
+        && path.file_stem().and_then(|name| name.to_str()) == Some(id)
+        && valid_extension(extension_of(path))
+        && FileIdentity::at(path).is_some()
 }
 
 fn vendor_key(contents: &str, key: &str) -> Option<String> {
@@ -464,9 +491,15 @@ fn is_legacy_type1(path: &Path) -> bool {
 fn safe_extension(path: &Path) -> String {
     path.extension()
         .and_then(|e| e.to_str())
-        .filter(|e| !e.is_empty() && e.len() <= 16 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .filter(|e| valid_extension(e))
         .unwrap_or("AppImage")
         .to_string()
+}
+
+fn valid_extension(extension: &str) -> bool {
+    !extension.is_empty()
+        && extension.len() <= 16
+        && extension.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 /// The `--appimage-extract` pattern for an icon name, or `None` if the
@@ -760,15 +793,6 @@ fn install(
                 .to_string(),
         );
     }
-    if let Some(old) = target.replacing {
-        if !is_managed_binary(old) {
-            return Err(format!(
-                "{} is not a Caerus-managed AppImage location; remove the stale \
-                 launcher and add the application again",
-                old.appimage_path.display()
-            ));
-        }
-    }
     let appimage_dest = match target.replacing {
         Some(old) => old.appimage_path.clone(),
         None => home_applications_dir().join(format!("{id}.{}", safe_extension(source_path))),
@@ -994,6 +1018,10 @@ fn install(
     }
 
     Ok(AppImageApp {
+        identity: InstallIdentity {
+            desktop: FileIdentity::at(&desktop_dest),
+            binary: FileIdentity::at(&appimage_dest),
+        },
         desktop_path: desktop_dest,
         appimage_path: appimage_dest,
         name,
@@ -1078,6 +1106,40 @@ fn integrate_file(
     )
 }
 
+fn verify_current_install(app: &AppImageApp) -> Result<(), String> {
+    if app.desktop_path.parent() != Some(applications_dir().as_path())
+        || extension_of(&app.desktop_path) != "desktop"
+    {
+        return Err("the desktop entry is outside Caerus's applications directory".into());
+    }
+    read_integrated(&app.desktop_path)
+        .filter(|current| current == app)
+        .map(|_| ())
+        .ok_or_else(|| {
+            "the installed desktop entry or AppImage changed; reload and try again".into()
+        })
+}
+
+fn check_replacement_target(app: &AppImageApp) -> Result<(), String> {
+    verify_current_install(app)?;
+    if !is_managed_binary(app) {
+        return Err(format!(
+            "{} is not a regular Caerus-managed AppImage; remove its launcher and add it again",
+            app.appimage_path.display()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn update_needs_runtime(app: &AppImageApp, source: &Path) -> Result<bool, String> {
+    let _lock = writer_lock()?;
+    check_replacement_target(app)?;
+    if !has_appimage_magic(source) {
+        return Err("the downloaded update is not an AppImage".into());
+    }
+    Ok(extraction_runs_the_appimage(source))
+}
+
 /// Replaces `app` in place with the AppImage at `source_path`, keeping its
 /// id, configured update source and install location, and recording
 /// `version` and `revision`. The new file is extracted and checked first; if that fails,
@@ -1087,14 +1149,20 @@ pub(crate) fn replace(
     source_path: &Path,
     version: &str,
     revision: &str,
+    allow_runtime: bool,
 ) -> Result<AppImageApp, String> {
     let id = app
         .desktop_path
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or_else(|| "the installed app has no desktop file name".to_string())?;
-    let extracted = extract(source_path, true)?;
+    {
+        let _lock = writer_lock()?;
+        check_replacement_target(app)?;
+    }
+    let extracted = extract(source_path, allow_runtime)?;
     let _lock = writer_lock()?;
+    check_replacement_target(app)?;
     install(
         source_path,
         &extracted,
@@ -1116,13 +1184,31 @@ fn find_icon_path(id: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn app_from_desktop_file(path: &Path, contents: &str) -> Option<AppImageApp> {
-    let appimage_path = vendor_key(contents, "X-Caerus-AppImagePath")?;
+fn read_integrated(path: &Path) -> Option<AppImageApp> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // A user-editable launcher can be replaced by a symlink, device or FIFO.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents).ok()?;
+    let contents = contents.as_str();
+    let appimage_path = PathBuf::from(vendor_key(contents, "X-Caerus-AppImagePath")?);
     let parsed = parse_desktop_entry(contents);
     let id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     Some(AppImageApp {
         desktop_path: path.to_path_buf(),
-        appimage_path: PathBuf::from(appimage_path),
+        identity: InstallIdentity {
+            desktop: Some(FileIdentity::new(&metadata)),
+            binary: FileIdentity::at(&appimage_path),
+        },
+        appimage_path,
         name: parsed.name.unwrap_or_else(|| id.to_string()),
         icon_path: parsed.icon.and(find_icon_path(id)),
         update_source: vendor_key(contents, "X-Caerus-UpdateSource").unwrap_or_default(),
@@ -1142,11 +1228,7 @@ pub fn list_integrated() -> Vec<AppImageApp> {
     entries
         .flatten()
         .filter(|e| e.path().extension().and_then(|ext| ext.to_str()) == Some("desktop"))
-        .filter_map(|e| {
-            let path = e.path();
-            let contents = std::fs::read_to_string(&path).ok()?;
-            app_from_desktop_file(&path, &contents)
-        })
+        .filter_map(|e| read_integrated(&e.path()))
         .collect()
 }
 
@@ -1177,6 +1259,8 @@ fn trash_or_delete(path: &Path) -> Result<(), String> {
 /// There is deliberately no permanent-delete fallback (see
 /// `trash_or_delete`); a failure leaves the remaining files in place.
 pub fn remove(app: &AppImageApp) -> Result<(), String> {
+    let _lock = writer_lock()?;
+    verify_current_install(app)?;
     if is_managed_binary(app) {
         return remove_with(app, trash_or_delete);
     }
@@ -1900,7 +1984,7 @@ mod tests {
 
         let release = env.source_dir().join("release/app.appimage");
         write_fixture_appimage(&release, DESKTOP_WITH_ICON);
-        let updated = replace(&app, &release, "v2", "").unwrap();
+        let updated = replace(&app, &release, "v2", "", true).unwrap();
         assert_eq!(updated.appimage_path, app.appimage_path);
         assert!(updated.appimage_path.exists());
         let installed: Vec<_> = std::fs::read_dir(home_applications_dir())
@@ -1935,7 +2019,7 @@ mod tests {
 
     #[test]
     #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
-    fn a_failed_entry_commit_restores_the_old_appimage() {
+    fn a_nonregular_desktop_entry_refuses_replacement() {
         let env = TestEnv::new("rollback");
         let path = env.source_dir().join("Roll.AppImage");
         write_fixture_appimage(&path, DESKTOP_WITH_ICON);
@@ -1943,7 +2027,7 @@ mod tests {
         let old_binary = std::fs::read(&app.appimage_path).unwrap();
         let old_icon = std::fs::read(app.icon_path.as_ref().unwrap()).unwrap();
 
-        // Swap the entry for a non-empty directory so its commit fails.
+        // Swap the entry for a non-empty directory before replacement.
         std::fs::remove_file(&app.desktop_path).unwrap();
         std::fs::create_dir_all(app.desktop_path.join("x")).unwrap();
 
@@ -1956,7 +2040,7 @@ mod tests {
                 .replace("PNGFAKE", "PNGNEW"),
         )
         .unwrap();
-        let error = replace(&app, &release, "v2", "").unwrap_err();
+        let error = replace(&app, &release, "v2", "", true).unwrap_err();
         assert!(error.contains("desktop entry"), "{error}");
         assert!(!error.contains("rollback also failed"), "{error}");
         assert_eq!(std::fs::read(&app.appimage_path).unwrap(), old_binary);
@@ -1974,7 +2058,7 @@ mod tests {
 
     #[test]
     #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
-    fn a_failed_update_commit_does_not_leave_a_binary_when_the_old_one_was_missing() {
+    fn a_stale_update_cannot_recreate_a_missing_appimage() {
         let env = TestEnv::new("rollback-missing");
         let path = env.source_dir().join("Gone.AppImage");
         write_fixture_appimage(&path, DESKTOP_WITH_ICON);
@@ -1985,11 +2069,45 @@ mod tests {
 
         let release = env.source_dir().join("release/Gone.AppImage");
         write_fixture_appimage(&release, DESKTOP_WITH_ICON);
-        assert!(replace(&app, &release, "v2", "").is_err());
+        assert!(replace(&app, &release, "v2", "", true).is_err());
         assert!(
             !app.appimage_path.exists(),
             "the update must not publish a binary the failed entry does not list"
         );
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn remove_refuses_to_trash_symlinks_or_similarly_named_files() {
+        let env = TestEnv::new("remove-exact-filename");
+        for (case, part) in [("symlink", ""), ("extra-suffix", ".other")] {
+            let path = env.source_dir().join(format!("{case}.AppImage"));
+            write_fixture_appimage(&path, DESKTOP_WITHOUT_ICON);
+            let app = integrate(&path).unwrap();
+            let kept = env.source_dir().join(format!("{case}-keep.AppImage"));
+            std::fs::rename(&app.appimage_path, &kept).unwrap();
+            if part.is_empty() {
+                std::os::unix::fs::symlink(&kept, &app.appimage_path).unwrap();
+            } else {
+                let other = app.appimage_path.with_extension("other.AppImage");
+                std::fs::copy(&kept, &other).unwrap();
+                let desktop = std::fs::read_to_string(&app.desktop_path).unwrap();
+                std::fs::write(
+                    &app.desktop_path,
+                    desktop.replace(
+                        &format!("X-Caerus-AppImagePath={}", app.appimage_path.display()),
+                        &format!("X-Caerus-AppImagePath={}", other.display()),
+                    ),
+                )
+                .unwrap();
+            }
+            let edited = list_integrated().remove(0);
+            assert!(!is_managed_binary(&edited));
+            remove(&edited).unwrap();
+            assert!(edited.appimage_path.exists());
+            assert!(kept.exists());
+            assert!(!edited.desktop_path.exists());
+        }
     }
 
     #[test]

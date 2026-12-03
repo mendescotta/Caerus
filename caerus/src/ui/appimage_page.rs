@@ -5,7 +5,7 @@
 //! its icon, name and version, a Launch button, and its update controls.
 use crate::backend::appimage::{AppImageApp, AppImageAppObject, AppImageStore};
 use crate::backend::appimage_update::{
-    apply_update, check_update, Release, UpdateCheck, UpdateProgress,
+    check_update, prepare_update, PreparedUpdate, Release, UpdateCheck, UpdateProgress,
 };
 use crate::backend::appimage_update_source::{parse_update_source, UpdateSource};
 use crate::ui::dialog_util::{cancel_button_row, modal_window, run_async};
@@ -248,22 +248,28 @@ fn app_icon(app: &AppImageApp, size: i32) -> gtk::Image {
 
 /// Chip text and class, plus a longer detail line, for a check result.
 fn describe_check(app: &AppImageApp, check: &UpdateCheck) -> (&'static str, &'static str, String) {
+    let with_integrity = |mut detail: String, release: &Release| {
+        if release.sha256.is_none() {
+            detail.push_str(" · No published SHA-256 digest");
+        }
+        detail
+    };
     match check {
         UpdateCheck::UpToDate => ("Up to date", "chip-ok", String::new()),
         UpdateCheck::Available(release) if release.tag == app.version => (
             "Update available",
             "chip-warn",
-            format!("A new {} build is available", release.tag),
+            with_integrity(format!("A new {} build is available", release.tag), release),
         ),
         UpdateCheck::Available(release) => (
             "Update available",
             "chip-warn",
-            format!("Update to {} available", release.tag),
+            with_integrity(format!("Update to {} available", release.tag), release),
         ),
         UpdateCheck::VersionUnknown(release) => (
             "Update available",
             "chip-accent",
-            format!("Latest release is {}", release.tag),
+            with_integrity(format!("Latest release is {}", release.tag), release),
         ),
         UpdateCheck::UnsupportedSource => (
             "Manual updates",
@@ -553,11 +559,24 @@ fn connect_check(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
     });
 }
 
+fn finish_update(state: &State, id: &Path, result: Result<Option<AppImageApp>, String>) {
+    state.busy.release(id);
+    match result {
+        Ok(Some(_)) => {
+            state.checks.borrow_mut().forget(id);
+            state.clear_error();
+        }
+        Ok(None) => {}
+        Err(message) => state.show_error(&message),
+    }
+    state.store.reload();
+}
+
 fn connect_update(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
     let state = Rc::downgrade(state);
     let weak_parts = parts.downgrade();
     let app = app.clone();
-    parts.update.connect_clicked(move |_| {
+    parts.update.connect_clicked(move |button| {
         let (Some(state), Some(parts)) = (state.upgrade(), weak_parts.upgrade()) else {
             return;
         };
@@ -581,10 +600,15 @@ fn connect_update(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
         let app_for_update = app.clone();
         let id = app.desktop_path.clone();
         let state_for_done = Rc::downgrade(&state);
+        let parent = button
+            .root()
+            .and_downcast::<gtk::Window>()
+            .map(|window| window.downgrade());
+        let download_progress = progress.clone();
         run_async(
             move || {
-                apply_update(&app_for_update, &release, &|p| {
-                    if let Ok(mut current) = progress.lock() {
+                prepare_update(&app_for_update, &release, &|p| {
+                    if let Ok(mut current) = download_progress.lock() {
                         *current = Some(p);
                     }
                 })
@@ -593,16 +617,43 @@ fn connect_update(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
                 let Some(state) = state_for_done.upgrade() else {
                     return;
                 };
-                state.busy.release(&id);
-                match result.and_then(|r| r) {
-                    Ok(_) => {
-                        // The check described the version just replaced.
-                        state.checks.borrow_mut().forget(&id);
-                        state.clear_error();
+                let staged = match result.and_then(|r| r) {
+                    Ok(PreparedUpdate::Installed(app)) => {
+                        return finish_update(&state, &id, Ok(Some(app)));
                     }
-                    Err(message) => state.show_error(&message),
-                }
-                state.store.reload();
+                    Ok(PreparedUpdate::NeedsRuntimeConsent(staged)) => staged,
+                    Err(message) => return finish_update(&state, &id, Err(message)),
+                };
+                let Some(parent) = parent.and_then(|parent| parent.upgrade()) else {
+                    return finish_update(&state, &id, Ok(None));
+                };
+                let ask = gtk::AlertDialog::builder()
+                    .modal(true)
+                    .message("Run this AppImage update?")
+                    .detail(staged.detail())
+                    .buttons(["Cancel", "Run and Update"])
+                    .cancel_button(0)
+                    .default_button(0)
+                    .build();
+                ask.choose(Some(&parent), gio::Cancellable::NONE, move |choice| {
+                    let Some(state) = state_for_done.upgrade() else {
+                        return;
+                    };
+                    if choice.ok() != Some(1) {
+                        return finish_update(&state, &id, Ok(None));
+                    }
+                    if let Ok(mut current) = progress.lock() {
+                        *current = Some(UpdateProgress::Installing);
+                    }
+                    run_async(
+                        move || staged.install_with_runtime_consent(),
+                        move |result| {
+                            if let Some(state) = state_for_done.upgrade() {
+                                finish_update(&state, &id, result.and_then(|r| r).map(Some));
+                            }
+                        },
+                    );
+                });
             },
         );
     });
@@ -980,6 +1031,7 @@ mod tests {
                 update_source: source.into(),
                 version: version.into(),
                 revision: String::new(),
+                identity: Default::default(),
             };
             let store = AppImageStore::new();
             let list = store.list();
