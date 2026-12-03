@@ -164,6 +164,15 @@ impl PackageStore {
     pub fn list(&self) -> gio::ListStore {
         self.inner.list.clone()
     }
+    // APK publishes the inventory only when all required queries complete.
+    pub fn candidate_warning(&self) -> Option<String> {
+        None
+    }
+
+    pub fn allows_mark(&self, _mark: PkgMark) -> bool {
+        true
+    }
+
     pub fn connect_load_started(&self, f: impl Fn() + 'static) {
         self.inner.started.borrow_mut().push(Box::new(f));
     }
