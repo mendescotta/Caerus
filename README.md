@@ -174,6 +174,12 @@ display. Pass images (`alpine:3.24`) to pick others, or `ssh:HOST` to run the
 same checks on a disposable machine instead; that run changes its packages.
 Logs and screenshots go to `temp/apk-distros/`.
 
+To rehearse a Void binary release, run `scripts/package-release.sh dist` after
+the release build, then `scripts/test-release-archive.sh dist docker`. The
+second command verifies the downloaded checksum, installs the archive in a
+disposable Void container, checks the polkit helper path, opens the GUI as a
+regular user under Xvfb, and uninstalls it.
+
 To verify Discover candidates against Void's official binary repository, run
 `python3 scripts/check-discover-void.py --desktop-files PACKAGE...`.
 The checker ignores configured third-party repositories, fetches metadata in
