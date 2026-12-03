@@ -2,7 +2,7 @@
 set -e
 
 REPO_URL="https://github.com/mendescotta/Caerus.git"
-SRC_DIR="${CAERUS_SRC_DIR:-$PWD/Caerus}"
+SRC_DIR="${CAERUS_SRC_DIR:-}"
 # A release tag by default; CAERUS_REF=main builds the development branch.
 REF="${CAERUS_REF:-}"
 
@@ -57,7 +57,7 @@ if [ -n "$apk_distro" ] && command -v apk >/dev/null 2>&1; then
     # The xbps backend links libxbps; APK systems build the APK backend instead,
     # with the same feature set the README documents.
     build() {
-        cargo build --release -p caerus -p caerus-helper \
+        cargo build --release --locked -p caerus -p caerus-helper \
             --no-default-features --features caerus/apk,caerus/flatpak,caerus/appimage
     }
 elif command -v xbps-install >/dev/null 2>&1; then
@@ -65,7 +65,7 @@ elif command -v xbps-install >/dev/null 2>&1; then
     BUILD_PKGS="gtk4-devel libxbps-devel glib-devel clang pkg-config polkit"
     has_pkg() { xbps-query "$1" >/dev/null 2>&1; }
     pkg_install="xbps-install -Sy"
-    build() { cargo build --release; }
+    build() { cargo build --release --locked; }
 else
     echo "Caerus supports Void Linux (XBPS) and Chimera or Alpine Linux (APK);" >&2
     echo "neither 'xbps-install' nor a Chimera/Alpine 'apk' was found." >&2
@@ -113,49 +113,38 @@ if [ -n "$to_install" ]; then
 fi
 
 if [ -z "$REF" ]; then
-    # Capture Git's status before parsing: POSIX sh reports only the final
-    # pipeline command's status, which would hide a failed remote lookup.
-    if ! release_tags="$(git ls-remote --tags --refs --sort=-v:refname "$REPO_URL" 'v*')"; then
-        echo "Could not look up Caerus releases. Check your network connection and retry." >&2
+    # GitHub's latest-release route skips drafts, prereleases and bare tags.
+    release_page="https://github.com/mendescotta/Caerus/releases"
+    if ! release_url="$(curl -fsSL --proto '=https' --proto-redir '=https' \
+        -o /dev/null -w '%{url_effective}' "$release_page/latest")"; then
+        echo "Could not look up the latest published stable Caerus release." >&2
+        echo "Check your network connection, or set CAERUS_REF explicitly." >&2
         exit 1
     fi
-    REF="$(printf '%s\n' "$release_tags" | sed -n '1s|.*refs/tags/||p')"
-    if [ -z "$REF" ]; then
-        echo "No Caerus release tags were found. Set CAERUS_REF=main explicitly to build development code." >&2
+    case "$release_url" in
+        "$release_page/tag/v"*) REF="${release_url#"$release_page/tag/"}" ;;
+        *)
+            echo "No published stable Caerus release was found. Set CAERUS_REF explicitly." >&2
+            exit 1
+            ;;
+    esac
+    if ! printf '%s\n' "$REF" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+        echo "The latest published Caerus release has an unexpected tag: $REF" >&2
         exit 1
     fi
 fi
 echo "Building Caerus $REF for $DISTRO."
 
-if [ -d "$SRC_DIR/.git" ]; then
-    # Reuse only a pristine checkout of the official repository, so the tree
-    # that gets built (and installed as root) is exactly the announced release.
-    origin="$(git -C "$SRC_DIR" remote get-url origin 2>/dev/null || true)"
-    case "${origin%.git}" in
-        "${REPO_URL%.git}") ;;
-        *)
-            echo "$SRC_DIR is a checkout of '${origin:-an unknown origin}', not $REPO_URL." >&2
-            echo "Remove it or set CAERUS_SRC_DIR to somewhere else, then re-run." >&2
-            exit 1
-            ;;
-    esac
-    if [ -n "$(git -C "$SRC_DIR" status --porcelain --ignored=no)" ]; then
-        echo "$SRC_DIR has local changes — commit or remove them, or set" >&2
-        echo "CAERUS_SRC_DIR to somewhere else, then re-run." >&2
-        exit 1
-    fi
-    echo "Found an existing checkout at $SRC_DIR — updating it to $REF."
-    git -C "$SRC_DIR" fetch --depth 1 "$REPO_URL" "$REF"
-    git -C "$SRC_DIR" checkout -q --detach FETCH_HEAD
-elif [ -e "$SRC_DIR" ]; then
-    echo "$SRC_DIR exists and isn't a git checkout — remove it or set" >&2
-    echo "CAERUS_SRC_DIR to somewhere else, then re-run." >&2
+if [ -z "$SRC_DIR" ]; then
+    SRC_DIR="$(mktemp -d "$PWD/Caerus.XXXXXX")"
+elif ! mkdir "$SRC_DIR"; then
+    echo "Choose a new checkout path with CAERUS_SRC_DIR to preserve the existing directory." >&2
     exit 1
-else
-    git clone --depth 1 --branch "$REF" "$REPO_URL" "$SRC_DIR"
 fi
+git clone --depth 1 --branch "$REF" -- "$REPO_URL" "$SRC_DIR"
 
 cd "$SRC_DIR"
+export CARGO_TARGET_DIR="$PWD/target"
 build
 
 echo

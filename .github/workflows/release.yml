@@ -26,7 +26,7 @@ jobs:
           xbps-install -Sy
           xbps-install -uy xbps
           xbps-install -Suy
-          xbps-install -y base-devel libxbps-devel gtk4-devel libadwaita-devel pkg-config rust cargo clang zstd git github-cli
+          xbps-install -y base-devel libxbps-devel gtk4-devel libadwaita-devel pkg-config rust cargo clang zstd git github-cli AppStream
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,34 +44,29 @@ jobs:
             exit 1
           }
 
+      - name: Validate release notes and AppStream metadata
+        run: |
+          test "$(git cat-file -t "refs/tags/$GITHUB_REF_NAME")" = tag
+          test "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$(git rev-parse HEAD)"
+          git tag -l --format='%(contents:body)' "$GITHUB_REF_NAME" > notes.md
+          grep -q '[^[:space:]]' notes.md
+          grep -Fq "<release version=\"${GITHUB_REF_NAME#v}\"" caerus/data/org.voidlinux.caerus.metainfo.xml
+          appstreamcli validate --no-net caerus/data/org.voidlinux.caerus.metainfo.xml
+
       - name: Test
         run: cargo test --workspace --locked
 
       - name: Build release binary and checksum
         run: |
           cargo build --release --locked -p caerus -p caerus-helper
-          mkdir -p dist
-          install -m 0755 target/release/caerus dist/caerus
-          install -m 0755 target/release/caerus-helper dist/caerus-helper
-          cp LICENSE README.md dist/
-          tar -C dist -czf dist/caerus-linux-x86_64.tar.gz caerus caerus-helper LICENSE README.md
-          sha256sum dist/caerus-linux-x86_64.tar.gz > dist/SHA256SUMS
+          scripts/package-release.sh dist
 
       - name: Attest release archive
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: dist/caerus-linux-x86_64.tar.gz
+          subject-path: dist/caerus-void-linux-x86_64-glibc.tar.gz
 
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
-          git tag -l --format='%(contents:body)' "$GITHUB_REF_NAME" > notes.md
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
-          else
-            gh release create "$GITHUB_REF_NAME" --verify-tag \
-              --title "Caerus ${GITHUB_REF_NAME#v}" --notes-file notes.md
-          fi
-          gh release upload "$GITHUB_REF_NAME" dist/caerus-linux-x86_64.tar.gz dist/SHA256SUMS --clobber
+        run: scripts/publish-release.sh "$GITHUB_REF_NAME" notes.md dist
