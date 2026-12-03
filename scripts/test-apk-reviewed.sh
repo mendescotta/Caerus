@@ -1,5 +1,7 @@
 #!/bin/sh
 # Exercise the real reviewed helper protocol in a disposable Alpine container.
+# Use CONTAINER_NETWORK=host for rootless Podman hosts unable to mount sysfs.
+# Repositories are cleared before running APK so no package downloads occur.
 # Usage: scripts/test-apk-reviewed.sh [docker|podman] [alpine image]
 set -eu
 engine=${1:-docker}
@@ -22,8 +24,11 @@ grep -q '^ERROR' /tmp/response
 cmp /tmp/world.before /etc/apk/world
 
 # Derive versions from this image's actual offline solver output.
-plan=$(apk del --no-network --simulate --no-progress -- musl-utils |
-    awk '/^\([0-9]+\/[0-9]+\) Purging / {gsub(/[()]/, "", $4); printf "%s%s-%s:remove", sep, $3, $4; sep=","}')
+removal_rows() {
+    apk del --no-network --simulate --no-progress -- "$@" > /tmp/plan
+    awk '/^\([0-9]+\/[0-9]+\) Purging / {gsub(/[()]/, "", $4); printf "%s%s-%s:remove", sep, $3, $4; sep=","}' /tmp/plan
+}
+plan=$(removal_rows musl-utils)
 test -n "$plan"
 run_review 'REMOVE musl-utils @EXPECT musl-utils-wrong:remove'
 grep -q '^ERROR' /tmp/response
@@ -34,9 +39,26 @@ run_review "REMOVE alpine-keys musl-utils @EXPECT $plan"
 grep -q '^ERROR' /tmp/response
 cmp /tmp/world.before /etc/apk/world
 apk info -e musl-utils >/dev/null
+# Negated world dependencies do not produce APK's blocked-removal diagnostic.
+# Seed a conflicting entry to exercise the invisible world delta. Removing it
+# with musl-utils gives the same package rows as the original world state.
+test "$(removal_rows alpine-keys musl-utils)" = "$plan"
+awk '$0 != "alpine-keys"' /tmp/world.before > /tmp/world.conflict
+printf '%s\n' '!alpine-keys' >> /tmp/world.conflict
+cat /tmp/world.conflict > /etc/apk/world
+test "$(removal_rows alpine-keys musl-utils)" = "$plan"
+if grep -q 'not removed due to' /tmp/plan; then exit 1; fi
+cp /lib/apk/db/installed /tmp/installed.before
+run_review "REMOVE alpine-keys musl-utils @EXPECT $plan"
+grep -q '^ERROR APK would also change world constraints' /tmp/response
+cmp /tmp/world.conflict /etc/apk/world
+cmp /tmp/installed.before /lib/apk/db/installed
+cat /tmp/world.before > /etc/apk/world
+printf '%s\n' '!local/feature' >> /etc/apk/world
 run_review "REMOVE musl-utils @EXPECT $plan"
 if grep -q '^ERROR' /tmp/response; then exit 1; fi
 test "$(grep -cx OK /tmp/response)" -eq 2
 if apk info -e musl-utils >/dev/null; then exit 1; fi
+grep -Fxq '!local/feature' /etc/apk/world
 test -z "$(find /etc/apk/commit_hooks.d -name '*caerus-*' -print)"
 INNER

@@ -34,9 +34,13 @@ pub struct Release {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum UpdateProgress {
     /// `downloaded` bytes so far, of `total` when the size is known.
-    Downloading { downloaded: u64, total: Option<u64> },
+    Downloading {
+        downloaded: u64,
+        total: Option<u64>,
+    },
     /// Checking the download against its published digest.
     Verifying,
+    AwaitingRuntimeConsent,
     /// Swapping the new AppImage, desktop entry and icon into place.
     Installing,
 }
@@ -51,7 +55,9 @@ impl UpdateProgress {
                 total: Some(total),
             } if total > 0 => Some((downloaded as f64 / total as f64).min(1.0)),
             UpdateProgress::Downloading { .. } => None,
-            UpdateProgress::Verifying | UpdateProgress::Installing => Some(1.0),
+            UpdateProgress::Verifying
+            | UpdateProgress::AwaitingRuntimeConsent
+            | UpdateProgress::Installing => Some(1.0),
         }
     }
 
@@ -67,6 +73,9 @@ impl UpdateProgress {
             ),
             UpdateProgress::Downloading { downloaded, .. } => {
                 format!("Downloading… {}", human_size(downloaded))
+            }
+            UpdateProgress::AwaitingRuntimeConsent => {
+                "Waiting for permission to run the update…".into()
             }
             UpdateProgress::Verifying => "Verifying download…".to_string(),
             UpdateProgress::Installing => "Installing…".to_string(),
@@ -355,32 +364,67 @@ pub fn check_update(app: &AppImageApp) -> UpdateCheck {
     }
 }
 
-/// Downloads `release` into disk-backed scratch space and replaces `app`
-/// in place with it (`appimage::replace`). The download is extracted and
-/// checked *before* the installed copy is touched, so a corrupt file or a
-/// glob that matched the wrong asset fails here and leaves the working
-/// install alone. The app keeps its desktop-file ID, install path and
-/// configured `update_source`; `version` and `revision` become the
-/// release's. Only ever called for a `GitHub`-sourced release a check
-/// found; not re-checked here.
-pub fn apply_update(
+pub enum PreparedUpdate {
+    Installed(AppImageApp),
+    NeedsRuntimeConsent(StagedUpdate),
+}
+
+/// Keeps the exact, verified download alive while waiting for consent.
+pub struct StagedUpdate {
+    app: AppImageApp,
+    release: Release,
+    scratch: appimage::ScratchGuard,
+}
+
+impl StagedUpdate {
+    fn path(&self) -> std::path::PathBuf {
+        self.scratch.0.join("update.AppImage")
+    }
+
+    pub fn detail(&self) -> String {
+        let integrity = if self.release.sha256.is_some() {
+            "The download matched the release's published SHA-256 digest."
+        } else {
+            "This release has no published SHA-256 digest."
+        };
+        format!(
+            "Caerus needs to run the downloaded {} update for {} to read its menu entry and icon.              It runs with your permissions and can access your files and the network.\n\n{}\n{}",
+            self.release.tag, self.app.name, self.release.download_url, integrity
+        )
+    }
+
+    pub fn install_with_runtime_consent(self) -> Result<AppImageApp, String> {
+        self.install(true)
+    }
+
+    fn install(self, allow_runtime: bool) -> Result<AppImageApp, String> {
+        appimage::replace(
+            &self.app,
+            &self.path(),
+            &self.release.tag,
+            &self.release.revision,
+            allow_runtime,
+        )
+    }
+}
+
+/// Downloads the release and checks its digest, when published. Static
+/// extraction can proceed immediately. A runtime-only download is returned
+/// without executing it so the caller can ask for consent.
+pub fn prepare_update(
     app: &AppImageApp,
     release: &Release,
     progress: &dyn Fn(UpdateProgress),
-) -> Result<AppImageApp, String> {
+) -> Result<PreparedUpdate, String> {
     let download_url = release.download_url.as_str();
-    let file_name = download_url
-        .rsplit('/')
-        .next()
-        .and_then(|s| s.split('?').next())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("update.AppImage")
-        .to_string();
-
     let tmp_dir = appimage::unique_scratch_dir("caerus-appimage-update")
         .map_err(|e| format!("could not create a scratch directory: {e}"))?;
-    let _scratch = appimage::ScratchGuard(tmp_dir.clone());
-    let tmp_path = tmp_dir.join(&file_name);
+    let staged = StagedUpdate {
+        app: app.clone(),
+        release: release.clone(),
+        scratch: appimage::ScratchGuard(tmp_dir),
+    };
+    let tmp_path = staged.path();
 
     progress(UpdateProgress::Downloading {
         downloaded: 0,
@@ -405,6 +449,7 @@ pub fn apply_update(
             "-o",
         ])
         .arg(&tmp_path)
+        .arg("--")
         .arg(download_url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -447,16 +492,13 @@ pub fn apply_update(
             ));
         }
     }
-    #[cfg(unix)]
-    std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("could not make the downloaded file executable: {e}"))?;
-
+    if appimage::update_needs_runtime(app, &tmp_path)? {
+        progress(UpdateProgress::AwaitingRuntimeConsent);
+        return Ok(PreparedUpdate::NeedsRuntimeConsent(staged));
+    }
     progress(UpdateProgress::Installing);
-    appimage::replace(app, &tmp_path, &release.tag, &release.revision)
+    staged.install(false).map(PreparedUpdate::Installed)
 }
-
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 
 #[cfg(test)]
 mod tests {
@@ -466,6 +508,20 @@ mod tests {
     const ROLLING_RELEASE: &str = r#"#!/bin/sh
 printf '{"tag_name":"continuous","assets":[{"id":7,"updated_at":"2026-01-01T00:00:00Z","name":"Other.AppImage","browser_download_url":"https://example.com/Other.AppImage"},{"id":222,"updated_at":"2026-12-02T00:00:00Z","digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","name":"App.AppImage","browser_download_url":"https://example.com/new/App.AppImage"}]}'
 "#;
+
+    fn apply_update(
+        app: &AppImageApp,
+        release: &Release,
+        progress: &dyn Fn(UpdateProgress),
+    ) -> Result<AppImageApp, String> {
+        match prepare_update(app, release, progress)? {
+            PreparedUpdate::Installed(updated) => Ok(updated),
+            PreparedUpdate::NeedsRuntimeConsent(staged) => {
+                progress(UpdateProgress::Installing);
+                staged.install_with_runtime_consent()
+            }
+        }
+    }
 
     fn rolling_app(revision: &str) -> AppImageApp {
         AppImageApp {
@@ -543,7 +599,9 @@ printf '{"tag_name":"continuous","assets":[{"id":7,"updated_at":"2026-01-01T00:0
             std::fs::write(&curl, script).unwrap();
             std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
             let prev = std::env::var_os("PATH");
-            std::env::set_var("PATH", &root);
+            let paths =
+                std::iter::once(root.clone()).chain(prev.iter().flat_map(std::env::split_paths));
+            std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
             Self { prev, root }
         }
     }
@@ -782,8 +840,17 @@ printf '{"tag_name":"v2","assets":[{"name":"App.AppImage","browser_download_url"
 
         let original_path = root.join("downloads/Fixture.AppImage");
         write_fixture(&original_path);
-        let mut app = appimage::integrate(&original_path).unwrap();
-        app.update_source = "github:me/repo:Fixture-*.AppImage".to_string();
+        let installed = appimage::integrate(&original_path).unwrap();
+        let entry = std::fs::read_to_string(&installed.desktop_path).unwrap();
+        std::fs::write(
+            &installed.desktop_path,
+            entry.replace(
+                "X-Caerus-UpdateSource=\n",
+                "X-Caerus-UpdateSource=github:me/repo:Fixture-*.AppImage\n",
+            ),
+        )
+        .unwrap();
+        let app = appimage::list_integrated().remove(0);
 
         let new_path = root.join("downloads/Fixture-2.AppImage");
         write_fixture(&new_path);
@@ -833,8 +900,17 @@ printf '{"tag_name":"v2","assets":[{"name":"App.AppImage","browser_download_url"
         // Release assets usually keep one name across versions.
         let original = root.join("downloads/App-x86_64.AppImage");
         write_fixture(&original, "App 1");
-        let mut app = appimage::integrate(&original).unwrap();
-        app.update_source = "github:me/repo:App-*.AppImage".into();
+        let installed = appimage::integrate(&original).unwrap();
+        let entry = std::fs::read_to_string(&installed.desktop_path).unwrap();
+        std::fs::write(
+            &installed.desktop_path,
+            entry.replace(
+                "X-Caerus-UpdateSource=\n",
+                "X-Caerus-UpdateSource=github:me/repo:App-*.AppImage\n",
+            ),
+        )
+        .unwrap();
+        let app = appimage::list_integrated().remove(0);
 
         let release = root.join("release/App-x86_64.AppImage");
         write_fixture(&release, "App 2");
@@ -884,6 +960,120 @@ printf '{"tag_name":"v2","assets":[{"name":"App.AppImage","browser_download_url"
         let mut right = release("v2", &url);
         right.sha256 = Some(sha256_file(&new).unwrap());
         assert_eq!(apply_update(&app, &right, &|_| {}).unwrap().version, "v2");
+    }
+
+    const UPDATE_FIXTURE: &str = "#!/bin/sh\nmkdir -p squashfs-root\nprintf '[Desktop Entry]\\nType=Application\\nName=App\\nExec=AppRun\\n' > squashfs-root/app.desktop\n";
+
+    fn installed_update_fixture(root: &std::path::Path) -> AppImageApp {
+        let original = root.join("downloads/App.AppImage");
+        std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+        std::fs::write(&original, UPDATE_FIXTURE).unwrap();
+        appimage::integrate(&original).unwrap()
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn declining_a_runtime_only_update_preserves_the_install_without_running_it() {
+        let guard = HomeGuard::new("decline-runtime");
+        let app = installed_update_fixture(&guard.root);
+        let release_path = guard.root.join("update.AppImage");
+        let marker = guard.root.join("runtime-started");
+        std::fs::write(
+            &release_path,
+            format!("{UPDATE_FIXTURE}touch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        let mut release = release("v2", &format!("file://{}", release_path.display()));
+        let before_binary = std::fs::read(&app.appimage_path).unwrap();
+        let before_launcher = std::fs::read(&app.desktop_path).unwrap();
+        let PreparedUpdate::NeedsRuntimeConsent(staged) =
+            prepare_update(&app, &release, &|_| {}).unwrap()
+        else {
+            panic!("the runtime-only update must ask before installing");
+        };
+        assert!(staged.detail().contains("no published SHA-256"));
+        let path = staged.path();
+        assert!(path.is_file());
+        drop(staged);
+        assert!(!path.exists());
+        assert!(!marker.exists());
+        assert_eq!(std::fs::read(&app.appimage_path).unwrap(), before_binary);
+        assert_eq!(std::fs::read(&app.desktop_path).unwrap(), before_launcher);
+
+        release.sha256 = Some(sha256_file(&release_path).unwrap());
+        let PreparedUpdate::NeedsRuntimeConsent(staged) =
+            prepare_update(&app, &release, &|_| {}).unwrap()
+        else {
+            panic!("a verified digest does not replace runtime consent");
+        };
+        assert!(staged.detail().contains("matched"));
+        assert!(!marker.exists());
+        // Change the upstream asset after staging. Consent is for the bytes
+        // already staged and verified, so it must run the original download.
+        std::fs::write(&release_path, b"changed").unwrap();
+        assert_eq!(staged.install_with_runtime_consent().unwrap().version, "v2");
+        assert!(marker.is_file());
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME and PATH; run with --ignored --test-threads=1"]
+    fn an_update_cannot_resurrect_a_removed_or_readded_install() {
+        for readd in [false, true] {
+            let guard = HomeGuard::new("update-racing-removal");
+            let app = installed_update_fixture(&guard.root);
+            let download_started = guard.root.join("download-started");
+            let removal_finished = guard.root.join("removal-finished");
+            let replacement = guard.root.join("replacement.AppImage");
+            let marker = guard.root.join("runtime-started");
+            std::fs::write(
+                &replacement,
+                format!("{UPDATE_FIXTURE}touch '{}'\n", marker.display()),
+            )
+            .unwrap();
+            let script = format!(
+                r#"#!/bin/sh
+set -eu
+while [ "$1" != -o ]; do shift; done
+touch '{}'
+for i in 1 2 3 4 5; do
+    if [ -e '{}' ]; then cp '{}' "$2"; exit; fi
+    sleep 1
+done
+exit 1
+"#,
+                download_started.display(),
+                removal_finished.display(),
+                replacement.display(),
+            );
+            let _curl = PathGuard::with_fake_curl("download-race", &script);
+            let result =
+                prepare_update(&app, &release("v2", "https://example.test/update"), &|p| {
+                    if matches!(p, UpdateProgress::Downloading { .. })
+                        && download_started.exists()
+                        && !removal_finished.exists()
+                    {
+                        appimage::remove(&app).unwrap();
+                        if readd {
+                            let added = installed_update_fixture(&guard.root);
+                            assert_eq!(added.desktop_path, app.desktop_path);
+                            assert_eq!(added.appimage_path, app.appimage_path);
+                            assert!(appimage::remove(&app).is_err());
+                        }
+                        std::fs::write(&removal_finished, b"").unwrap();
+                    }
+                });
+            assert!(matches!(result, Err(error) if error.contains("changed")));
+            assert!(removal_finished.is_file());
+            assert!(!marker.exists());
+            assert_eq!(app.desktop_path.exists(), readd);
+            assert_eq!(app.appimage_path.exists(), readd);
+            if readd {
+                assert_eq!(
+                    std::fs::read_to_string(&app.appimage_path).unwrap(),
+                    UPDATE_FIXTURE
+                );
+            }
+        }
     }
 
     #[test]
