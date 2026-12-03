@@ -57,7 +57,7 @@ if [ -n "$apk_distro" ] && command -v apk >/dev/null 2>&1; then
     # The xbps backend links libxbps; APK systems build the APK backend instead,
     # with the same feature set the README documents.
     build() {
-        cargo build --release --locked -p caerus -p caerus-helper \
+        cargo build --release --locked --manifest-path "$manifest" -p caerus -p caerus-helper \
             --no-default-features --features caerus/apk,caerus/flatpak,caerus/appimage
     }
 elif command -v xbps-install >/dev/null 2>&1; then
@@ -65,7 +65,7 @@ elif command -v xbps-install >/dev/null 2>&1; then
     BUILD_PKGS="gtk4-devel libxbps-devel glib-devel clang pkg-config polkit"
     has_pkg() { xbps-query "$1" >/dev/null 2>&1; }
     pkg_install="xbps-install -Sy"
-    build() { cargo build --release --locked; }
+    build() { cargo build --release --locked --manifest-path "$manifest"; }
 else
     echo "Caerus supports Void Linux (XBPS) and Chimera or Alpine Linux (APK);" >&2
     echo "neither 'xbps-install' nor a Chimera/Alpine 'apk' was found." >&2
@@ -145,7 +145,14 @@ git clone --depth 1 --branch "$REF" -- "$REPO_URL" "$SRC_DIR"
 
 cd "$SRC_DIR"
 export CARGO_TARGET_DIR="$PWD/target"
-build
+manifest="$PWD/Cargo.toml"
+# Cargo discovers local configuration by walking up from its working directory.
+# Isolate that lookup from any ignored .cargo/config in the caller's checkout.
+build_cwd="$(mktemp -d /tmp/caerus-cargo.XXXXXX)"
+trap 'rmdir "$build_cwd"' EXIT
+(cd "$build_cwd" && build)
+rmdir "$build_cwd"
+trap - EXIT
 
 echo
 echo "Built. What now?"
