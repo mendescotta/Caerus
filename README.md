@@ -100,6 +100,10 @@ A release build only uses the root-owned `/usr/libexec/caerus-helper` and
 bootstrap script's "run" choices set it for you; debug builds always behave
 this way.
 
+Caerus embeds its symbolic icons with `glib-compile-resources`, supplied by the
+GLib development package. Upgrades and uninstall leave legacy shared icons in
+place because earlier versions could not identify which package owns them.
+
 ## APK backend (Chimera, Alpine)
 
 The helper detects Chimera, Alpine and their derivatives (`ID_LIKE`)
