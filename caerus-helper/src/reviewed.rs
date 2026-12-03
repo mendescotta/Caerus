@@ -37,6 +37,40 @@ fn apk_heading(line: &str) -> Option<&str> {
     })
 }
 
+fn read_apk_world() -> Result<String, String> {
+    match std::fs::symlink_metadata("/lib/apk/db-uvol/world") {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err("cannot verify an additional APK world layer".into()),
+    }
+    std::fs::read_to_string("/etc/apk/world")
+        .map_err(|e| format!("could not read APK world to verify the removal: {e}"))
+}
+
+fn apk_world_removal_matches(world: &str, requested: &[&str], summary: &str) -> bool {
+    if summary.contains("not removed due to") {
+        return false;
+    }
+    let removed: BTreeSet<_> = summary
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| apk_heading(line) != Some("remove"))
+        .skip(1)
+        .filter(|line| !line.is_empty())
+        .map_while(|line| line.split_once(" (").map(|(name, _)| name))
+        .collect();
+    // apk del without --rdepends deletes world dependencies by exact
+    // requested name, including negated, tagged and versioned constraints.
+    world.split_ascii_whitespace().all(|dep| {
+        let name = dep.strip_prefix('!').unwrap_or(dep);
+        let name = name.split(['@', '<', '>', '=', '~']).next().unwrap_or("");
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+_.-:".contains(&b))
+            && (!requested.contains(&name) || removed.contains(name))
+    })
+}
+
 fn matches_summary(backend: Backend, expected: &str, summary: &str) -> bool {
     let mut remaining: BTreeSet<&str> = expected.split(',').collect();
     if remaining.contains("") {
@@ -164,25 +198,12 @@ fn execute(backend: Backend, program: &str, args: &[&str], expected: &str) -> Re
     output
         .set_read_timeout(Some(Duration::from_secs(60)))
         .map_err(err)?;
-    if backend == Backend::Apk && args.first() == Some(&"del") {
-        // APK drops world constraints it cannot satisfy without listing them
-        // as package rows. Such a change is not covered by the reviewed rows.
-        let sim = Command::new(program)
-            .args(["del", "--simulate", "--no-progress"])
-            .args(&args[1..])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(err)?;
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&sim.stdout),
-            String::from_utf8_lossy(&sim.stderr)
-        );
-        if !sim.status.success() || text.contains("not removed due to") {
-            return Err("APK would also change world constraints that were not reviewed".into());
-        }
+    if backend == Backend::Apk && args.first() == Some(&"del") && args.get(1) != Some(&"--") {
+        return Err("cannot verify APK removal arguments".into());
     }
+    let world_before = (backend == Backend::Apk && args.first() == Some(&"del"))
+        .then(read_apk_world)
+        .transpose()?;
     let mut cmd = Command::new(program);
     let guard = if backend == Backend::Apk {
         cmd.args(["--interactive=yes", "--verbose", "--no-progress"]);
@@ -246,6 +267,18 @@ fn execute(backend: Backend, program: &str, args: &[&str], expected: &str) -> Re
             } else if line == prompt {
                 if !matches_summary(backend, expected, &summary) {
                     return Err("transaction differs from the review; review the new plan".into());
+                }
+                if let Some(world_before) = &world_before {
+                    // APK has loaded world and holds the database lock at this
+                    // prompt. Verify its input and rule out any requested world
+                    // removal without a corresponding actual package removal.
+                    if read_apk_world()? != *world_before
+                        || !apk_world_removal_matches(world_before, &args[2..], &summary)
+                    {
+                        return Err(
+                            "APK would also change world constraints that were not reviewed".into(),
+                        );
+                    }
                 }
                 if backend == Backend::Xbps {
                     // The running process holds the pkgdb lock. Check the
@@ -353,6 +386,23 @@ mod tests {
         )
         .unwrap();
         assert!(root.join("caerus-review-test").is_file());
+    }
+
+    #[test]
+    fn identical_apk_package_rows_do_not_approve_an_extra_world_removal() {
+        let summary = "The following packages will be REMOVED:\n  a (2-r0)\n";
+        let requested = ["a", "dependency"];
+        assert!(matches_summary(Backend::Apk, "a-2-r0:remove", summary));
+        assert!(apk_world_removal_matches(
+            "a@testing=2-r0\ncmd:other\n",
+            &requested,
+            summary
+        ));
+        assert!(!apk_world_removal_matches(
+            "a@testing=2-r0\n!dependency\ncmd:other\n",
+            &requested,
+            summary
+        ));
     }
 
     #[test]
