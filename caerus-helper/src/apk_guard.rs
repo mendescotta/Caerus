@@ -30,7 +30,14 @@ impl Guard {
             let option = line.split('#').next().unwrap_or("").trim();
             if matches!(
                 option.split_whitespace().next(),
-                Some("root" | "initramfs-diskless-boot" | "no-scripts" | "no-commit-hooks")
+                Some(
+                    "root"
+                        | "initramfs-diskless-boot"
+                        | "no-scripts"
+                        | "no-commit-hooks"
+                        | "rdepends"
+                        | "force-broken-world"
+                )
             ) || (matches!(
                 option.split_whitespace().next(),
                 Some("scripts" | "commit-hooks")

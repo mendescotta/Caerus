@@ -62,6 +62,51 @@ class InstallPrefixTest(unittest.TestCase):
                 self.assertIn("System-wide mode needs root", result.stderr)
                 self.assertNotIn("Unsupported system PREFIX", result.stderr)
 
+    def test_system_uninstall_preserves_legacy_shared_icons_and_replaced_app_icon(self):
+        source = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory(prefix="caerus-system-uninstall-") as tmp:
+            root = Path(tmp)
+            prefix = root / "prefix"
+            data = prefix / "share"
+            icons = source / "caerus/data/icons"
+            shared = sorted(icons.rglob("*-symbolic.svg"))
+            identical = data / "icons" / shared[0].relative_to(icons)
+            identical.parent.mkdir(parents=True)
+            identical.write_bytes(shared[0].read_bytes())
+            replaced = data / "icons" / shared[1].relative_to(icons)
+            replaced.parent.mkdir(parents=True, exist_ok=True)
+            replaced.write_text("someone else's replacement")
+            manifest = data / "caerus/installed-icons"
+            manifest.parent.mkdir()
+            manifest.write_text(str(shared[1].relative_to(icons)) + "\n")
+            app_icon = data / "icons/hicolor/scalable/apps/org.voidlinux.caerus.svg"
+            app_icon.parent.mkdir(parents=True)
+            app_icon.write_text("original")
+            receipt = manifest.with_name("installed-app-icon")
+            def normalized_identity():
+                return subprocess.check_output(
+                    ["stat", "-c", "%d:%i:%z", "--", str(app_icon)],
+                    env=dict(os.environ, LC_ALL="C", TZ="UTC0"),
+                )
+
+            receipt.write_bytes(normalized_identity())
+            self.assertEqual(normalized_identity(), receipt.read_bytes())
+            replacement = app_icon.with_suffix(".new")
+            replacement.write_text("independent app icon")
+            replacement.replace(app_icon)
+            self.assertNotEqual(normalized_identity(), receipt.read_bytes())
+            identity = root / "id"
+            identity.write_text("#!/bin/sh\nprintf '0\\n'\n")
+            identity.chmod(0o755)
+            env = dict(os.environ, PREFIX=str(prefix), PATH=f"{root}:/usr/bin:/bin")
+            subprocess.run(
+                ["sh", str(source / "install.sh"), "--uninstall"],
+                env=env, check=True, capture_output=True,
+            )
+            self.assertEqual(identical.read_bytes(), shared[0].read_bytes())
+            self.assertEqual(replaced.read_text(), "someone else's replacement")
+            self.assertEqual(app_icon.read_text(), "independent app icon")
+
     def test_user_scope_does_not_validate_system_prefix(self):
         result = self.run_installer("/usr/local", ("--user",))
         self.assertIn("Build first", result.stderr)
