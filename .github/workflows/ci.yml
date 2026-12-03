@@ -61,6 +61,10 @@ jobs:
       - name: Test
         run: cargo test ${{ matrix.args }} --locked
 
+      - name: Real XBPS reviewed transaction
+        if: matrix.name == 'xbps'
+        run: cargo test --locked -p caerus-helper real_xbps_checks -- --ignored --nocapture
+
       - name: GTK smoke test
         if: matrix.name == 'xbps'
         run: |
@@ -86,6 +90,19 @@ jobs:
             cargo clippy --workspace --all-targets --locked -- -D warnings
             cargo test --workspace --locked
           '
+
+  native-apk:
+    name: reviewed removals (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['alpine:3.23', 'alpine:latest', 'chimeralinux/chimera:latest']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/test-apk-reviewed.sh docker "${{ matrix.image }}"
 
   scripts:
     runs-on: ubuntu-latest
