@@ -49,6 +49,7 @@ struct Inner {
     batches: RefCell<VecDeque<Batch>>,
     state: Cell<TxnState>,
     intentional_quit: Cell<bool>,
+    backend_matches: Cell<bool>,
     reviewed_supported: Cell<bool>,
     idle_timeout_id: RefCell<Option<glib::SourceId>>,
 
@@ -86,6 +87,7 @@ impl Transaction {
             batches: RefCell::new(VecDeque::new()),
             state: Cell::new(TxnState::NotRunning),
             intentional_quit: Cell::new(false),
+            backend_matches: Cell::new(false),
             reviewed_supported: Cell::new(false),
             idle_timeout_id: RefCell::new(None),
             next_listener_id: Cell::new(0),
@@ -415,12 +417,26 @@ impl Transaction {
             };
             match step {
                 Step::Send(cmd) => {
-                    if cmd.contains(" @EXPECT ") && !self.inner.reviewed_supported.get() {
-                        self.emit_log(
-                            "ERROR Update the installed helper to verify reviewed transactions.",
-                        );
-                        self.fail_all_batches();
-                        self.shutdown();
+                    let requirements = CommandRequirements::for_line(&cmd);
+                    let refusal = match requirements {
+                        CommandRequirements::Native | CommandRequirements::Reviewed
+                            if !self.inner.backend_matches.get() =>
+                        {
+                            Some(concat!(
+                                "ERROR Could not verify the helper's native backend. ",
+                                "Install the Caerus helper that matches this build.",
+                            ))
+                        }
+                        CommandRequirements::Reviewed if !self.inner.reviewed_supported.get() => {
+                            Some("ERROR Update the installed helper to verify reviewed transactions.")
+                        }
+                        _ => None,
+                    };
+                    if let Some(reason) = refusal {
+                        self.emit_log(reason);
+                        // Close stdin to terminate the helper without sending any command.
+                        self.inner.intentional_quit.set(true);
+                        self.handle_disconnect();
                         return;
                     }
                     self.inner.state.set(TxnState::Busy);
@@ -444,28 +460,23 @@ impl Transaction {
             return;
         }
 
-        if line == "READY" || line.starts_with("READY ") {
-            // A helper that names its backend must be the one this GUI was
-            // built for; otherwise previews and commands would use different
-            // package managers. A bare READY is an older helper.
-            if let Some(found) = line
-                .split_whitespace()
-                .find_map(|word| word.strip_prefix("backend="))
-            {
-                if found != EXPECTED_BACKEND {
-                    self.emit_log(&format!(
-                        "ERROR the helper manages {found} packages but this Caerus was \
-                         built for {EXPECTED_BACKEND}; nothing was run"
-                    ));
-                    self.fail_all_batches();
-                    self.shutdown();
-                    return;
-                }
-            }
+        if self.inner.state.get() == TxnState::Spawning
+            && (line == "READY" || line.starts_with("READY "))
+        {
+            let mut backends = line
+                .split_ascii_whitespace()
+                .filter_map(|word| word.strip_prefix("backend="));
             self.inner
-                .reviewed_supported
-                .set(line.split_whitespace().any(|token| token == "reviewed=1"));
+                .backend_matches
+                .set(backends.next() == Some(EXPECTED_BACKEND) && backends.next().is_none());
+            self.inner.reviewed_supported.set(
+                line.split_ascii_whitespace()
+                    .any(|token| token == "reviewed=1"),
+            );
             self.send_next_command();
+            return;
+        }
+        if self.inner.state.get() != TxnState::Busy {
             return;
         }
         if line == "OK" {
@@ -494,6 +505,8 @@ impl Transaction {
 
         self.inner.state.set(TxnState::NotRunning);
         self.inner.intentional_quit.set(false);
+        self.inner.backend_matches.set(false);
+        self.inner.reviewed_supported.set(false);
 
         let reason = if expected {
             DisconnectReason::Expected
@@ -533,6 +546,31 @@ impl Transaction {
     fn cancel_idle_timer(&self) {
         if let Some(id) = self.inner.idle_timeout_id.borrow_mut().take() {
             id.remove();
+        }
+    }
+}
+
+enum CommandRequirements {
+    Flatpak,
+    Native,
+    Reviewed,
+}
+
+impl CommandRequirements {
+    fn for_line(line: &str) -> Self {
+        let mut words = line.split(' ');
+        let verb = words.next().unwrap_or_default();
+        if words.any(|word| word == "@EXPECT") {
+            return Self::Reviewed;
+        }
+        match verb {
+            "FLATPAK_INSTALL"
+            | "FLATPAK_UPDATE"
+            | "FLATPAK_REMOVE"
+            | "FLATPAK_REMOTE_ADD"
+            | "FLATPAK_REMOTE_REMOVE" => Self::Flatpak,
+            // A new helper command requires native identification by default.
+            _ => Self::Native,
         }
     }
 }
@@ -702,24 +740,74 @@ mod tests {
     }
 
     #[test]
-    fn reviewed_commands_are_refused_by_a_helper_without_the_capability() {
-        let txn = Transaction::without_poll();
-        let result = Rc::new(Cell::new(None));
-        let callback = result.clone();
-        txn.inner.batches.borrow_mut().push_back(Batch {
-            commands: VecDeque::from(["INSTALL a @EXPECT a-1_1:install".into()]),
-            on_finished: Some(Box::new(move |ok| callback.set(Some(ok)))),
-        });
-        txn.handle_line("READY");
-        assert_eq!(result.get(), Some(false));
-        assert!(!txn.inner.reviewed_supported.get());
-    }
+    fn native_commands_require_a_matching_helper_and_reviewed_capability() {
+        let other_backend = if EXPECTED_BACKEND == "apk" {
+            "xbps"
+        } else {
+            "apk"
+        };
+        let matching = format!("READY backend={EXPECTED_BACKEND}");
+        let reviewed = format!("{matching} reviewed=1");
+        let wrong = format!("READY backend={other_backend} reviewed=1");
+        let ambiguous = format!("{matching} backend={other_backend} reviewed=1");
+        let maintenance = "REMOVE_FORCE a";
+        let planned = "INSTALL a @EXPECT a-1_1:install";
+        for (ready, command, sends) in [
+            ("READY", maintenance, false),
+            ("READY reviewed=1", planned, false),
+            (&wrong, maintenance, false),
+            ("READY backend=unknown reviewed=1", planned, false),
+            (&ambiguous, planned, false),
+            (&matching, maintenance, true),
+            (&matching, planned, false),
+            (&reviewed, planned, true),
+            ("READY", "FLATPAK_REMOVE org.example.App", true),
+        ] {
+            let txn = Transaction::without_poll();
+            txn.inner.state.set(TxnState::Spawning);
+            let mut child = Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            *txn.inner.stdin.borrow_mut() = child.stdin.take();
+            let results = Rc::new(RefCell::new(Vec::new()));
+            for queued in [command, "SYNC"] {
+                let results = results.clone();
+                txn.run_batch(vec![queued.to_string()], move |ok| {
+                    results.borrow_mut().push(ok)
+                });
+            }
 
-    #[test]
-    fn reviewed_commands_are_sent_once_the_helper_advertises_them() {
-        let txn = Transaction::without_poll();
-        txn.handle_line(&format!("READY backend={EXPECTED_BACKEND} reviewed=1"));
-        assert!(txn.inner.reviewed_supported.get());
+            txn.handle_line(ready);
+            if sends && command.starts_with("FLATPAK_") {
+                txn.handle_line("OK");
+                assert_eq!(*results.borrow(), [true, false], "{ready}: {command}");
+            } else if sends {
+                // Add a barrier to prevent the end of the fixture initiating
+                // a GLib idle timer shared with unrelated tests.
+                txn.run_batch(vec!["VERIFY".into()], |_| {});
+                txn.handle_line("OK");
+                txn.handle_line("OK");
+                assert_eq!(*results.borrow(), [true, true], "{ready}: {command}");
+            } else {
+                assert_eq!(*results.borrow(), [false, false], "{ready}: {command}");
+            }
+            txn.inner.stdin.borrow_mut().take();
+            let output = child.wait_with_output().unwrap();
+            let expected = if !sends {
+                String::new()
+            } else if command.starts_with("FLATPAK_") {
+                format!("{command}\n")
+            } else {
+                format!("{command}\nSYNC\nVERIFY\n")
+            };
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                expected,
+                "{ready}"
+            );
+        }
     }
 
     /// Scratch directory under the system temp dir, removed on drop.
