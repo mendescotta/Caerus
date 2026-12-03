@@ -705,6 +705,7 @@ fn load_with(
                 arch: Some(available.arch),
                 is_orphan: false,
                 is_repolocked: false,
+                candidate_stale: false,
             },
         );
     }

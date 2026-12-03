@@ -58,12 +58,13 @@ fn new_xbps_handle() -> xbps_sys::xbps_handle {
 pub(super) fn worker_main(cmd_rx: mpsc::Receiver<Cmd>, result_tx: mpsc::Sender<LoadResult>) {
     let mut xh = new_xbps_handle();
     let mut inited = false;
+    let mut last_candidates = HashMap::new();
 
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             Cmd::Reload => {
                 crate::startup::trace("XBPS cached metadata load started");
-                let result = do_reload(&mut xh, &mut inited);
+                let result = do_reload(&mut xh, &mut inited, &mut last_candidates);
                 crate::startup::trace("XBPS cached metadata load completed");
                 let _ = result_tx.send(result);
             }
@@ -175,12 +176,18 @@ fn extract_version<'a>(pkgver: &'a str, pkgname: &str) -> &'a str {
     pkgver
 }
 
+#[derive(Default)]
+struct RepoInventory {
+    candidates: HashMap<String, Package>,
+    loaded: HashSet<String>,
+}
+
 /// `xbps_rpool_foreach` callback: adds every package each repository
 /// index offers that isn't in the map yet.
 ///
 /// # Safety
 /// Only called by libxbps with a live `repo` (or NULL) and `arg` pointing
-/// at the `HashMap<String, Package>` `do_reload` passed, with no other
+/// at the `RepoInventory` `load_inventory` passed, with no other
 /// reference to it in use for the duration.
 unsafe extern "C" fn rpool_repo_cb(
     repo: *mut xbps_sys::xbps_repo,
@@ -190,7 +197,7 @@ unsafe extern "C" fn rpool_repo_cb(
     if repo.is_null() {
         return 0;
     }
-    let ht = &mut *arg.cast::<HashMap<String, Package>>();
+    let inventory = &mut *arg.cast::<RepoInventory>();
     let idx = (*repo).idx;
     if idx.is_null() {
         return 0;
@@ -205,6 +212,10 @@ unsafe extern "C" fn rpool_repo_cb(
     if keys.is_null() {
         return 0;
     }
+    if let Some(uri) = &repo_uri {
+        inventory.loaded.insert(uri.clone());
+    }
+    let ht = &mut inventory.candidates;
     let n = xbps_sys::xbps_array_count(keys);
 
     for i in 0..n {
@@ -264,6 +275,7 @@ unsafe extern "C" fn rpool_repo_cb(
                 arch,
                 is_orphan: false,
                 is_repolocked: false,
+                candidate_stale: false,
             },
         );
     }
@@ -348,12 +360,12 @@ unsafe extern "C" fn pkgdb_cb(
         return 0;
     }
 
-    if let Some(avail) = p.version_available.clone() {
-        if ver == avail {
+    if let Some(avail) = p.version_available.as_ref().filter(|_| !p.candidate_stale) {
+        if &ver == avail {
             p.state = PkgState::Installed;
         } else {
             let cver = cstr(&ver);
-            let cavail = cstr(&avail);
+            let cavail = cstr(avail);
             let cmp = xbps_sys::xbps_cmpver(cver.as_ptr(), cavail.as_ptr());
             p.state = if cmp < 0 {
                 PkgState::Upgradable
@@ -375,7 +387,11 @@ unsafe fn dict_bool(dict: xbps_sys::xbps_dictionary_t, key: &str) -> bool {
     v
 }
 
-fn do_reload(xh: &mut xbps_sys::xbps_handle, inited: &mut bool) -> LoadResult {
+fn do_reload(
+    xh: &mut xbps_sys::xbps_handle,
+    inited: &mut bool,
+    last_candidates: &mut HashMap<String, Package>,
+) -> LoadResult {
     // SAFETY: `xh` is owned by the worker thread; it is ended before being
     // re-created, and the callbacks get a map that outlives each foreach.
     unsafe {
@@ -391,67 +407,112 @@ fn do_reload(xh: &mut xbps_sys::xbps_handle, inited: &mut bool) -> LoadResult {
         }
         *inited = true;
 
-        let mut ht: HashMap<String, Package> = HashMap::new();
-        // A fresh pointer for each foreach call: `ht` is used directly in
-        // between, which would invalidate an earlier one.
-        let ht_ptr = |ht: &mut HashMap<String, Package>| std::ptr::from_mut(ht).cast::<c_void>();
+        load_inventory(xh, last_candidates)
+    }
+}
 
-        let rpool_rc = xbps_sys::xbps_rpool_foreach(xh, Some(rpool_repo_cb), ht_ptr(&mut ht));
-        if rpool_rc != 0 {
-            eprintln!(
-                "caerus: xbps_rpool_foreach returned {rpool_rc} — one or more \
-                 repositories may have failed to load, package list may be incomplete"
-            );
+/// # Safety
+/// `xh` must be a live handle owned by this thread.
+unsafe fn load_inventory(
+    xh: &mut xbps_sys::xbps_handle,
+    last_candidates: &mut HashMap<String, Package>,
+) -> LoadResult {
+    // libxbps can remove inaccessible repositories from the pool during
+    // enumeration, so record the configured list before calling it.
+    let mut configured = HashSet::new();
+    if !xh.repositories.is_null() {
+        for i in 0..xbps_sys::xbps_array_count(xh.repositories) {
+            let mut uri = std::ptr::null();
+            if xbps_sys::xbps_array_get_cstring_nocopy(xh.repositories, i, &mut uri)
+                && !uri.is_null()
+            {
+                configured.insert(CStr::from_ptr(uri).to_string_lossy().into_owned());
+            }
         }
-        crate::startup::trace(format_args!(
-            "repositories read: {} package names",
-            ht.len()
+    }
+
+    let mut inventory = RepoInventory::default();
+    let rpool_rc = xbps_sys::xbps_rpool_foreach(
+        xh,
+        Some(rpool_repo_cb),
+        std::ptr::from_mut(&mut inventory).cast(),
+    );
+    let failed: HashSet<_> = configured.difference(&inventory.loaded).collect();
+    let warning = if !failed.is_empty() {
+        let mut urls: Vec<_> = failed.iter().map(|uri| uri.as_str()).collect();
+        urls.sort_unstable();
+        Some(format!(
+            "Could not read repository indexes for {}.",
+            urls.join(", ")
+        ))
+    } else if rpool_rc != 0 {
+        Some(format!(
+            "Could not read all repository indexes (XBPS error {rpool_rc})."
+        ))
+    } else {
+        None
+    };
+    // A cached candidate is safe to show as stale only when its configured
+    // origin failed. Never restore candidates dropped from a healthy index
+    // or belonging to a repository that the user has since disabled.
+    for (name, old) in last_candidates.iter() {
+        if old
+            .repository
+            .as_ref()
+            .is_some_and(|uri| failed.contains(uri))
+        {
+            inventory.candidates.entry(name.clone()).or_insert_with(|| {
+                let mut stale = old.clone();
+                stale.candidate_stale = true;
+                stale
+            });
+        }
+    }
+    let mut ht = inventory.candidates.clone();
+    crate::startup::trace(format_args!(
+        "repositories read: {} package names",
+        ht.len()
+    ));
+    // Not `xbps_pkgdb_foreach_cb_multi`: that runs `pkgdb_cb` on one
+    // thread per core, all mutating `ht` at once. The single-threaded
+    // walk is no slower here (well under a millisecond once pkgdb is
+    // loaded).
+    let pkgdb_rc =
+        xbps_sys::xbps_pkgdb_foreach_cb(xh, Some(pkgdb_cb), std::ptr::from_mut(&mut ht).cast());
+    // A missing pkgdb (a fresh root) is -ENOENT and correctly means
+    // nothing is installed. Any other failure happened before a single
+    // installed entry was read: publishing the repository-only rows
+    // would show every installed package as not installed, so keep the
+    // last good inventory and report the error instead.
+    if pkgdb_rc != 0 && pkgdb_rc != -libc::ENOENT {
+        return LoadResult::Err(format!(
+            "could not read the installed-package database: {}",
+            std::io::Error::from_raw_os_error(pkgdb_rc.abs())
         ));
-        // Not `xbps_pkgdb_foreach_cb_multi`: that runs `pkgdb_cb` on one
-        // thread per core, all mutating `ht` at once. The single-threaded
-        // walk is no slower here (well under a millisecond once pkgdb is
-        // loaded).
-        let pkgdb_rc = xbps_sys::xbps_pkgdb_foreach_cb(xh, Some(pkgdb_cb), ht_ptr(&mut ht));
-        // A missing pkgdb (a fresh root) is -ENOENT and correctly means
-        // nothing is installed. Any other failure happened before a single
-        // installed entry was read: publishing the repository-only rows
-        // would show every installed package as not installed, so keep the
-        // last good inventory and report the error instead.
-        if pkgdb_rc != 0 && pkgdb_rc != -libc::ENOENT {
-            return LoadResult::Err(format!(
-                "could not read the installed-package database: {}",
-                std::io::Error::from_raw_os_error(pkgdb_rc.abs())
-            ));
-        }
+    }
 
-        crate::startup::trace("installed package metadata read");
-        let orphans = xbps_sys::xbps_find_pkg_orphans(xh, std::ptr::null_mut());
-        if !orphans.is_null() {
-            let n = xbps_sys::xbps_array_count(orphans);
-            for i in 0..n {
-                let d = xbps_sys::xbps_array_get(orphans, i) as xbps_sys::xbps_dictionary_t;
-                if let Some(name) = dict_str(d, "pkgname") {
-                    if let Some(p) = ht.get_mut(&name) {
-                        p.is_orphan = true;
-                    }
+    crate::startup::trace("installed package metadata read");
+    let orphans = xbps_sys::xbps_find_pkg_orphans(xh, std::ptr::null_mut());
+    if !orphans.is_null() {
+        let n = xbps_sys::xbps_array_count(orphans);
+        for i in 0..n {
+            let d = xbps_sys::xbps_array_get(orphans, i) as xbps_sys::xbps_dictionary_t;
+            if let Some(name) = dict_str(d, "pkgname") {
+                if let Some(p) = ht.get_mut(&name) {
+                    p.is_orphan = true;
                 }
             }
-            // Created for us by xbps_find_pkg_orphans.
-            xbps_sys::xbps_object_release(orphans.cast());
         }
-
-        let packages: Vec<Package> = ht.into_values().collect();
-        if rpool_rc != 0 {
-            return LoadResult::Partial(
-                packages,
-                format!(
-                    "One or more repositories could not be read (error {rpool_rc}); \
-                     available versions and upgrades may be incomplete."
-                ),
-            );
-        }
-        LoadResult::Ok(packages)
+        // Created for us by xbps_find_pkg_orphans.
+        xbps_sys::xbps_object_release(orphans.cast());
     }
+
+    *last_candidates = inventory.candidates;
+    let packages = ht.into_values().collect();
+    if let Some(warning) = warning {
+        return LoadResult::Partial(packages, warning);
+    }
+    LoadResult::Ok(packages)
 }
 
 fn get_deps(xh: &mut xbps_sys::xbps_handle, inited: bool, pkgname: &str) -> Option<Vec<String>> {
@@ -1069,7 +1130,8 @@ mod tests {
     fn installed_metadata_selection_stress() {
         let mut handle = new_xbps_handle();
         let mut inited = false;
-        let LoadResult::Ok(packages) = do_reload(&mut handle, &mut inited) else {
+        let LoadResult::Ok(packages) = do_reload(&mut handle, &mut inited, &mut HashMap::new())
+        else {
             panic!("cannot load the installed package inventory");
         };
         let installed: Vec<_> = packages
@@ -1090,6 +1152,140 @@ mod tests {
             xbps_sys::xbps_rpool_release(&mut handle);
             xbps_sys::xbps_end(&mut handle);
         }
+    }
+
+    #[test]
+    #[ignore = "requires XBPS commands; uses an isolated package root and local repositories"]
+    fn installed_inventory_survives_repository_failure_and_recovers() {
+        use std::{fs, path::Path, process::Command};
+
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn run(dir: &Path, command: &str, args: &[&str]) {
+            let output = Command::new(command)
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{command} {args:?}: {output:?}");
+        }
+
+        fn add_package(repo: &Path, name: &str, version: &str) {
+            let pkgver = format!("{name}-{version}");
+            fs::create_dir_all(repo.join("files")).unwrap();
+            fs::write(repo.join("files").join(name), "fixture").unwrap();
+            run(
+                repo,
+                "xbps-create",
+                &["-A", "noarch", "-n", &pkgver, "-s", "fixture", "files"],
+            );
+            run(
+                repo,
+                "xbps-rindex",
+                &["-a", &format!("{pkgver}.noarch.xbps")],
+            );
+        }
+
+        fn copy_path(target: &mut [c_char], path: &Path) {
+            let value = cstr(path.to_str().unwrap());
+            for (dst, src) in target.iter_mut().zip(value.as_bytes_with_nul()) {
+                *dst = *src as c_char;
+            }
+        }
+
+        let temp =
+            std::env::temp_dir().join(format!("caerus-xbps-inventory-{}", std::process::id()));
+        fs::create_dir(&temp).unwrap();
+        let _scratch = Scratch(temp.clone());
+        let root = temp.join("root");
+        let primary = temp.join("primary");
+        let other = temp.join("other");
+        let config = temp.join("config");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&config).unwrap();
+        fs::write(
+            config.join("10-fixtures.conf"),
+            format!(
+                "repository={}\nrepository={}\n",
+                primary.display(),
+                other.display(),
+            ),
+        )
+        .unwrap();
+        add_package(&primary, "caerus-xbps-inventory-test", "1_1");
+        run(
+            &temp,
+            "xbps-install",
+            &[
+                "-y",
+                "-r",
+                root.to_str().unwrap(),
+                "-i",
+                "--repository",
+                primary.to_str().unwrap(),
+                "--",
+                "caerus-xbps-inventory-test",
+            ],
+        );
+        add_package(&primary, "caerus-xbps-inventory-test", "2_1");
+        add_package(&other, "caerus-healthy-candidate", "1_1");
+
+        let mut last_candidates = HashMap::new();
+        let mut reload = || unsafe {
+            let mut handle = new_xbps_handle();
+            copy_path(&mut handle.rootdir, &root);
+            copy_path(&mut handle.confdir, &config);
+            copy_path(&mut handle.sysconfdir, &config);
+            assert_eq!(xbps_sys::xbps_init(&mut handle), 0);
+            let result = load_inventory(&mut handle, &mut last_candidates);
+            xbps_sys::xbps_rpool_release(&mut handle);
+            xbps_sys::xbps_end(&mut handle);
+            result
+        };
+        let assert_installed = |packages: &[Package], stale: bool| {
+            let installed = packages
+                .iter()
+                .find(|p| p.name == "caerus-xbps-inventory-test")
+                .unwrap();
+            let healthy = packages
+                .iter()
+                .find(|p| p.name == "caerus-healthy-candidate")
+                .unwrap();
+            assert_eq!(installed.version_installed.as_deref(), Some("1_1"));
+            assert_eq!(installed.version_available.as_deref(), Some("2_1"));
+            assert_eq!(installed.candidate_stale, stale);
+            assert_eq!(
+                installed.state,
+                if stale {
+                    PkgState::Installed
+                } else {
+                    PkgState::Upgradable
+                }
+            );
+            assert!(!healthy.candidate_stale);
+        };
+
+        let LoadResult::Ok(packages) = reload() else {
+            panic!("initial inventory incomplete")
+        };
+        assert_installed(&packages, false);
+        let parked = temp.join("primary-parked");
+        fs::rename(&primary, &parked).unwrap();
+        let LoadResult::Partial(packages, warning) = reload() else {
+            panic!("missing repository was not reported");
+        };
+        assert!(warning.contains(primary.to_str().unwrap()), "{warning}");
+        assert_installed(&packages, true);
+        fs::rename(&parked, &primary).unwrap();
+        let LoadResult::Ok(packages) = reload() else {
+            panic!("inventory did not recover")
+        };
+        assert_installed(&packages, false);
     }
 
     #[test]

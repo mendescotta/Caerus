@@ -883,6 +883,11 @@ fn update_action_buttons(inner: &Rc<Inner>, pkg: Option<&Package>) {
     };
 
     let installed = pkg.state != PkgState::NotInstalled;
+    let candidates_available = inner.store.allows_mark(PkgMark::Install);
+    inner.btn_install.set_sensitive(candidates_available);
+    inner.btn_upgrade.set_sensitive(candidates_available);
+    inner.btn_download.set_sensitive(candidates_available);
+    inner.btn_reinstall.set_sensitive(candidates_available);
 
     inner
         .hold_overlay
@@ -1332,6 +1337,10 @@ fn show_package_impl(inner: &Rc<Inner>, pkg: Option<&Package>) {
     inner.name.set_text(&pkg.name);
 
     let ver = match (&pkg.version_installed, &pkg.version_available) {
+        (Some(inst), Some(avail)) if pkg.candidate_stale => {
+            Some(format!("{inst} · Cached candidate {avail}"))
+        }
+        (None, Some(avail)) if pkg.candidate_stale => Some(format!("{avail} · Cached candidate")),
         (Some(inst), Some(avail)) if pkg.has_newer_available_version() => {
             Some(format!("{inst}  \u{2192}  {avail}"))
         }
