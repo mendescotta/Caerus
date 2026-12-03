@@ -260,6 +260,8 @@ fn allocate_id(file_name: &str, extension: &str) -> String {
     candidate
 }
 
+const ICON_EXTENSIONS: [&str; 3] = ["png", "svg", "xpm"];
+
 /// Finds the icon file `icon_value` names at the image root, accepting
 /// only a regular file that really lives inside `squashfs_root` (a symlink
 /// pointing back out at the host is ignored).
@@ -276,9 +278,11 @@ fn resolve_icon(squashfs_root: &Path, icon_value: &str) -> Option<(PathBuf, Stri
             .and_then(|e| e.to_str())
             .unwrap_or("png")
             .to_string();
-        return Some((direct, ext));
+        if ICON_EXTENSIONS.contains(&ext.as_str()) {
+            return Some((direct, ext));
+        }
     }
-    for ext in ["png", "svg"] {
+    for ext in ICON_EXTENSIONS {
         let candidate = squashfs_root.join(format!("{icon_value}.{ext}"));
         if inside(&candidate) {
             return Some((candidate, ext.to_string()));
@@ -516,10 +520,10 @@ fn icon_pattern(icon: &str) -> Option<String> {
     {
         return None;
     }
-    let has_image_ext = matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("png" | "svg" | "xpm")
-    );
+    let has_image_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ICON_EXTENSIONS.contains(&ext));
     Some(if has_image_ext {
         icon.to_string()
     } else {
@@ -580,11 +584,9 @@ fn follow_links(source: &Extractor<'_>, dir: &Path, mut relative: PathBuf) -> Pa
 fn extract_icon(source: &Extractor<'_>, dir: &Path, icon: &str) -> Option<(PathBuf, String)> {
     let root = dir.join("squashfs-root");
     source.extract(dir, &icon_pattern(icon)?).ok()?;
-    for candidate in [
-        PathBuf::from(icon),
-        PathBuf::from(format!("{icon}.png")),
-        PathBuf::from(format!("{icon}.svg")),
-    ] {
+    for candidate in std::iter::once(PathBuf::from(icon))
+        .chain(ICON_EXTENSIONS.map(|ext| PathBuf::from(format!("{icon}.{ext}"))))
+    {
         follow_links(source, dir, candidate);
     }
     resolve_icon(&root, icon)
@@ -1178,7 +1180,7 @@ pub(crate) fn replace(
 }
 
 fn find_icon_path(id: &str) -> Option<PathBuf> {
-    ["png", "svg"]
+    ICON_EXTENSIONS
         .into_iter()
         .map(|ext| icons_dir().join(format!("{id}.{ext}")))
         .find(|p| p.is_file())
@@ -1852,10 +1854,17 @@ mod tests {
     fn remove_deletes_desktop_icon_and_appimage_file() {
         let env = TestEnv::new("remove");
         let path = env.source_dir().join("Removable.AppImage");
-        write_fixture_appimage(&path, DESKTOP_WITH_ICON);
+        write_script(
+            &path,
+            "mkdir -p squashfs-root\nprintf '[Desktop Entry]\nName=Fixture\nIcon=icon.xpm\nExec=AppRun\n' > squashfs-root/app.desktop\nprintf XPM > squashfs-root/icon.xpm",
+        );
 
         let app = integrate(&path).unwrap();
+        let icon = app.icon_path.as_ref().unwrap();
+        assert_eq!(extension_of(icon), "xpm");
+        assert_eq!(list_integrated(), std::slice::from_ref(&app));
         remove(&app).unwrap();
+        assert!(!icon.exists());
         assert!(!app.desktop_path.exists());
         assert!(!app.appimage_path.exists());
     }
