@@ -67,7 +67,7 @@ APP_ICON_SOURCE="$SRC_DIR/caerus/data/icons/hicolor/scalable/apps/org.voidlinux.
 app_icon_identity() {
     # stat does not follow symlinks by default. Include ctime to detect an
     # in-place replacement or an inode reused by a different file.
-    stat -c '%d:%i:%z' -- "$APP_ICON"
+    LC_ALL=C TZ=UTC0 stat -c '%d:%i:%z' -- "$APP_ICON"
 }
 
 owns_app_icon() {
