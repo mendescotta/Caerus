@@ -86,10 +86,14 @@ missing_bins=""
 for bin in git cargo rustc; do
     command -v "$bin" >/dev/null 2>&1 || missing_bins="$missing_bins $bin"
 done
+if [ -z "$REF" ] && ! command -v curl >/dev/null 2>&1; then
+    missing_bins="$missing_bins curl"
+fi
 to_install=""
 for pkg in $BUILD_PKGS; do
     has_pkg "$pkg" || to_install="$to_install $pkg"
 done
+case "$missing_bins" in *curl*) to_install="$to_install curl" ;; esac
 case "$missing_bins" in *git*) to_install="$to_install git" ;; esac
 case "$missing_bins" in *cargo*|*rustc*) to_install="$to_install rust cargo" ;; esac
 
@@ -148,11 +152,7 @@ export CARGO_TARGET_DIR="$PWD/target"
 manifest="$PWD/Cargo.toml"
 # Cargo discovers local configuration by walking up from its working directory.
 # Isolate that lookup from any ignored .cargo/config in the caller's checkout.
-build_cwd="$(mktemp -d /tmp/caerus-cargo.XXXXXX)"
-trap 'rmdir "$build_cwd"' EXIT
-(cd "$build_cwd" && build)
-rmdir "$build_cwd"
-trap - EXIT
+(cd / && build)
 
 echo
 echo "Built. What now?"
