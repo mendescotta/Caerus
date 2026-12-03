@@ -54,9 +54,11 @@ grep -q '^ERROR APK would also change world constraints' /tmp/response
 cmp /tmp/world.conflict /etc/apk/world
 cmp /tmp/installed.before /lib/apk/db/installed
 cat /tmp/world.before > /etc/apk/world
+printf '%s\n' '!local/feature' >> /etc/apk/world
 run_review "REMOVE musl-utils @EXPECT $plan"
 if grep -q '^ERROR' /tmp/response; then exit 1; fi
 test "$(grep -cx OK /tmp/response)" -eq 2
 if apk info -e musl-utils >/dev/null; then exit 1; fi
+grep -Fxq '!local/feature' /etc/apk/world
 test -z "$(find /etc/apk/commit_hooks.d -name '*caerus-*' -print)"
 INNER

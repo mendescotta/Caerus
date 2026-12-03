@@ -83,10 +83,18 @@ class InstallPrefixTest(unittest.TestCase):
             app_icon.parent.mkdir(parents=True)
             app_icon.write_text("original")
             receipt = manifest.with_name("installed-app-icon")
-            receipt.write_bytes(subprocess.check_output(["stat", "-c", "%d:%i:%z", str(app_icon)]))
+            def normalized_identity():
+                return subprocess.check_output(
+                    ["stat", "-c", "%d:%i:%z", "--", str(app_icon)],
+                    env=dict(os.environ, LC_ALL="C", TZ="UTC0"),
+                )
+
+            receipt.write_bytes(normalized_identity())
+            self.assertEqual(normalized_identity(), receipt.read_bytes())
             replacement = app_icon.with_suffix(".new")
             replacement.write_text("independent app icon")
             replacement.replace(app_icon)
+            self.assertNotEqual(normalized_identity(), receipt.read_bytes())
             identity = root / "id"
             identity.write_text("#!/bin/sh\nprintf '0\\n'\n")
             identity.chmod(0o755)

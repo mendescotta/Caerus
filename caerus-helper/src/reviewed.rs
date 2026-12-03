@@ -63,11 +63,7 @@ fn apk_world_removal_matches(world: &str, requested: &[&str], summary: &str) -> 
     world.split_ascii_whitespace().all(|dep| {
         let name = dep.strip_prefix('!').unwrap_or(dep);
         let name = name.split(['@', '<', '>', '=', '~']).next().unwrap_or("");
-        !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"+_.-:".contains(&b))
-            && (!requested.contains(&name) || removed.contains(name))
+        !requested.contains(&name) || removed.contains(name)
     })
 }
 
@@ -394,12 +390,12 @@ mod tests {
         let requested = ["a", "dependency"];
         assert!(matches_summary(Backend::Apk, "a-2-r0:remove", summary));
         assert!(apk_world_removal_matches(
-            "a@testing=2-r0\ncmd:other\n",
+            "a@testing=2-r0\ncmd:other\n!local/feature\n",
             &requested,
             summary
         ));
         assert!(!apk_world_removal_matches(
-            "a@testing=2-r0\n!dependency\ncmd:other\n",
+            "a@testing=2-r0\n!dependency\ncmd:other\n!local/feature\n",
             &requested,
             summary
         ));
