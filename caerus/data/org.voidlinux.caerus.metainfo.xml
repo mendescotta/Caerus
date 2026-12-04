@@ -5,7 +5,7 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
   <name>Caerus</name>
-  <summary>A package manager for Void Linux</summary>
+  <summary>Manage packages on Void, Chimera and Alpine Linux</summary>
   <description>
     <p>
       Caerus is a GTK4 package manager for Void Linux, inspired by Synaptic and built
@@ -40,6 +40,11 @@
   <url type="vcs-browser">https://github.com/mendescotta/Caerus</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.9.0" date="2026-12-03">
+      <description>
+        <p>Apply reviewed native transactions with package-plan verification, discover and manage Flatpak apps by scope, and review AppImage extraction and update trust before applying changes.</p>
+      </description>
+    </release>
     <release version="0.8.2" date="2026-10-30">
       <description>
         <p>Support Alpine Linux in the APK backend, follow the full reverse-dependency chain in removal previews, refuse removals APK would not carry out, and expand Discover to 743 verified apps.</p>

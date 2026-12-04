@@ -151,8 +151,11 @@ impl Workflows {
     pub fn load_error(&self, message: &str) {
         self.updates.show_error(message);
     }
-    pub fn refresh_packages(&self, packages: &[Package]) {
+    pub fn refresh_packages(&self, packages: &[Package], candidate_warning: Option<&str>) {
         self.updates.set_packages(packages);
+        if let Some(warning) = candidate_warning {
+            self.updates.show_error(warning);
+        }
         self.updates_button
             .set_label(&format!("Updates ({})", self.updates.available_count()));
         self.discovery.set_packages(packages);
@@ -260,7 +263,7 @@ mod tests {
                 nav_has_button(&pages.navigation, "AppImages"),
                 "the AppImages nav button must appear iff the feature is compiled in"
             );
-            pages.refresh_packages(&packages);
+            pages.refresh_packages(&packages, None);
             assert_eq!(pages.updates_button.label().as_deref(), Some("Updates (1)"));
             let probe = pages.updates.probe();
             assert!(
@@ -281,10 +284,10 @@ mod tests {
                 short_desc: "A graphical application for drawing diagrams".into(),
                 ..package("unlisted-diagram", PkgState::NotInstalled)
             });
-            pages.refresh_packages(&with_discovered);
+            pages.refresh_packages(&with_discovered, None);
             assert_eq!(pages.discovery.available_count(), 3);
             assert!(pages.discovery.show_for_test("", "unlisted-diagram"));
-            pages.refresh_packages(&packages);
+            pages.refresh_packages(&packages, None);
             assert!(!pages.discovery.show_for_test("", "unlisted-diagram"));
             pages.updates_button.set_active(true);
             assert_eq!(pages.stack.visible_child_name().as_deref(), Some("updates"));
@@ -299,7 +302,7 @@ mod tests {
                 download_size: 1_048_576,
                 ..package("zlib", PkgState::Upgradable)
             });
-            pages.refresh_packages(&many);
+            pages.refresh_packages(&many, None);
             let probe = pages.updates.probe();
             assert!(
                 probe.subtitle.starts_with("3 of 3 updates included"),
@@ -340,14 +343,14 @@ mod tests {
                     pkg.state = PkgState::Installed;
                 }
             }
-            pages.refresh_packages(&installed);
-            pages.refresh_packages(&many);
+            pages.refresh_packages(&installed, None);
+            pages.refresh_packages(&many, None);
             assert_eq!(
                 pages.updates.request_for_test(),
                 UpgradeRequest::All,
                 "a completed update must clear its previous exclusion"
             );
-            pages.refresh_packages(&packages);
+            pages.refresh_packages(&packages, None);
             assert_eq!(pages.updates.request_for_test(), UpgradeRequest::All);
             pages.updates.select_chip_for_test(true);
             let probe = pages.updates.probe();
@@ -369,7 +372,7 @@ mod tests {
             pages.updates.select_chip_for_test(false);
             pages.sync_finished(false);
             assert!(pages.updates.probe().subtitle.contains("failed"));
-            pages.refresh_packages(&[]);
+            pages.refresh_packages(&[], None);
             let probe = pages.updates.probe();
             assert!(!probe.upgrade_sensitive);
             assert_eq!(probe.visible_state, "empty");
@@ -455,6 +458,8 @@ mod tests {
             crate::ui::updates_page::smoke_test_rows();
             crate::ui::detail_pane::smoke_test_metadata_replies();
             crate::ui::window::smoke_test_compact_layout();
+            #[cfg(feature = "xbps")]
+            crate::ui::window::smoke_test_partial_inventory();
             crate::ui::apply_confirm::smoke_test_incomplete_previews();
             crate::ui::apply_dialog::smoke_test_transaction_history();
         });

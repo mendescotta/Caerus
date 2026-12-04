@@ -57,12 +57,13 @@ impl Package {
     /// Versions are compared using the package backend's ordering; missing versions and equal or older
     /// available versions return `false`.
     pub fn has_newer_available_version(&self) -> bool {
-        matches!(
-            (&self.version_installed, &self.version_available),
-            (Some(installed), Some(available))
-                if crate::backend::package_store::compare_versions(available, installed)
-                    == std::cmp::Ordering::Greater
-        )
+        !self.candidate_stale
+            && matches!(
+                (&self.version_installed, &self.version_available),
+                (Some(installed), Some(available))
+                    if crate::backend::package_store::compare_versions(available, installed)
+                        == std::cmp::Ordering::Greater
+            )
     }
 
     pub fn is_held_back(&self) -> bool {
@@ -90,6 +91,7 @@ pub struct Package {
     pub arch: Option<String>,
     pub is_orphan: bool,
     pub is_repolocked: bool,
+    pub candidate_stale: bool,
 }
 
 #[derive(Debug, Clone, Default)]

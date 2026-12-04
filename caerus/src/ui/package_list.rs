@@ -588,6 +588,7 @@ fn build(inner: Rc<Inner>) {
 
     {
         let store = inner.store.clone();
+        let bind_store = store.clone();
         let on_marks_changed = inner.clone();
         let col_check = make_col(
             "",
@@ -618,7 +619,7 @@ fn build(inner: Rc<Inner>) {
                 });
                 item.set_child(Some(&cb));
             },
-            |item| {
+            move |item| {
                 let Some(obj) = item.item().map(|o| pkg_of(&o)) else {
                     return;
                 };
@@ -632,7 +633,10 @@ fn build(inner: Rc<Inner>) {
                 let would_remove = p.mark == PkgMark::None
                     && p.state != PkgState::Upgradable
                     && p.state != PkgState::NotInstalled;
-                let blocked = p.essential && would_remove;
+                let candidates_blocked = p.mark == PkgMark::None
+                    && !would_remove
+                    && !bind_store.allows_mark(PkgMark::Install);
+                let removal_blocked = p.essential && would_remove;
                 cb.update_property(&[gtk::accessible::Property::Label(&format!(
                     "{}: {}",
                     p.name,
@@ -640,9 +644,11 @@ fn build(inner: Rc<Inner>) {
                 ))]);
 
                 cb.set_active(p.mark != PkgMark::None);
-                cb.set_sensitive(!blocked);
-                cb.set_tooltip_text(if blocked {
+                cb.set_sensitive(!removal_blocked && !candidates_blocked);
+                cb.set_tooltip_text(if removal_blocked {
                     Some("Essential package — cannot be marked for removal")
+                } else if candidates_blocked {
+                    Some("Repository inventory incomplete. Sync or reload to retry.")
                 } else {
                     None
                 });
@@ -803,8 +809,14 @@ fn build(inner: Rc<Inner>) {
             return;
         };
         let p = obj.pkg();
-        l.set_text(p.version_available.as_deref().unwrap_or("—"));
-        l.set_tooltip_text(p.version_available.as_deref());
+        let available = p.version_available.as_deref().unwrap_or("—");
+        if p.candidate_stale {
+            l.set_text(&format!("{available} (cached)"));
+            l.set_tooltip_text(Some("Cached candidate from an unavailable repository"));
+        } else {
+            l.set_text(available);
+            l.set_tooltip_text(p.version_available.as_deref());
+        }
         if p.state == PkgState::Upgradable {
             l.add_css_class("pkg-upgradable");
         } else {
@@ -1103,6 +1115,10 @@ fn request_install_with_confirm(
     pkgname: &str,
     on_result: impl Fn(bool) + 'static,
 ) {
+    if !store.allows_mark(PkgMark::Install) {
+        on_result(false);
+        return;
+    }
     let store_for_call = store.clone();
     let store = store.clone();
     let inner = inner.clone();
@@ -1249,7 +1265,8 @@ fn show_context_menu(
     if selected.is_empty() {
         return;
     }
-    let items = context_menu_items(&selected);
+    let mut items = context_menu_items(&selected);
+    items.retain(|(_, mark)| inner.store.allows_mark(*mark));
     if items.is_empty() {
         return;
     }
@@ -1362,7 +1379,11 @@ fn on_checkbox_toggled(
     }
 
     if state == PkgState::Upgradable {
-        set_mark_and_notify(store, inner, &name, PkgMark::Upgrade);
+        if store.allows_mark(PkgMark::Upgrade) {
+            set_mark_and_notify(store, inner, &name, PkgMark::Upgrade);
+        } else {
+            cb.set_active(false);
+        }
         return;
     }
 

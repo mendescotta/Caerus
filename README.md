@@ -46,7 +46,7 @@ polkit (`pkexec`), so a polkit authentication agent must be running.
 
 ## Install
 
-The installer builds the latest release and offers to install it:
+The installer builds the latest published stable release and offers to install it:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mendescotta/Caerus/main/get-caerus.sh | sh
@@ -54,7 +54,29 @@ curl -fsSL https://raw.githubusercontent.com/mendescotta/Caerus/main/get-caerus.
 
 It detects Void, Chimera or Alpine and installs missing build dependencies with
 `xbps-install` or `apk` (through `doas` or `sudo`). Set `CAERUS_REF=main` to
-build the development branch, or `CAERUS_SRC_DIR` to choose the checkout path.
+build the development branch, or set `CAERUS_SRC_DIR` to a new checkout path.
+By default the bootstrap creates a fresh `Caerus.XXXXXX` directory in the
+current directory. It uses a fresh build directory and Cargo's locked
+dependency graph.
+
+### Void Linux x86_64 glibc binary archive
+
+Download `caerus-void-linux-x86_64-glibc.tar.gz` and `SHA256SUMS` from the
+same release into one directory. The archive uses the XBPS backend and plain
+GTK4 with optional Flatpak and AppImage support. Use an up-to-date x86_64
+Void glibc installation with `libxbps`, `gtk4`, `polkit` and a running
+authentication agent. Install `flatpak` to expose the Flatpak page and
+`squashfs-tools` for static AppImage extraction.
+
+```sh
+sha256sum -c SHA256SUMS
+tar -xzf caerus-void-linux-x86_64-glibc.tar.gz
+cd caerus
+```
+
+As root, run `./install.sh`. Launch `caerus` from your desktop session.
+Run `./install.sh --uninstall` as root from the extracted directory to
+remove the installed files. Build from source on Void musl, Alpine and Chimera.
 
 ### Building by hand
 
@@ -62,21 +84,21 @@ Void Linux:
 
 ```sh
 xbps-install -S git rust cargo gtk4-devel libxbps-devel glib-devel clang pkg-config polkit
-cargo build --release
+cargo build --release --locked
 ```
 
 Chimera Linux:
 
 ```sh
 apk add git rust cargo gtk4-devel glib-devel pkgconf polkit
-cargo build --release -p caerus -p caerus-helper --no-default-features --features caerus/apk,caerus/flatpak,caerus/appimage
+cargo build --release --locked -p caerus -p caerus-helper --no-default-features --features caerus/apk,caerus/flatpak,caerus/appimage
 ```
 
 Alpine Linux (3.23 or newer, which ship apk-tools 3):
 
 ```sh
 apk add git rust cargo build-base gtk4.0-dev glib-dev pkgconf polkit
-cargo build --release -p caerus -p caerus-helper --no-default-features --features caerus/apk,caerus/flatpak,caerus/appimage
+cargo build --release --locked -p caerus -p caerus-helper --no-default-features --features caerus/apk,caerus/flatpak,caerus/appimage
 ```
 
 `gtk4.0-dev` is in Alpine's `community` repository; enable it with
@@ -131,9 +153,13 @@ Repository review settings and their schema validator are described in
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo clippy -p caerus --all-targets --no-default-features --features apk,adwaita --locked -- -D warnings
-cargo test -p caerus --no-default-features --features apk,adwaita --locked
+cargo clippy -p caerus --all-targets --no-default-features --features apk,flatpak,appimage,adwaita --locked -- -D warnings
+cargo test -p caerus --no-default-features --features apk,flatpak,appimage,adwaita --locked
 ```
+
+For a minimal backend-only check, run
+`cargo test -p caerus --locked --no-default-features --features xbps` or
+substitute `apk` for `xbps`.
 
 The GTK smoke test needs a display (CI runs it under `xvfb-run`):
 `cargo test -p caerus -- --ignored --test-threads=1`. It uses an unprivileged
@@ -147,6 +173,12 @@ calls, the helper protocol, `install.sh` and a GUI launch under a virtual
 display. Pass images (`alpine:3.24`) to pick others, or `ssh:HOST` to run the
 same checks on a disposable machine instead; that run changes its packages.
 Logs and screenshots go to `temp/apk-distros/`.
+
+To rehearse a Void binary release, run `scripts/package-release.sh dist` after
+the release build, then `scripts/test-release-archive.sh dist docker`. The
+second command verifies the downloaded checksum, installs the archive in a
+disposable Void container, checks the polkit helper path, opens the GUI as a
+regular user under Xvfb, and uninstalls it.
 
 To verify Discover candidates against Void's official binary repository, run
 `python3 scripts/check-discover-void.py --desktop-files PACKAGE...`.
