@@ -2,7 +2,7 @@
 name = "caerus"
 version.workspace = true
 edition.workspace = true
-description = "A Synaptic-inspired GTK4 package manager for Void Linux, built directly on libxbps"
+description = "A Synaptic-inspired GTK4 package manager for Void, Chimera and Alpine Linux"
 license.workspace = true
 repository.workspace = true
 
@@ -36,12 +36,9 @@ default = ["xbps", "flatpak", "appimage"]
 # `--no-default-features --features xbps` (or `apk`) only to build
 # Caerus without any Flatpak code at all.
 flatpak = ["dep:quick-xml"]
-# On by default, same reasoning as `flatpak` above, but with no runtime
-# probe at all: this feature never shells out to an external AppImage
-# tool, it only ever acts on files the user explicitly picks. Reuses the
-# `serde_json` dependency already optional behind `apk` for GitHub API
-# parsing, plus `sha2` to check a downloaded update against the SHA-256
-# digest GitHub publishes for each release asset.
+# On by default. Static extraction uses unsquashfs (squashfs-tools).
+# Running an AppImage's extraction runtime requires explicit consent.
+# GitHub updates are checked against the asset's SHA-256 digest when supplied.
 appimage = ["dep:serde_json", "dep:sha2"]
 xbps = ["dep:xbps-sys"]
 apk = ["dep:serde_json", "dep:serde"]

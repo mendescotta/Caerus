@@ -1257,7 +1257,7 @@ fn trash_or_delete(path: &Path) -> Result<(), String> {
 }
 
 /// Removes an integration by moving it to the trash: the AppImage file
-/// itself, then its desktop entry, then the icon Caerus wrote (if any).
+/// itself, then its icon, then its desktop entry.
 /// There is deliberately no permanent-delete fallback (see
 /// `trash_or_delete`); a failure leaves the remaining files in place.
 pub fn remove(app: &AppImageApp) -> Result<(), String> {
@@ -1273,26 +1273,17 @@ pub fn remove(app: &AppImageApp) -> Result<(), String> {
     remove_with(&launcher_only, trash_or_delete)
 }
 
-/// The AppImage goes first: `list_integrated` finds apps only through
-/// their desktop entry, so if the AppImage can't be trashed, the entry must
-/// still be there for the row to stay visible and the removal retryable.
-/// If the entry then can't be trashed, it stays listed (with its AppImage
-/// missing) and a retry finishes the job: `trash_or_delete` skips files
-/// already gone.
+/// Keep the launcher until cleanup completes so a reload can find the
+/// remaining files after an interrupted removal.
 fn remove_with(
     app: &AppImageApp,
     trash: impl Fn(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     trash(&app.appimage_path)?;
-    trash(&app.desktop_path).map_err(|e| {
-        format!("moved the AppImage to the trash, but {e}; remove it again to finish")
-    })?;
     if let Some(icon) = &app.icon_path {
-        trash(icon).map_err(|e| {
-            format!("moved the AppImage and its desktop entry to the trash, but {e}")
-        })?;
+        trash(icon).map_err(|e| format!("{e}; remove the application again to finish"))?;
     }
-    Ok(())
+    trash(&app.desktop_path).map_err(|e| format!("{e}; remove the application again to finish"))
 }
 
 mod imp {
@@ -1530,7 +1521,16 @@ mod tests {
             })
             .unwrap_err();
             assert!(error.contains(failing), "{error}");
-            assert!(error.contains("moved the AppImage"), "{error}");
+            assert!(app.desktop_path.exists());
+            remove_with(&app, |path| {
+                if path.exists() {
+                    std::fs::remove_file(path).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(!app.desktop_path.exists());
+            assert!(!app.icon_path.as_ref().unwrap().exists());
             let _ = std::fs::remove_dir_all(root);
         }
     }
@@ -1548,8 +1548,8 @@ mod tests {
             order.into_inner(),
             [
                 app.appimage_path.clone(),
-                app.desktop_path.clone(),
-                app.icon_path.clone().unwrap()
+                app.icon_path.clone().unwrap(),
+                app.desktop_path.clone()
             ]
         );
         let _ = std::fs::remove_dir_all(root);

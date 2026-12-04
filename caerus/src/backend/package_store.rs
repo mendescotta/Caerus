@@ -10,8 +10,7 @@ use std::time::Duration;
 
 pub(super) enum LoadResult {
     Ok(Vec<Package>),
-    /// An inventory that loaded, but incompletely (for example one repository
-    /// failed): published like `Ok`, with the problem reported to the user.
+    /// Installed packages are current, but repository candidate data is incomplete.
     #[cfg(feature = "xbps")]
     Partial(Vec<Package>, String),
     Err(String),
@@ -66,6 +65,7 @@ struct Inner {
     list: gio::ListStore,
     loading: Cell<bool>,
     loaded: Cell<bool>,
+    candidate_warning: RefCell<Option<String>>,
     cmd_tx: mpsc::Sender<Cmd>,
     on_load_started: LoadStartedCbs,
     on_load_finished: LoadFinishedCbs,
@@ -87,6 +87,12 @@ pub struct PackageStore {
 
 impl PackageStore {
     pub fn new() -> Self {
+        Self::with_worker(crate::backend::xbps_ffi::worker_main)
+    }
+
+    fn with_worker(
+        worker: impl FnOnce(mpsc::Receiver<Cmd>, mpsc::Sender<LoadResult>) + Send + 'static,
+    ) -> Self {
         let list = gio::ListStore::new::<PackageObject>();
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
         let (result_tx, result_rx) = mpsc::channel::<LoadResult>();
@@ -95,7 +101,7 @@ impl PackageStore {
         // first load then reports "worker stopped" instead of panicking.
         if let Err(e) = thread::Builder::new()
             .name("caerus-xbps-worker".into())
-            .spawn(move || crate::backend::xbps_ffi::worker_main(cmd_rx, result_tx))
+            .spawn(move || worker(cmd_rx, result_tx))
         {
             eprintln!("caerus: could not start the package worker: {e}");
         }
@@ -104,6 +110,7 @@ impl PackageStore {
             list,
             loading: Cell::new(false),
             loaded: Cell::new(false),
+            candidate_warning: RefCell::new(None),
             cmd_tx,
             on_load_started: RefCell::new(Vec::new()),
             on_load_finished: RefCell::new(Vec::new()),
@@ -150,6 +157,7 @@ impl PackageStore {
                     let warning: Option<String> = None;
                     match result {
                         LoadResult::Ok(packages) => {
+                            *inner.candidate_warning.borrow_mut() = warning.clone();
                             let n = packages.len() as u32;
                             crate::startup::trace(format_args!("worker returned {n} packages"));
 
@@ -168,7 +176,10 @@ impl PackageStore {
                                 .into_iter()
                                 .map(|mut pkg| {
                                     if let Some(&mark) = old_marks.get(&pkg.name) {
-                                        if mark_is_valid_for_state(mark, pkg.state) {
+                                        if (warning.is_none()
+                                            || !matches!(mark, PkgMark::Install | PkgMark::Upgrade))
+                                            && mark_is_valid_for_state(mark, pkg.state)
+                                        {
                                             pkg.mark = mark;
                                         }
                                     }
@@ -210,6 +221,26 @@ impl PackageStore {
         Self { inner }
     }
 
+    #[cfg(all(test, feature = "xbps"))]
+    pub(crate) fn partial_inventory_fixture(
+        partial: Vec<Package>,
+        recovered: Vec<Package>,
+    ) -> Self {
+        Self::with_worker(move |commands, results| {
+            let mut snapshots = [
+                LoadResult::Partial(partial, "Fixture repository unavailable.".into()),
+                LoadResult::Ok(recovered),
+            ]
+            .into_iter();
+            while let Ok(Cmd::Reload) = commands.recv() {
+                let Some(snapshot) = snapshots.next() else {
+                    break;
+                };
+                let _ = results.send(snapshot);
+            }
+        })
+    }
+
     pub fn list(&self) -> gio::ListStore {
         self.inner.list.clone()
     }
@@ -217,6 +248,16 @@ impl PackageStore {
     /// Whether a package database reload is in progress.
     pub fn is_loading(&self) -> bool {
         self.inner.loading.get()
+    }
+
+    /// An incomplete repository inventory blocks decisions that need candidates.
+    pub fn candidate_warning(&self) -> Option<String> {
+        self.inner.candidate_warning.borrow().clone()
+    }
+
+    pub fn allows_mark(&self, mark: PkgMark) -> bool {
+        !matches!(mark, PkgMark::Install | PkgMark::Upgrade)
+            || self.inner.candidate_warning.borrow().is_none()
     }
 
     pub fn connect_load_started(&self, f: impl Fn() + 'static) {
@@ -363,6 +404,9 @@ impl PackageStore {
     }
 
     pub fn set_mark(&self, pkgname: &str, mark: PkgMark) {
+        if !self.allows_mark(mark) {
+            return;
+        }
         let n = self.inner.list.n_items();
         for i in 0..n {
             if let Some(obj_ref) = package_obj_at(&self.inner.list, i) {
@@ -381,7 +425,7 @@ impl PackageStore {
     }
 
     pub fn set_marks(&self, pkgnames: &std::collections::HashSet<String>, mark: PkgMark) {
-        if pkgnames.is_empty() {
+        if pkgnames.is_empty() || !self.allows_mark(mark) {
             return;
         }
         let n = self.inner.list.n_items();
@@ -512,6 +556,15 @@ impl PackageStore {
         ops: Vec<PreviewOp>,
         f: impl FnOnce(Option<Result<TransactionPreview, TransactionError>>) + 'static,
     ) {
+        if ops
+            .iter()
+            .any(|op| !matches!(op, PreviewOp::Remove(_) | PreviewOp::Purge(_)))
+        {
+            if let Some(warning) = self.candidate_warning() {
+                f(Some(Err(TransactionError::Other(warning))));
+                return;
+            }
+        }
         self.request(|tx| Cmd::PreviewTransaction(ops, tx), f);
     }
 }

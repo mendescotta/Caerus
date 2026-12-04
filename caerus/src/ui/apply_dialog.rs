@@ -261,6 +261,34 @@ fn requested_names(commands: &[String]) -> Vec<String> {
     names.into_iter().collect()
 }
 
+#[derive(Default)]
+struct ProgressSource {
+    structured: bool,
+}
+
+impl ProgressSource {
+    fn event(&mut self, line: &str) -> Option<Event> {
+        if line.starts_with("READY ") {
+            self.structured |= line
+                .split_ascii_whitespace()
+                .any(|token| token == "progress=1");
+        }
+        if let Some(event) = Event::parse(line) {
+            // Earlier helpers emit Command before any package logs, even
+            // when READY did not advertise structured progress.
+            self.structured = true;
+            return Some(event);
+        }
+        if self.structured {
+            return None;
+        }
+        if line == "OK" {
+            return Some(Event::Finished(true));
+        }
+        progress::observe(line.strip_prefix("LOG ")?)
+    }
+}
+
 /// The application a Flatpak transaction line acts on, named the way its
 /// progress events name it (`flatpak_progress::ref_id`). Parsed with the
 /// shared command protocol, so `FLATPAK_INSTALL <remote> <ref>`'s remote
@@ -524,19 +552,13 @@ fn run_inner(
         let omitted = omitted.clone();
         let text = text;
         let apply_event = apply_event.clone();
+        let source = std::cell::RefCell::new(ProgressSource::default());
         session.connect_log(Box::new(move |line| {
-            if let Some(event) = Event::parse(line) {
+            if let Some(event) = source.borrow_mut().event(line) {
                 apply_event(event);
-                return;
-            }
-            // Old helpers remain usable; only observed package stages are inferred.
-            if let Some(raw) = line.strip_prefix("LOG ") {
-                if let Some(event) = progress::observe(raw) {
-                    apply_event(event);
+                if line.starts_with("EVENT ") {
+                    return;
                 }
-            }
-            if line == "OK" {
-                apply_event(Event::Finished(true));
             }
             let raw = line.strip_prefix("LOG ").unwrap_or(line);
             let mut log = log.borrow_mut();
@@ -759,7 +781,7 @@ pub fn smoke_test_transaction_history() {
     std::fs::write(
         &helper,
         r#"#!/bin/sh
-printf 'READY\n'
+printf 'READY backend=BACKEND progress=1\n'
 while IFS= read -r command; do
     case "$command" in
         QUIT) exit 0 ;;
@@ -773,7 +795,11 @@ while IFS= read -r command; do
             printf 'ERROR fixture failed\n' ;;
     esac
 done
-"#,
+"#
+        .replace(
+            "BACKEND",
+            if cfg!(feature = "apk") { "apk" } else { "xbps" },
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -947,6 +973,45 @@ mod tests {
             ["Download", "Install"]
         );
         assert_eq!(plan(&["FLATPAK_REMOVE org.example.App"]), ["Remove"]);
+    }
+
+    #[test]
+    fn streams_use_one_source_for_package_and_completion_events() {
+        let log = "LOG foo-2.0_1: installed successfully.";
+        let package = "EVENT 1\tpackage\tfoo\t2.0_1\tCompleted";
+        let finished = "EVENT 1\tfinished\tok";
+        let command = "EVENT 1\tcommand\tINSTALL\tfoo";
+        for lines in [
+            vec!["READY", log, "OK"],
+            vec!["READY", command, log, package, finished, "OK"],
+            vec![
+                "READY backend=xbps progress=1",
+                log,
+                package,
+                finished,
+                "OK",
+            ],
+        ] {
+            let mut source = ProgressSource::default();
+            let events: Vec<_> = lines
+                .into_iter()
+                .filter_map(|line| source.event(line))
+                .collect();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, Event::Package { .. }))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, Event::Finished(true)))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]

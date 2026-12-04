@@ -898,7 +898,10 @@ fn main() {
 
     // The GUI compares this with the backend it was built for before it
     // sends any command.
-    reply(&format!("READY backend={} reviewed=1", backend().name()));
+    reply(&format!(
+        "READY backend={} reviewed=1 progress=1",
+        backend().name()
+    ));
 
     let stdin = io::stdin();
     for line in stdin.lock().lines() {

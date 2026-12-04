@@ -1559,6 +1559,9 @@ fn wire_up(state: &Rc<WindowState>) {
         let weak = Rc::downgrade(state);
         btn_mark_upgrades.connect_clicked(move |_| {
             let Some(state) = weak.upgrade() else { return };
+            if !state.store.allows_mark(PkgMark::Upgrade) {
+                return;
+            }
             let mut names = std::collections::HashSet::new();
             let list = state.store.list();
             let n = list.n_items();
@@ -1720,9 +1723,11 @@ fn set_action_busy(state: &Rc<WindowState>, busy: bool) {
     let has_marks = available && state.store.count_marked() > 0;
     state.btn_apply.set_sensitive(has_marks);
     state.btn_unmark_all.set_sensitive(has_marks);
-    state
-        .btn_mark_upgrades
-        .set_sensitive(available && !state.store.upgradable_names().is_empty());
+    state.btn_mark_upgrades.set_sensitive(
+        available
+            && state.store.allows_mark(PkgMark::Upgrade)
+            && !state.store.upgradable_names().is_empty(),
+    );
     state.pkg_list.widget().set_sensitive(!busy);
     state.detail_pane.widget().set_sensitive(!busy);
     state.sidebar.widget().set_sensitive(!busy);
@@ -2246,7 +2251,7 @@ fn on_full_upgrade_clicked(state: &Rc<WindowState>) {
 /// pending-changes review and the dependency-aware preview apply unchanged:
 /// the upgrade marks become exactly the chosen packages (other marks stay).
 fn on_upgrade_selected(state: &Rc<WindowState>, names: &[String]) {
-    if actions_blocked(state) || names.is_empty() {
+    if actions_blocked(state) || names.is_empty() || !state.store.allows_mark(PkgMark::Upgrade) {
         return;
     }
     let chosen: std::collections::HashSet<String> = names.iter().cloned().collect();
@@ -2490,6 +2495,12 @@ fn run_maintenance_command(state: &Rc<WindowState>, cmd: &str, title: &str) {
         show_toast(state, BLOCKED_MESSAGE);
         return;
     }
+    if cmd.starts_with("DOWNLOAD ") {
+        if let Some(warning) = state.store.candidate_warning() {
+            show_toast(state, &warning);
+            return;
+        }
+    }
     let state2 = state.clone();
     apply_dialog::run_recorded(
         Some(state.window.upcast_ref()),
@@ -2545,7 +2556,15 @@ fn update_status_bar(state: &Rc<WindowState>) {
     }
     let marked = marks.iter().sum::<usize>() as u32;
     let page = state.workflows.stack.visible_child_name();
-    if page.as_deref() == Some("updates") {
+    let candidate_warning = state.store.candidate_warning();
+    state
+        .status_label
+        .set_tooltip_text(candidate_warning.as_deref());
+    if candidate_warning.is_some() {
+        state
+            .status_label
+            .set_text("Repository inventory incomplete. Sync or reload to retry.");
+    } else if page.as_deref() == Some("updates") {
         state.status_label.set_text(&format!(
             "{upgradable} updates available. {held_back} held back. {marked} marked."
         ));
@@ -2603,9 +2622,9 @@ fn update_apply_button(state: &Rc<WindowState>, marked: u32) {
 }
 
 fn update_mark_upgrades_button(state: &Rc<WindowState>, upgradable: u32) {
-    state
-        .btn_mark_upgrades
-        .set_sensitive(upgradable > 0 && !actions_blocked(state));
+    state.btn_mark_upgrades.set_sensitive(
+        upgradable > 0 && !actions_blocked(state) && state.store.allows_mark(PkgMark::Upgrade),
+    );
 }
 
 fn dispatch_action(state: &Rc<WindowState>, action: crate::ui::filter_sidebar::SidebarAction) {
@@ -2726,7 +2745,9 @@ fn refresh_workflow_packages(state: &Rc<WindowState>) {
         })
         .collect();
     packages.sort_by(|a, b| a.name.cmp(&b.name));
-    state.workflows.refresh_packages(&packages);
+    state
+        .workflows
+        .refresh_packages(&packages, state.store.candidate_warning().as_deref());
     crate::startup::trace("secondary pages preparation completed");
 }
 
@@ -3066,6 +3087,61 @@ fn show_pending_changes(state: &Rc<WindowState>) {
         });
     }
     present_focused(&dialog, &review);
+}
+
+#[cfg(all(test, feature = "xbps"))]
+pub fn smoke_test_partial_inventory() {
+    let candidate = Package {
+        name: "candidate".into(),
+        state: PkgState::Installed,
+        version_installed: Some("1_1".into()),
+        version_available: Some("2_1".into()),
+        candidate_stale: true,
+        ..Package::default()
+    };
+    let recovered = Package {
+        state: PkgState::Upgradable,
+        candidate_stale: false,
+        ..candidate.clone()
+    };
+    let store = PackageStore::partial_inventory_fixture(vec![candidate], vec![recovered]);
+    let app = gtk::Application::new(
+        Some("org.voidlinux.caerus.PartialInventoryTest"),
+        gio::ApplicationFlags::NON_UNIQUE,
+    );
+    app.register(gio::Cancellable::NONE).unwrap();
+    let state = build_window_state(&app, WindowGeometry::default(), store.clone(), false);
+    let load = || {
+        state.btn_reload.emit_clicked();
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while store.is_loading() && std::time::Instant::now() < deadline {
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!store.is_loading());
+    };
+    load();
+    assert_eq!(
+        store.candidate_warning().as_deref(),
+        Some("Fixture repository unavailable.")
+    );
+    assert!(state.status_label.text().contains("inventory incomplete"));
+    assert!(store.package("candidate").unwrap().candidate_stale);
+    assert!(!state.btn_mark_upgrades.is_sensitive());
+    assert!(state.btn_reload.is_sensitive());
+    store.set_mark("candidate", PkgMark::Upgrade);
+    assert_eq!(store.count_marked(), 0);
+    store.set_mark("candidate", PkgMark::Remove);
+    assert_eq!(store.count_marked(), 1);
+    load();
+    assert!(store.candidate_warning().is_none());
+    assert!(!state.status_label.text().contains("inventory incomplete"));
+    assert!(state.btn_mark_upgrades.is_sensitive());
+    assert_eq!(store.count_marked(), 1);
+    state.window.close();
 }
 
 /// Runs inside the existing single-thread GTK smoke test with an unprivileged

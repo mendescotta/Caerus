@@ -898,7 +898,14 @@ fn fill_app_page(inner: &Rc<Inner>, package: &str) {
     for class in ["suggested-action", "destructive-action"] {
         primary.remove_css_class(class);
     }
-    primary.set_sensitive(inner.store.borrow().is_some());
+    let store = inner.store.borrow();
+    let candidate_action = pkg.mark == PkgMark::None
+        && matches!(pkg.state, PkgState::NotInstalled | PkgState::Upgradable);
+    primary.set_sensitive(
+        store
+            .as_ref()
+            .is_some_and(|store| !candidate_action || store.allows_mark(PkgMark::Install)),
+    );
     primary.set_tooltip_text(None);
     let (label, class) = match (pkg.mark, pkg.state) {
         (PkgMark::None, PkgState::NotInstalled) => ("Install", Some("suggested-action")),
