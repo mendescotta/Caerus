@@ -1810,18 +1810,26 @@ fn refresh_selected_package(state: &Rc<WindowState>) {
 /// Watches the installed-package database for changes made outside Caerus
 /// (a terminal `xbps-install`/`apk add`) and reloads after a quiet period.
 fn start_db_watch(state: &Rc<WindowState>) {
+    // Resolving the directory reads xbps.d files: do it off the GTK thread,
+    // then create the monitor on the main context.
     let weak = Rc::downgrade(state);
-    let watch = crate::backend::db_watch::watch(&crate::backend::db_watch::db_dir(), move || {
-        let Some(state) = weak.upgrade() else { return };
-        let txn = crate::backend::db_watch::txn_activity();
-        if state
-            .db_changes
-            .on_event(crate::backend::db_watch::now_ms(), &txn)
-        {
-            arm_db_timer(&state, crate::backend::db_watch::QUIET_MS);
-        }
+    crate::ui::dialog_util::run_async(crate::backend::db_watch::db_dir, move |dir| {
+        let (Some(state), Ok(dir)) = (weak.upgrade(), dir) else {
+            return;
+        };
+        let weak = Rc::downgrade(&state);
+        let watch = crate::backend::db_watch::watch(&dir, move || {
+            let Some(state) = weak.upgrade() else { return };
+            let txn = crate::backend::db_watch::txn_activity();
+            if state
+                .db_changes
+                .on_event(crate::backend::db_watch::now_ms(), &txn)
+            {
+                arm_db_timer(&state, crate::backend::db_watch::QUIET_MS);
+            }
+        });
+        *state.db_watch.borrow_mut() = watch;
     });
-    *state.db_watch.borrow_mut() = watch;
 }
 
 fn arm_db_timer(state: &Rc<WindowState>, delay_ms: u64) {
@@ -1856,10 +1864,13 @@ fn check_external_db_change(state: &Rc<WindowState>) {
             let for_toast = state.clone();
             state.store.load_async_with_result(move |result| {
                 if result.is_ok() {
+                    for_toast.db_changes.reload_succeeded();
                     show_toast(
                         &for_toast,
                         "Package database changed outside Caerus \u{2014} reloaded",
                     );
+                } else if for_toast.db_changes.reload_failed(now_ms()) {
+                    arm_db_timer(&for_toast, crate::backend::db_watch::QUIET_MS);
                 }
             });
         }

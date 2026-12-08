@@ -114,7 +114,7 @@ impl Notice {
             lines.push("Reboot recommended (kernel updated)".into());
         }
         if self.incomplete {
-            lines.push("The restart check ran out of time; this list may be incomplete".into());
+            lines.push("The restart check could not finish; this list may be incomplete".into());
         }
         lines
     }
@@ -131,25 +131,35 @@ pub fn build(events: &[Restart]) -> Option<gtk::Box> {
     heading.set_xalign(0.0);
     heading.add_css_class("heading");
     card.append(&heading);
-    let label = |text: &str| {
+    // Dozens of stale services add dozens of command rows: keep them in a
+    // bounded scroller so the dialog's action row stays on screen.
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let label = |text: &str, focusable: bool| {
         let l = gtk::Label::new(Some(text));
         l.set_xalign(0.0);
         l.set_wrap(true);
         l.set_selectable(true);
-        l.set_focusable(false);
+        l.set_focusable(focusable);
         l
     };
     for line in notice.lines() {
-        card.append(&label(&line));
+        content.append(&label(&line, false));
         if line.starts_with("Services:") {
             for command in notice.services.iter().filter_map(|s| s.command.as_deref()) {
-                let row = label(command);
+                // Focusable, so keyboard users can reach and copy a command.
+                let row = label(command, true);
                 row.set_margin_start(12);
                 row.add_css_class("monospace");
-                card.append(&row);
+                content.append(&row);
             }
         }
     }
+    let scroller = gtk::ScrolledWindow::new();
+    scroller.set_child(Some(&content));
+    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroller.set_propagate_natural_height(true);
+    scroller.set_max_content_height(220);
+    card.append(&scroller);
     Some(card)
 }
 

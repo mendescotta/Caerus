@@ -239,12 +239,63 @@ pub fn load(table: &str) -> Layout {
     path(table).map(|p| load_from(&p)).unwrap_or_default()
 }
 
-pub fn save(table: &str, layout: &Layout) {
+/// A write for the background writer; the sender, if any, is told when the
+/// write is done.
+type Job = (Option<PathBuf>, String, Option<std::sync::mpsc::Sender<()>>);
+
+fn write_job((path, contents, done): Job) {
+    crate::backend::user_dirs::save_setting(path, &contents);
+    if let Some(done) = done {
+        let _ = done.send(());
+    }
+}
+
+/// One writer thread for every save, so writes land in the order they were
+/// queued. `None` if the thread cannot be started; callers then write inline.
+fn writer() -> Option<&'static std::sync::mpsc::Sender<Job>> {
+    static WRITER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Job>>> =
+        std::sync::OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("caerus-columns-writer".into())
+                .spawn(move || rx.into_iter().for_each(write_job))
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+fn submit(table: &str, layout: &Layout, wait: bool) {
     #[cfg(test)]
     if path(table).is_none() {
         return;
     }
-    crate::backend::user_dirs::save_setting(path(table), &serialize(layout));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let job: Job = (path(table), serialize(layout), wait.then_some(done_tx));
+    match writer().map(|w| w.send(job)) {
+        Some(Ok(())) => {
+            if wait {
+                let _ = done_rx.recv();
+            }
+        }
+        // No writer thread: write here rather than lose the setting.
+        Some(Err(std::sync::mpsc::SendError(job))) => write_job(job),
+        None => write_job((path(table), serialize(layout), None)),
+    }
+}
+
+/// Saves without blocking the caller: the layout is captured now and written
+/// by a background thread, in order with every other save.
+pub fn save_queued(table: &str, layout: &Layout) {
+    submit(table, layout, false);
+}
+
+/// Saves and returns once the file is written, after any queued saves. For
+/// window close, where the process may exit right after.
+pub fn save(table: &str, layout: &Layout) {
+    submit(table, layout, true);
 }
 
 #[cfg(test)]
@@ -429,6 +480,24 @@ mod tests {
         assert_eq!(sort_of(load_from(&file)), default);
         std::fs::write(&file, "caerus-table-columns 1\nsort desc desc\n").unwrap();
         assert_eq!(sort_of(load_from(&file)).key, "desc");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn queued_saves_land_in_order_before_a_waiting_save() {
+        let dir = std::env::temp_dir().join(format!("caerus-table-q-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        set_test_dir(Some(dir.clone()));
+        let layout = |visible| Layout {
+            columns: vec![choice("name", visible, None)],
+            sort: None,
+        };
+        for _ in 0..20 {
+            save_queued("q", &layout(false));
+        }
+        save("q", &layout(true));
+        assert_eq!(load("q"), layout(true));
+        set_test_dir(None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

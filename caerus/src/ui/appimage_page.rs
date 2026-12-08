@@ -618,7 +618,11 @@ fn connect_launch(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
                 {
                     return;
                 }
-                let result = result.and_then(|entry| entry).and_then(|entry| {
+                let entry = result.and_then(|entry| entry);
+                // The card's launcher identity no longer matches the file:
+                // reload so the next click uses the current launcher.
+                let stale = entry.is_err();
+                let result = entry.and_then(|entry| {
                     let key_file = glib::KeyFile::new();
                     key_file
                         .load_from_data(&entry, glib::KeyFileFlags::NONE)
@@ -631,6 +635,9 @@ fn connect_launch(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
                 match result {
                     Ok(()) => state.clear_error(),
                     Err(e) => state.show_error(&format!("could not launch {}: {e}", app.name)),
+                }
+                if stale {
+                    state.reload();
                 }
             },
         );
@@ -689,8 +696,12 @@ fn add_env_row(list: &gtk::Box, rows: &EnvRows, name: &str, value: &str) {
     });
     let list = list.downgrade();
     let rows = Rc::downgrade(rows);
+    // The container owns this button: a strong reference here would be a cycle.
+    let container = container.downgrade();
     remove.connect_clicked(move |_| {
-        if let (Some(list), Some(rows)) = (list.upgrade(), rows.upgrade()) {
+        if let (Some(list), Some(rows), Some(container)) =
+            (list.upgrade(), rows.upgrade(), container.upgrade())
+        {
             list.remove(&container);
             rows.borrow_mut().retain(|row| row.container != container);
         }
@@ -743,7 +754,13 @@ fn launch_options_dialog(parent: Option<&gtk::Window>, state: &Rc<State>, app: &
     for (name, value) in &app.launch.env {
         add_env_row(&list, &rows, name, value);
     }
-    outer.append(&list);
+    // Bounded, so many rows cannot push Add Variable and Save off screen.
+    let rows_scroll = gtk::ScrolledWindow::new();
+    rows_scroll.set_child(Some(&list));
+    rows_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    rows_scroll.set_propagate_natural_height(true);
+    rows_scroll.set_max_content_height(240);
+    outer.append(&rows_scroll);
     let add = gtk::Button::with_label("Add Variable");
     add.add_css_class("flat");
     add.set_halign(gtk::Align::Start);

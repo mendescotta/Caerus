@@ -70,7 +70,9 @@ Discover groups applications available from your enabled repositories:
   the release you reviewed, is disabled while fwupd reports a problem such as
   AC power required or low battery, and runs `fwupdmgr` as your user (fwupd does its own polkit authorization). The
   page appears only when the system bus offers `org.freedesktop.fwupd`
-  (install `fwupd`); build without it using `--no-default-features`
+  (install `fwupd`); build without it by keeping the other defaults, e.g.
+  `--no-default-features --features xbps,flatpak,appimage` (`apk,flatpak,appimage` on Alpine);
+  one of `xbps`/`apk` must stay enabled
 
 The GUI runs unprivileged. Only the small `caerus-helper` is elevated, through
 polkit (`pkexec`), so a polkit authentication agent must be running.

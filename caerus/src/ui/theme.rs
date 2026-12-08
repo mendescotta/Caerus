@@ -247,6 +247,12 @@ mod imp {
         monitor_on_dir: bool,
         css_files: Vec<String>,
         accent_sources: bool,
+        /// Identifies the latest user-CSS scan; a result for an older scan,
+        /// or one finishing after the sources were stopped, is dropped.
+        css_scan_seq: u32,
+        /// Bumped by every portal `accent-color` notification; a `Read`
+        /// reply older than the latest notification is dropped.
+        portal_accent_seq: u32,
     }
 
     thread_local! {
@@ -276,6 +282,8 @@ mod imp {
             monitor_on_dir: false,
             css_files: Vec::new(),
             accent_sources: false,
+            css_scan_seq: 0,
+            portal_accent_seq: 0,
         }) };
         /// Bumped on every user-CSS change; a debounce timer acts only if no
         /// newer change arrived.
@@ -650,7 +658,11 @@ mod imp {
                     }
                     Some("accent-color") => {
                         let value = portal_accent_value(&params.child_value(2));
-                        STATE.with(|s| s.borrow_mut().portal_accent = value);
+                        STATE.with(|s| {
+                            let mut st = s.borrow_mut();
+                            st.portal_accent_seq = st.portal_accent_seq.wrapping_add(1);
+                            st.portal_accent = value;
+                        });
                         on_external_change();
                     }
                     _ => {}
@@ -704,33 +716,68 @@ mod imp {
         glib::user_config_dir().join(GTK_DIR_NAME)
     }
 
-    /// The user's GTK 4 CSS accent. Tests substitute a value so they never
-    /// read the real configuration.
-    fn read_user_css() -> accent::CssScan {
-        #[cfg(test)]
-        if let Some(accent) = TEST_CSS_ACCENT.get() {
-            return accent::CssScan {
-                accent,
-                files: Vec::new(),
-            };
-        }
-        accent::scan_user_css(&user_gtk_dir())
+    /// Tests substitute a scan result so they never read the real
+    /// configuration; it is applied synchronously.
+    #[cfg(test)]
+    fn test_css_scan() -> Option<accent::CssScan> {
+        TEST_CSS_ACCENT.get().map(|accent| accent::CssScan {
+            accent,
+            files: Vec::new(),
+        })
     }
 
-    /// Start everything the desktop accent needs: read the user CSS, watch
+    /// Reads the user's GTK 4 CSS on a worker (the directory may be on a slow
+    /// mount) and applies the result on the GTK thread, unless a newer scan
+    /// or `stop_accent_sources` has superseded it.
+    fn start_css_scan(st: &mut State) {
+        st.css_scan_seq = st.css_scan_seq.wrapping_add(1);
+        let seq = st.css_scan_seq;
+        #[cfg(test)]
+        if let Some(scan) = test_css_scan() {
+            st.css_accent = scan.accent;
+            st.css_files = scan.files;
+            return;
+        }
+        crate::ui::dialog_util::run_async(
+            || accent::scan_user_css(&user_gtk_dir()),
+            move |result| {
+                let Ok(scan) = result else { return };
+                let applied = STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    if !st.accent_sources || st.css_scan_seq != seq {
+                        return false;
+                    }
+                    st.css_accent = scan.accent;
+                    st.css_files = scan.files;
+                    true
+                });
+                if applied {
+                    on_external_change();
+                }
+            },
+        );
+    }
+
+    /// Start everything the desktop accent needs: watch the user CSS, read
     /// it, and ask the portal. Runs only while the built-in theme and the
     /// option are both on, so nothing is read or asked otherwise.
     fn start_accent_sources(st: &mut State) {
         st.accent_sources = true;
-        let scan = read_user_css();
-        st.css_accent = scan.accent;
-        st.css_files = scan.files;
+        // Until the first scan reports, any change to the usual files counts.
+        st.css_files = accent::DEFAULT_FILES
+            .iter()
+            .map(|f| (*f).to_owned())
+            .collect();
+        // Watch first, then read: an edit between the two still raises an
+        // event, so the snapshot cannot stay stale.
         arm_monitor(st);
+        start_css_scan(st);
         request_portal_accent(st);
     }
 
     fn stop_accent_sources(st: &mut State) {
         st.accent_sources = false;
+        st.css_scan_seq = st.css_scan_seq.wrapping_add(1);
         st.accent_monitor = None;
         st.css_accent = None;
         st.css_files.clear();
@@ -743,6 +790,7 @@ mod imp {
         let Some(connection) = st.portal_connection.as_ref() else {
             return;
         };
+        let seq = st.portal_accent_seq;
         connection.call(
             Some("org.freedesktop.portal.Desktop"),
             "/org/freedesktop/portal/desktop",
@@ -753,14 +801,16 @@ mod imp {
             gio::DBusCallFlags::NONE,
             5000,
             gio::Cancellable::NONE,
-            |reply| {
+            move |reply| {
                 let value = reply
                     .ok()
                     .and_then(|r| r.try_child_value(0))
                     .and_then(|value| portal_accent_value(&value));
                 let wanted = STATE.with(|s| {
                     let mut st = s.borrow_mut();
-                    if st.accent_sources {
+                    // A notification that arrived while this call was
+                    // pending is newer than this reply: keep it.
+                    if st.accent_sources && st.portal_accent_seq == seq {
                         st.portal_accent = value;
                     }
                     st.accent_sources
@@ -816,13 +866,13 @@ mod imp {
             if CSS_EVENTS.get() != ticket || !STATE.with(|s| s.borrow().accent_sources) {
                 return;
             }
-            let scan = read_user_css();
             STATE.with(|s| {
                 let mut st = s.borrow_mut();
                 if st.accent_sources {
-                    st.css_accent = scan.accent;
-                    st.css_files = scan.files;
+                    // Re-arm (it may move to the new directory) before the
+                    // read, so an edit in between is not lost.
                     arm_monitor(&mut st);
+                    start_css_scan(&mut st);
                 }
             });
             on_external_change();
@@ -855,7 +905,11 @@ mod imp {
             _ => None,
         };
         if unreadable.is_some() && unreadable != st.accent_warned {
-            eprintln!(
+            // Not eprintln!: it panics if stderr rejects the write, and this
+            // runs inside a GTK signal handler.
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
                 "caerus: desktop accent {} is not readable on the {} theme; keeping the \
                  built-in green",
                 unreadable.map(Rgb::hex).unwrap_or_default(),

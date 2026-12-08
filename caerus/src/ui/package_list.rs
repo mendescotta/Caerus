@@ -343,7 +343,7 @@ impl PackageList {
     pub fn flush_column_layout(&self) {
         if let Some(pending) = self.inner.column_save.take() {
             pending.remove();
-            save_column_layout(&self.inner);
+            save_column_layout_now(&self.inner);
         }
     }
 
@@ -1085,8 +1085,8 @@ fn column_specs() -> [ColumnSpec; 9] {
         spec("icon", true, false, None, true),
         spec("name", true, false, Some(200), true),
         spec("description", true, true, Some(320), true),
-        spec("installed", true, true, Some(110), true),
-        spec("available", true, true, Some(110), true),
+        spec("installed", true, true, Some(110), !cfg!(feature = "apk")),
+        spec("available", true, true, Some(110), !cfg!(feature = "apk")),
         spec("state", false, true, Some(116), true),
         spec("install-size", true, true, Some(110), true),
         spec("download-size", true, true, Some(110), true),
@@ -1177,7 +1177,16 @@ fn current_column_layout(inner: &Inner, view: &gtk::ColumnView) -> Layout {
     Layout { columns, sort }
 }
 
+/// Saves the layout without blocking the GTK thread on file I/O.
 fn save_column_layout(inner: &Inner) {
+    let Some(view) = inner.column_view.borrow().clone() else {
+        return;
+    };
+    table_columns::save_queued(COLUMNS_TABLE, &current_column_layout(inner, &view));
+}
+
+/// Close-time save: waits for the file, after any queued writes.
+fn save_column_layout_now(inner: &Inner) {
     let Some(view) = inner.column_view.borrow().clone() else {
         return;
     };

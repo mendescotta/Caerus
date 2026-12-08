@@ -101,7 +101,7 @@ pub fn write_desktop_entry(fields: &DesktopEntryFields) -> String {
     out.push_str(&format!("X-Caerus-AssetRevision={}\n", fields.revision));
     // Unlike the keys above, launch options are written only when set, so
     // entries without any look the way older versions wrote them.
-    if !fields.launch.args.trim().is_empty() {
+    if !crate::backend::appimage_launch::args_blank(&fields.launch.args) {
         out.push_str(&format!("{ARGS_KEY}={}\n", encode_args(fields.launch)));
     }
     if !fields.launch.env.is_empty() {

@@ -655,6 +655,9 @@ struct ApkAddForm {
     status: gtk::Label,
     clear: gtk::Button,
     row: gtk::Box,
+    /// Bumped by every pick and every reset, so a read that finishes after
+    /// either is discarded.
+    read_seq: Rc<std::cell::Cell<u32>>,
 }
 
 #[cfg(feature = "apk")]
@@ -687,6 +690,7 @@ impl ApkAddForm {
             status,
             clear,
             row,
+            read_seq: Rc::default(),
         };
         {
             let form = form.clone();
@@ -712,12 +716,29 @@ impl ApkAddForm {
                 dialog.open(Some(&dlg), gio::Cancellable::NONE, move |result| {
                     let Ok(file) = result else { return };
                     let Some(path) = file.path() else { return };
-                    // The file is read here, as the user; only its content
-                    // reaches the helper.
-                    match read_key(&path) {
-                        Ok(key) => form.show_key(key),
-                        Err(e) => form.show_key_error(&e),
-                    }
+                    // The file is read as the user (only its content reaches
+                    // the helper), on a worker so a stalled mount cannot
+                    // freeze the window. Only the latest pick may land.
+                    let seq = form.read_seq.get().wrapping_add(1);
+                    form.read_seq.set(seq);
+                    form.picked.borrow_mut().take();
+                    form.clear.set_sensitive(false);
+                    form.status.set_text("Reading key\u{2026}");
+                    form.status.remove_css_class("error");
+                    form.status.add_css_class("dim-label");
+                    let form = form.clone();
+                    crate::ui::dialog_util::run_async(
+                        move || read_key(&path),
+                        move |result| {
+                            if form.read_seq.get() != seq {
+                                return;
+                            }
+                            match result {
+                                Ok(Ok(key)) => form.show_key(key),
+                                Ok(Err(e)) | Err(e) => form.show_key_error(&e),
+                            }
+                        },
+                    );
                 });
             });
         }
@@ -743,6 +764,7 @@ impl ApkAddForm {
 
     /// Forgets the key: the stored selection, the label and the button together.
     fn reset_key(&self) {
+        self.read_seq.set(self.read_seq.get().wrapping_add(1));
         self.picked.borrow_mut().take();
         self.status.set_text("None");
         self.status.remove_css_class("error");
