@@ -359,12 +359,15 @@ mod tests {
             .unwrap()
             .trim()
             .to_string();
+        // The stray is reparented once the script exits; where PID 1 does not
+        // reap (CI containers) a terminated stray lingers as a zombie, which
+        // `kill -0` still reports. Running means present and not a zombie.
         let alive = || {
-            std::process::Command::new("kill")
-                .args(["-0", &pid])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit_once(") ")
+                    .and_then(|(_, rest)| rest.chars().next())
+                    .is_some_and(|state| state != 'Z' && state != 'X')
+            })
         };
         let deadline = Instant::now() + Duration::from_secs(2);
         while alive() && Instant::now() < deadline {
