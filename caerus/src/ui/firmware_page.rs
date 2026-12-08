@@ -5,9 +5,10 @@
 //! Installing and refreshing run `fwupdmgr` as the user (`firmware_cli`);
 //! the privileged helper is not involved.
 use crate::backend::firmware::{
-    battery_too_low, consent_complete, fwupdmgr_from_env, install_args, install_block,
-    metadata_age, owner_transition, refresh_args, revalidate_install, tail_lines, verify_install,
-    DaemonProps, FwDevice, FwRelease, InstallBlock, InstallOutcome, MetadataAge, ServiceEvent,
+    advanced_remotes, battery_too_low, consent_complete, fwupdmgr_from_env, install_affects_fde,
+    install_args, install_block, metadata_age, owner_transition, refresh_args, refresh_outcome,
+    refresh_plan, revalidate_install, tail_lines, verify_install, Approved, DaemonProps, FwDevice,
+    FwRelease, InstallBlock, InstallOutcome, MetadataAge, RefreshKind, RefreshPlan, ServiceEvent,
 };
 use crate::backend::firmware_cli::{self, CliEvent};
 use crate::backend::firmware_dbus::{self, Change};
@@ -24,6 +25,8 @@ use std::time::Duration;
 /// no limit: interrupting a firmware write is worse than waiting.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const RELOAD_DEBOUNCE_MS: u64 = 800;
+/// How long Refresh stays disabled after a successful refresh.
+const REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
 const LOG_MAX_LINES: i32 = 2000;
 /// Output lines kept for the failure summary.
 const OUTPUT_KEEP: usize = 50;
@@ -60,6 +63,8 @@ type DoneHandler = Box<dyn FnOnce(&Rc<Inner>, Result<(), String>)>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Busy {
     Refresh,
+    /// Working out what an update would touch, before the consent dialog.
+    Check,
     Install,
 }
 
@@ -72,6 +77,8 @@ struct State {
     release_errors: HashMap<String, String>,
     props: DaemonProps,
     age: Option<MetadataAge>,
+    /// Refresh waits after a successful refresh (until the age is re-read).
+    refresh_cooldown: bool,
     selected: Option<String>,
     busy: Option<Busy>,
     /// The daemon owned its bus name at the last look.
@@ -278,8 +285,16 @@ impl FirmwarePage {
             glib::spawn_future_local(async move {
                 // An unreachable bus or no fwupd: the page just never appears.
                 match firmware_dbus::probe().await {
-                    Ok(true) => {}
-                    Ok(false) => return,
+                    Ok(probe) if probe.listed => {}
+                    Ok(probe) => {
+                        if !probe.errors.is_empty() {
+                            eprintln!(
+                                "caerus: firmware page hidden, bus queries failed: {}",
+                                probe.errors.join("; ")
+                            );
+                        }
+                        return;
+                    }
                     Err(message) => {
                         eprintln!("caerus: firmware page hidden, probe failed: {message}");
                         return;
@@ -615,7 +630,12 @@ impl Inner {
             self.detail.append(&release_card(release));
         }
 
-        let block = install_block(&device, props, !releases.is_empty());
+        let block = install_block(&device, props, !releases.is_empty()).or_else(|| {
+            releases
+                .first()
+                .filter(|r| r.checksums.is_empty())
+                .map(|_| InstallBlock::NoChecksum)
+        });
         let button_label = releases.first().map_or_else(
             || "Update".to_string(),
             |release| format!("Update to {}", release.version),
@@ -655,7 +675,7 @@ impl Inner {
             let weak = Rc::downgrade(self);
             install.connect_clicked(move |button| {
                 if let Some(this) = weak.upgrade() {
-                    this.confirm_install(button, &device, &release);
+                    this.prepare_install(button, &device, &release);
                 }
             });
         }
@@ -692,8 +712,19 @@ impl Inner {
         };
         let tool = fwupdmgr_from_env().is_some();
         let idle = busy.is_none() && tool && !self.state.borrow().service_stopped;
-        self.refresh_button.set_sensitive(idle);
-        self.banner_refresh.set_sensitive(idle);
+        let plan = {
+            let state = self.state.borrow();
+            refresh_plan(state.age.as_ref(), state.refresh_cooldown)
+        };
+        let can_refresh = idle && matches!(plan, RefreshPlan::Run { .. });
+        let tooltip = match plan {
+            RefreshPlan::Disabled(reason) => reason,
+            RefreshPlan::Run { .. } => "Download the latest firmware metadata",
+        };
+        for button in [&self.refresh_button, &self.banner_refresh] {
+            button.set_sensitive(can_refresh);
+            button.set_tooltip_text(Some(tooltip));
+        }
         self.list.set_sensitive(busy != Some(Busy::Install));
         if busy.is_some() || loading {
             self.spinner.start();
@@ -715,35 +746,175 @@ impl Inner {
     }
 
     fn start_refresh(self: &Rc<Self>) {
-        if self.state.borrow().busy.is_some() || self.state.borrow().service_stopped {
+        let (proxy, plan) = {
+            let state = self.state.borrow();
+            if state.busy.is_some() || state.service_stopped {
+                return;
+            }
+            (
+                state.proxy.clone(),
+                refresh_plan(state.age.as_ref(), state.refresh_cooldown),
+            )
+        };
+        let RefreshPlan::Run { force } = plan else {
             return;
-        }
-        self.run_cli(
-            &refresh_args(),
-            Some(REFRESH_TIMEOUT),
-            Busy::Refresh,
-            "Refreshing firmware metadata\u{2026}",
-            Box::new(|this, result| {
-                this.state.borrow_mut().busy = None;
-                match result {
-                    Ok(()) => this.set_status("Firmware metadata refreshed.", false),
-                    Err(message) => this.set_status(&message, true),
+        };
+        let Some(proxy) = proxy else {
+            self.set_status("The firmware service is not connected.", true);
+            return;
+        };
+        // Reserve the operation while the remotes are read, then run.
+        self.state.borrow_mut().busy = Some(Busy::Refresh);
+        self.update_busy_ui();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let before = firmware_dbus::fetch_remotes(&proxy).await;
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            let before = match before {
+                Ok(before) => before,
+                Err(message) => {
+                    this.state.borrow_mut().busy = None;
+                    this.set_status(
+                        &format!("Could not read the firmware remotes: {message}"),
+                        true,
+                    );
+                    this.update_busy_ui();
+                    return;
                 }
-                // Re-read devices, versions and the metadata age.
-                this.reload();
-            }),
-        );
+            };
+            this.run_cli(
+                &refresh_args(force),
+                Some(REFRESH_TIMEOUT),
+                Busy::Refresh,
+                "Refreshing firmware metadata\u{2026}",
+                Box::new(move |this, result| this.finish_refresh(proxy, before, force, result)),
+            );
+        });
     }
 
-    fn confirm_install(
+    /// After `fwupdmgr refresh`: it only counts as a refresh if a remote's
+    /// metadata time advanced. `was_stale` is whether `--force` was used.
+    fn finish_refresh(
+        self: &Rc<Self>,
+        proxy: gio::DBusProxy,
+        before: Vec<crate::backend::firmware::FwRemote>,
+        was_stale: bool,
+        result: Result<(), String>,
+    ) {
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let after = firmware_dbus::fetch_remotes(&proxy).await;
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            this.state.borrow_mut().busy = None;
+            match after {
+                Err(message) => match result {
+                    Err(failure) => this.set_status(&failure, true),
+                    Ok(()) => this.set_status(
+                        &format!(
+                            "fwupdmgr finished, but the result could not be checked: {message}"
+                        ),
+                        true,
+                    ),
+                },
+                Ok(after) => {
+                    let advanced = advanced_remotes(&before, &after);
+                    let (text, kind) = refresh_outcome(&advanced, was_stale, &result);
+                    this.set_status(&text, kind == RefreshKind::Failed);
+                    if kind == RefreshKind::Refreshed {
+                        this.start_refresh_cooldown();
+                    }
+                }
+            }
+            // Re-read devices, versions and the metadata age.
+            this.reload();
+        });
+    }
+
+    fn start_refresh_cooldown(self: &Rc<Self>) {
+        self.state.borrow_mut().refresh_cooldown = true;
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(REFRESH_COOLDOWN, move || {
+            if let Some(this) = weak.upgrade() {
+                this.state.borrow_mut().refresh_cooldown = false;
+                this.update_busy_ui();
+            }
+        });
+    }
+
+    /// Reads which other components the update's package would flash, then
+    /// opens the consent dialog listing them. A composite device whose
+    /// affected set cannot be determined is not offered for install.
+    fn prepare_install(
         self: &Rc<Self>,
         button: &gtk::Button,
         device: &FwDevice,
         release: &FwRelease,
     ) {
+        let (proxy, busy, stopped) = {
+            let state = self.state.borrow();
+            (state.proxy.clone(), state.busy, state.service_stopped)
+        };
+        if busy.is_some() || stopped {
+            return;
+        }
+        let Some(proxy) = proxy else {
+            self.set_status("The firmware service is not connected.", true);
+            return;
+        };
         let parent = button.root().and_downcast::<gtk::Window>();
-        let (dialog, outer) =
-            modal_window("Update firmware", parent.as_ref(), false, (460, -1), 12);
+        self.state.borrow_mut().busy = Some(Busy::Check);
+        self.set_status(
+            "Checking which components this update applies to\u{2026}",
+            false,
+        );
+        self.update_busy_ui();
+        self.render_detail();
+        let weak = Rc::downgrade(self);
+        let (device, release) = (device.clone(), release.clone());
+        glib::spawn_future_local(async move {
+            let affected = async {
+                let devices = firmware_dbus::fetch_devices(&proxy).await?;
+                firmware_dbus::fetch_affected(&proxy, &devices, &device, &release).await
+            }
+            .await;
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            this.state.borrow_mut().busy = None;
+            match affected {
+                Ok(affected) => {
+                    this.set_status("", false);
+                    this.update_busy_ui();
+                    this.render_detail();
+                    this.confirm_install(
+                        parent.as_ref(),
+                        Approved {
+                            device,
+                            release,
+                            affected,
+                        },
+                    );
+                }
+                Err(message) => {
+                    this.set_status(&message, true);
+                    this.update_busy_ui();
+                    this.render_detail();
+                }
+            }
+        });
+    }
+
+    fn confirm_install(self: &Rc<Self>, parent: Option<&gtk::Window>, approved: Approved) {
+        let Approved {
+            device,
+            release,
+            affected,
+        } = &approved;
+        let (dialog, outer) = modal_window("Update firmware", parent, false, (460, -1), 12);
         let heading = gtk::Label::new(Some(&format!(
             "Update {} to version {}?",
             device.name, release.version
@@ -765,6 +936,28 @@ impl Inner {
                 &device.version
             }
         );
+        if !affected.is_empty() {
+            text.push_str(
+                "\n\nThis update package also updates these other parts of the same device:",
+            );
+            for other in affected {
+                text.push_str(&format!(
+                    "\n\u{2022} {}: {} to {}{}",
+                    other.name,
+                    if other.from_version.is_empty() {
+                        "current version"
+                    } else {
+                        &other.from_version
+                    },
+                    other.to_version,
+                    if other.affects_fde {
+                        " (affects disk encryption)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        }
         match props.battery_threshold {
             Some(threshold) if threshold <= 100 => text.push_str(&format!(
                 "\n\nOn battery, the charge must be at least {threshold}%; otherwise connect AC power."
@@ -782,7 +975,7 @@ impl Inner {
         // it is asked here instead and the button waits for the answer.
         let acknowledged =
             gtk::CheckButton::with_label("I have my disk encryption recovery key available");
-        if device.affects_fde() {
+        if install_affects_fde(device, affected) {
             let warning = gtk::Label::new(Some(
                 "This update affects disk encryption. After the restart the encrypted \
                  volume may ask for its recovery key; without it the data on the volume \
@@ -794,12 +987,12 @@ impl Inner {
             outer.append(&warning);
             outer.append(&acknowledged);
         }
-        confirm.set_sensitive(consent_complete(device, acknowledged.is_active()));
+        confirm.set_sensitive(consent_complete(device, affected, acknowledged.is_active()));
         {
             let confirm = confirm.clone();
-            let device = device.clone();
+            let (device, affected) = (device.clone(), affected.clone());
             acknowledged.connect_toggled(move |check| {
-                confirm.set_sensitive(consent_complete(&device, check.is_active()));
+                confirm.set_sensitive(consent_complete(&device, &affected, check.is_active()));
             });
         }
         buttons.append(&confirm);
@@ -813,28 +1006,36 @@ impl Inner {
             });
         }
         let weak = Rc::downgrade(self);
-        let device = device.clone();
-        let version = release.version.clone();
+        let approved = approved.clone();
         let dialog_weak = dialog.downgrade();
         confirm.connect_clicked(move |_| {
             if let Some(dialog) = dialog_weak.upgrade() {
                 dialog.destroy();
             }
             if let Some(this) = weak.upgrade() {
-                this.start_install(&device, &version);
+                this.start_install(&approved);
             }
         });
         crate::ui::dialog_util::present_focused(&dialog, &cancel);
     }
 
     /// Re-reads the daemon, checks the device still offers exactly the
-    /// reviewed release, then runs `fwupdmgr install <id> <version>`.
-    fn start_install(self: &Rc<Self>, device: &FwDevice, version: &str) {
+    /// reviewed package and affects the same components, then runs
+    /// `fwupdmgr install <id> <version>`.
+    fn start_install(self: &Rc<Self>, approved: &Approved) {
         let (proxy, busy, stopped) = {
             let state = self.state.borrow();
             (state.proxy.clone(), state.busy, state.service_stopped)
         };
         if busy.is_some() || stopped {
+            self.set_status(
+                if stopped {
+                    "The firmware service stopped; reconnect to update."
+                } else {
+                    "Another firmware operation is running."
+                },
+                true,
+            );
             return;
         }
         let Some(proxy) = proxy else {
@@ -846,46 +1047,75 @@ impl Inner {
         self.update_busy_ui();
         self.render_detail();
         let weak = Rc::downgrade(self);
-        let (approved, version) = (device.clone(), version.to_string());
+        let approved = approved.clone();
         glib::spawn_future_local(async move {
             let checked = async {
                 let devices = firmware_dbus::fetch_devices(&proxy).await?;
-                let releases = firmware_dbus::fetch_upgrades(&proxy, &approved.id).await?;
+                let releases = firmware_dbus::fetch_upgrades(&proxy, &approved.device.id).await?;
                 let props = firmware_dbus::read_props(&proxy);
-                let fresh = devices.iter().find(|d| d.id == approved.id);
-                revalidate_install(&approved, &version, fresh, &releases, props)
+                let fresh = devices.iter().find(|d| d.id == approved.device.id);
+                let all_releases =
+                    firmware_dbus::fetch_releases(&proxy, &approved.device.id).await?;
+                // Siblings come from the fresh device, not the reviewed one.
+                let affected = match fresh {
+                    Some(fresh) => {
+                        firmware_dbus::fetch_affected(&proxy, &devices, fresh, &approved.release)
+                            .await?
+                    }
+                    None => Vec::new(),
+                };
+                revalidate_install(&approved, fresh, &releases, &all_releases, &affected, props)?;
+                // The state right before launching, to tell later whether an
+                // update was staged by this run.
+                Ok::<_, String>(fresh.cloned())
             }
             .await;
             let Some(this) = weak.upgrade() else {
                 return;
             };
-            if let Err(message) = checked {
-                this.state.borrow_mut().busy = None;
-                this.set_status(&message, true);
-                this.reload();
-                return;
-            }
-            let Some(args) = install_args(&approved.id, &version) else {
+            let before = match checked {
+                Ok(Some(before)) => before,
+                Ok(None) => {
+                    this.state.borrow_mut().busy = None;
+                    this.set_status("The device is no longer listed by fwupd.", true);
+                    this.reload();
+                    return;
+                }
+                Err(message) => {
+                    this.state.borrow_mut().busy = None;
+                    this.set_status(&message, true);
+                    this.reload();
+                    return;
+                }
+            };
+            let Some(args) = install_args(&approved.device.id, &approved.release.version) else {
                 this.state.borrow_mut().busy = None;
                 this.set_status("This update cannot be started from here.", true);
                 this.update_busy_ui();
                 this.render_detail();
                 return;
             };
-            let name = approved.name.clone();
+            let name = approved.device.name.clone();
+            let version = approved.release.version.clone();
             this.run_cli(
                 &args,
                 None,
                 Busy::Install,
                 &format!("Updating {name}\u{2026} do not turn off the computer."),
-                Box::new(move |this, result| this.finish_install(&approved, result)),
+                Box::new(move |this, result| this.finish_install(&before, &version, result)),
             );
         });
     }
 
     /// After `fwupdmgr install` ended: on exit 0 the device is read again
-    /// and success is only claimed if the update visibly took effect.
-    fn finish_install(self: &Rc<Self>, before: &FwDevice, result: Result<(), String>) {
+    /// and success is only claimed if it now reports the approved version
+    /// (or an update was visibly staged by this run).
+    fn finish_install(
+        self: &Rc<Self>,
+        before: &FwDevice,
+        approved_version: &str,
+        result: Result<(), String>,
+    ) {
         if let Err(message) = result {
             self.state.borrow_mut().busy = None;
             self.set_status(&message, true);
@@ -896,6 +1126,7 @@ impl Inner {
         let proxy = self.state.borrow().proxy.clone();
         let tail = tail_lines(&self.state.borrow().output, 3);
         let before = before.clone();
+        let approved_version = approved_version.to_string();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let after = match &proxy {
@@ -913,7 +1144,8 @@ impl Inner {
                     &format!("fwupdmgr finished, but the result could not be checked: {message}"),
                     true,
                 ),
-                Ok(after) => match verify_install(&before, after.as_ref(), &tail) {
+                Ok(after) => match verify_install(&before, after.as_ref(), &approved_version, &tail)
+                {
                     InstallOutcome::Updated(version) => this.set_status(
                         &format!(
                             "{} was updated to version {version}. A restart may be needed to finish.",
@@ -930,13 +1162,15 @@ impl Inner {
                     ),
                     InstallOutcome::DeviceGone => this.set_status(
                         &format!(
-                            "fwupdmgr finished, but {} is no longer listed. It may reconnect; \
-                             check its version afterwards.",
+                            "fwupdmgr finished, but {} is no longer listed, so the result could \
+                             not be verified. It may reconnect; check its version afterwards.",
                             before.name
                         ),
-                        false,
+                        true,
                     ),
-                    InstallOutcome::NotApplied(message) => this.set_status(&message, true),
+                    InstallOutcome::Unverified(message) | InstallOutcome::NotApplied(message) => {
+                        this.set_status(&message, true);
+                    }
                 },
             }
             this.reload();

@@ -4,8 +4,8 @@
 use crate::backend::firmware::{describe_exit, LineSplitter};
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub enum CliEvent {
@@ -15,14 +15,44 @@ pub enum CliEvent {
     Done(Result<(), String>),
 }
 
+type SharedChild = Arc<Mutex<Child>>;
+
+fn lock(child: &SharedChild) -> MutexGuard<'_, Child> {
+    child
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Kills the child and waits for it, so none is left running or a zombie.
+fn kill_and_reap(child: &SharedChild) {
+    let mut child = lock(child);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Starts `program args` on background threads and returns the event
 /// channel. `timeout` kills the process (use `None` for firmware writes,
 /// which must never be interrupted). Stdin is closed, so a prompt fails
-/// instead of hanging.
+/// instead of hanging. If a worker thread cannot be started, the child is
+/// killed and reaped before the error is returned, so a failed start never
+/// leaves an unsupervised `fwupdmgr` running.
 pub fn spawn(
     program: &Path,
     args: &[String],
     timeout: Option<Duration>,
+) -> Result<mpsc::Receiver<CliEvent>, String> {
+    spawn_with(program, args, timeout, |job| {
+        std::thread::Builder::new().spawn(job).map(drop)
+    })
+}
+
+/// `spawn` with the thread starter for the supervising waiter injected
+/// (tests make it fail).
+fn spawn_with(
+    program: &Path,
+    args: &[String],
+    timeout: Option<Duration>,
+    start_waiter: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
 ) -> Result<mpsc::Receiver<CliEvent>, String> {
     let mut child = Command::new(program)
         .args(args)
@@ -34,8 +64,6 @@ pub fn spawn(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("could not start {}: {e}", program.display()))?;
-    let (tx, rx) = mpsc::channel();
-    let mut readers = Vec::new();
     let streams: [Option<Box<dyn Read + Send>>; 2] = [
         child
             .stdout
@@ -46,6 +74,11 @@ pub fn spawn(
             .take()
             .map(|s| Box::new(s) as Box<dyn Read + Send>),
     ];
+    // From here on a failure must reap the child: it is shared with the
+    // waiter, which owns it only once it runs.
+    let child: SharedChild = Arc::new(Mutex::new(child));
+    let (tx, rx) = mpsc::channel();
+    let mut readers = Vec::new();
     for mut stream in streams.into_iter().flatten() {
         let tx = tx.clone();
         let reader = std::thread::Builder::new().spawn(move || {
@@ -68,24 +101,24 @@ pub fn spawn(
         match reader {
             Ok(handle) => readers.push(handle),
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_reap(&child);
                 return Err(format!("could not start a reader thread: {e}"));
             }
         }
     }
-    let waiter = std::thread::Builder::new().spawn(move || {
+    let waiter_child = Arc::clone(&child);
+    let job = move || {
         let started = Instant::now();
         let mut timed_out = false;
         let status = loop {
-            match child.try_wait() {
+            match lock(&waiter_child).try_wait() {
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) => {}
                 Err(e) => break Err(e),
             }
             if !timed_out && timeout.is_some_and(|limit| started.elapsed() >= limit) {
                 timed_out = true;
-                let _ = child.kill();
+                let _ = lock(&waiter_child).kill();
             }
             std::thread::sleep(Duration::from_millis(100));
         };
@@ -97,11 +130,10 @@ pub fn spawn(
             Err(e) => Err(format!("could not wait for fwupdmgr: {e}")),
         };
         let _ = tx.send(CliEvent::Done(outcome));
-    });
-    if waiter.is_err() {
-        // The child is owned by the failed closure and dropped with it; it
-        // keeps running detached, but nothing can be reported for it.
-        return Err("could not start a worker thread".to_string());
+    };
+    if let Err(e) = start_waiter(Box::new(job)) {
+        kill_and_reap(&child);
+        return Err(format!("could not start a worker thread: {e}"));
     }
     Ok(rx)
 }
@@ -180,5 +212,50 @@ mod tests {
         let (lines, _) = collect(&start(&tool, &[], None));
         assert_eq!(lines, ["eof"]);
         assert!(spawn(Path::new("/nonexistent/fwupdmgr"), &[], None).is_err());
+    }
+
+    #[test]
+    fn a_failed_waiter_start_reaps_the_child() {
+        let dir = PrivateDir::new("fwcli-pid");
+        let pidfile = dir.path().join("pid");
+        // The pid is written before anything else happens.
+        let (_dir, tool) = script(
+            "waiter",
+            &format!("echo $$ > '{}'\nexec sleep 30", pidfile.display()),
+        );
+        // The failing starter first waits (bounded) until the child has
+        // written its pid, so the check below cannot pass vacuously.
+        let seen = std::cell::RefCell::new(None);
+        let result = (0..50)
+            .find_map(|_| {
+                let attempt = spawn_with(&tool, &[], None, |_job| {
+                    let started = Instant::now();
+                    loop {
+                        let text = std::fs::read_to_string(&pidfile).unwrap_or_default();
+                        if text.ends_with('\n') {
+                            *seen.borrow_mut() = Some(text.trim().to_string());
+                            break;
+                        }
+                        assert!(
+                            started.elapsed() < Duration::from_secs(2),
+                            "the script never wrote its pid"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(std::io::Error::other("no threads"))
+                });
+                match attempt {
+                    Err(e) if e.contains("busy") => {
+                        std::thread::sleep(Duration::from_millis(50));
+                        None
+                    }
+                    other => Some(other),
+                }
+            })
+            .expect("script stayed busy");
+        assert!(result.unwrap_err().contains("worker thread"));
+        let pid = seen.into_inner().expect("pid was never read");
+        // Killed and waited for: no /proc entry (a zombie would keep one).
+        assert!(!Path::new("/proc").join(&pid).exists(), "child {pid} left");
     }
 }
