@@ -3,8 +3,9 @@
 //! daemon properties and the change signals. Installing and refreshing go
 //! through `fwupdmgr` (see `firmware_cli`).
 use crate::backend::firmware::{
-    daemon_props, fwupd_listed, is_no_upgrades_error, is_nothing_to_do, parse_devices,
-    parse_releases, parse_remotes, DaemonProps, FwDevice, FwRelease, FwRemote, FWUPD_BUS_NAME,
+    affected_by, composite_siblings, daemon_props, is_no_upgrades_error, is_nothing_to_do,
+    parse_devices, parse_releases, parse_remotes, probe_result, DaemonProps, FwAffected, FwDevice,
+    FwRelease, FwRemote, Probe, FWUPD_BUS_NAME,
 };
 use gio::prelude::*;
 
@@ -56,8 +57,9 @@ async fn private_connection() -> Result<gio::DBusConnection, String> {
 }
 
 /// Whether the system bus names fwupd as running or activatable. Neither
-/// query starts the daemon. `Err` means the bus itself is unreachable.
-pub async fn probe() -> Result<bool, String> {
+/// query starts the daemon. `Err` means the bus itself is unreachable; the
+/// errors of the two queries are kept in the result.
+pub async fn probe() -> Result<Probe, String> {
     let connection = private_connection().await?;
     let call = |method: &'static str, params: Option<glib::Variant>| {
         let connection = connection.clone();
@@ -74,13 +76,13 @@ pub async fn probe() -> Result<bool, String> {
                     5000,
                 )
                 .await
-                .ok()
+                .map_err(|e| call_error(&e))
         }
     };
     let owner = call("NameHasOwner", Some((FWUPD_BUS_NAME,).to_variant())).await;
     let activatable = call("ListActivatableNames", None).await;
     let _ = connection.close_future().await;
-    Ok(fwupd_listed(owner.as_ref(), activatable.as_ref()))
+    Ok(probe_result(owner, activatable))
 }
 
 /// A proxy for the daemon on a private bus connection. Creating it may
@@ -135,6 +137,47 @@ pub async fn fetch_upgrades(
         }
         Err(e) => Err(call_error(&e)),
     }
+}
+
+/// Every release `device_id` has in the metadata, upgrades and downgrades
+/// (what `fwupdmgr` itself consults for composite devices). "None" is an
+/// empty list.
+pub async fn fetch_releases(
+    proxy: &gio::DBusProxy,
+    device_id: &str,
+) -> Result<Vec<FwRelease>, String> {
+    match call(proxy, "GetReleases", Some(&(device_id,).to_variant())).await {
+        Ok(reply) => Ok(parse_releases(&reply)),
+        Err(e)
+            if gio::DBusError::remote_error(&e).is_some_and(|name| is_no_upgrades_error(&name)) =>
+        {
+            Ok(Vec::new())
+        }
+        Err(e) => Err(call_error(&e)),
+    }
+}
+
+/// The other components of `device`'s composite device that `release`
+/// would also flash, as fwupd itself works them out. Any lookup failure
+/// is an error: an incomplete list must not be treated as an empty one.
+pub async fn fetch_affected(
+    proxy: &gio::DBusProxy,
+    devices: &[FwDevice],
+    device: &FwDevice,
+    release: &FwRelease,
+) -> Result<Vec<FwAffected>, String> {
+    let mut affected = Vec::new();
+    for sibling in composite_siblings(device, devices) {
+        let releases = fetch_releases(proxy, &sibling.id).await.map_err(|e| {
+            format!(
+                "Could not check what else this update applies to ({}): {e}",
+                sibling.name
+            )
+        })?;
+        affected.extend(affected_by(release, sibling, &releases));
+    }
+    affected.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(affected)
 }
 
 pub async fn fetch_remotes(proxy: &gio::DBusProxy) -> Result<Vec<FwRemote>, String> {

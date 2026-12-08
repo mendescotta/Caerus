@@ -83,6 +83,9 @@ pub struct FwDevice {
     pub problems: u64,
     pub update_state: u32,
     pub update_error: String,
+    /// Devices with the same non-empty id belong to one composite device
+    /// (a dock and its hub, ...); one cabinet can update several of them.
+    pub composite_id: String,
 }
 
 impl FwDevice {
@@ -162,6 +165,9 @@ pub struct FwRelease {
     /// `ui::widgets::web_url` before making it clickable.
     pub details_url: String,
     pub remote_id: String,
+    /// Checksums of the cabinet (lowercase hex), as fwupd's `Checksum`
+    /// (comma separated) lists them. They identify the exact cabinet.
+    pub checksums: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -249,6 +255,7 @@ pub fn parse_device(dict: &glib::Variant) -> Option<FwDevice> {
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(0),
         update_error: lookup_string(&dict, "UpdateError").unwrap_or_default(),
+        composite_id: lookup_string(&dict, "CompositeId").unwrap_or_default(),
     })
 }
 
@@ -266,7 +273,24 @@ pub fn parse_release(dict: &glib::Variant) -> Option<FwRelease> {
         vendor: lookup_string(&dict, "Vendor").unwrap_or_default(),
         details_url: lookup_string(&dict, "DetailsUrl").unwrap_or_default(),
         remote_id: lookup_string(&dict, "RemoteId").unwrap_or_default(),
+        checksums: lookup_string(&dict, "Checksum")
+            .map(|joined| parse_checksums(&joined))
+            .unwrap_or_default(),
     })
+}
+
+/// fwupd joins a release's checksums with commas (fwupd-release.c).
+pub fn parse_checksums(joined: &str) -> Vec<String> {
+    joined
+        .split(',')
+        .map(|c| c.trim().to_ascii_lowercase())
+        .filter(|c| !c.is_empty())
+        .collect()
+}
+
+/// Whether two releases are the same cabinet: they share a checksum.
+pub fn same_cabinet(a: &FwRelease, b: &FwRelease) -> bool {
+    a.checksums.iter().any(|c| b.checksums.contains(c))
 }
 
 /// Releases of a `GetUpgrades` reply, newest first as the daemon sorts them.
@@ -298,6 +322,37 @@ pub fn daemon_props(get: impl Fn(&str) -> Option<glib::Variant>) -> DaemonProps 
         battery_level: get("BatteryLevel").and_then(|v| v.get::<u32>()),
         battery_threshold: get("BatteryThreshold").and_then(|v| v.get::<u32>()),
     }
+}
+
+/// Result of the bus probe: whether fwupd is listed and, when the bus
+/// queries themselves failed, why (kept so the failure can be logged).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Probe {
+    pub listed: bool,
+    pub errors: Vec<String>,
+}
+
+/// Combines the two bus query results. Errors are kept only when neither
+/// query established that fwupd is present.
+pub fn probe_result(
+    has_owner: Result<glib::Variant, String>,
+    activatable: Result<glib::Variant, String>,
+) -> Probe {
+    let listed = fwupd_listed(has_owner.as_ref().ok(), activatable.as_ref().ok());
+    let errors = if listed {
+        Vec::new()
+    } else {
+        [
+            has_owner.err().map(|e| format!("NameHasOwner: {e}")),
+            activatable
+                .err()
+                .map(|e| format!("ListActivatableNames: {e}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    };
+    Probe { listed, errors }
 }
 
 /// Whether the system bus names fwupd as running or activatable, given the
@@ -382,9 +437,15 @@ impl MetadataAge {
         }
     }
 
-    /// The banner text, when the metadata is stale or missing.
+    /// The banner text, when the metadata is stale or missing or there is
+    /// nothing to refresh.
     pub fn banner(&self) -> Option<String> {
         match self {
+            Self::NoRemotes => Some(
+                "No firmware remote that downloads metadata is enabled, so there is \
+                 nothing to refresh"
+                    .to_string(),
+            ),
             Self::Missing(remote) => Some(format!(
                 "Firmware metadata for \"{remote}\" has never been downloaded"
             )),
@@ -397,6 +458,87 @@ impl MetadataAge {
             }
             _ => None,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Refresh
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefreshPlan {
+    /// The refresh button stays disabled, for this reason.
+    Disabled(&'static str),
+    /// Run `fwupdmgr refresh`, with `--force` only for stale/missing data.
+    Run { force: bool },
+}
+
+/// What a click on Refresh may do. `age` is `None` until the first load.
+pub fn refresh_plan(age: Option<&MetadataAge>, cooling_down: bool) -> RefreshPlan {
+    match age {
+        None => RefreshPlan::Disabled("Firmware metadata has not been read yet"),
+        Some(MetadataAge::NoRemotes) => {
+            RefreshPlan::Disabled("No enabled firmware remote can be refreshed")
+        }
+        Some(_) if cooling_down => RefreshPlan::Disabled("Firmware metadata was just refreshed"),
+        Some(age) => RefreshPlan::Run {
+            force: age.is_stale(),
+        },
+    }
+}
+
+/// The ids of enabled download remotes whose metadata time advanced from
+/// `before` to `after` (a missing cache counts as time 0).
+pub fn advanced_remotes(before: &[FwRemote], after: &[FwRemote]) -> Vec<String> {
+    let effective = |t: u64| if t == u64::MAX { 0 } else { t };
+    after
+        .iter()
+        .filter(|r| r.enabled && r.kind == REMOTE_KIND_DOWNLOAD)
+        .filter(|r| {
+            let old = before
+                .iter()
+                .find(|b| b.id == r.id)
+                .map_or(0, |b| effective(b.modification_time));
+            effective(r.modification_time) > old
+        })
+        .map(|r| r.id.clone())
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefreshKind {
+    Refreshed,
+    /// Nothing to download; not a failure.
+    UpToDate,
+    Failed,
+}
+
+/// The status line after `fwupdmgr refresh`. Success only if some remote's
+/// metadata time advanced. Recent (not stale) metadata that fwupdmgr
+/// declines to download again, by exit status 2 or by exiting 0, is
+/// "already up to date", not an error.
+pub fn refresh_outcome(
+    advanced: &[String],
+    was_stale: bool,
+    result: &Result<(), String>,
+) -> (String, RefreshKind) {
+    let up_to_date = || {
+        (
+            "Metadata is already up to date.".to_string(),
+            RefreshKind::UpToDate,
+        )
+    };
+    match result {
+        _ if !advanced.is_empty() => (
+            format!("Firmware metadata refreshed ({}).", advanced.join(", ")),
+            RefreshKind::Refreshed,
+        ),
+        Err(message) if !was_stale && message.starts_with("Nothing to do") => up_to_date(),
+        Err(message) => (message.clone(), RefreshKind::Failed),
+        Ok(()) if !was_stale => up_to_date(),
+        Ok(()) => (
+            "The refresh finished but did not update any firmware metadata.".to_string(),
+            RefreshKind::Failed,
+        ),
     }
 }
 
@@ -423,6 +565,8 @@ pub enum InstallBlock {
     Locked,
     NoRelease,
     InvalidId,
+    /// The release has no checksum, so the cabinet cannot be pinned.
+    NoChecksum,
     /// fwupd reports these `FWUPD_DEVICE_PROBLEM_*` bits.
     Problems(u64),
     BatteryLow {
@@ -439,6 +583,11 @@ impl InstallBlock {
             Self::NoRelease => "No update is available for this device.".to_string(),
             Self::InvalidId => {
                 "This device has an identifier Caerus will not pass to fwupdmgr.".to_string()
+            }
+            Self::NoChecksum => {
+                "fwupd gave no checksum for this release, so Caerus cannot pin the exact \
+                 update package."
+                    .to_string()
             }
             Self::Problems(bits) => {
                 let reasons = problem_reasons(bits).join("; ");
@@ -484,32 +633,183 @@ pub fn install_block(
     None
 }
 
-/// Whether the consent dialog's confirm button may be pressed: devices that
-/// affect disk encryption need the recovery-key acknowledgment, because
-/// `--assume-yes` skips fwupdmgr's own warning.
-pub fn consent_complete(device: &FwDevice, recovery_key_acknowledged: bool) -> bool {
-    !device.affects_fde() || recovery_key_acknowledged
+/// Another component of the same composite device that the reviewed
+/// cabinet would also flash (fwupd asks about these itself, but
+/// `--assume-yes` skips that question).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FwAffected {
+    pub id: String,
+    pub name: String,
+    pub from_version: String,
+    pub to_version: String,
+    pub affects_fde: bool,
+}
+
+/// Devices fwupd would consider for the same cabinet as `approved`: other
+/// updatable devices with the same non-empty composite id
+/// (fu-util.c `fu_util_prompt_warning_composite`).
+pub fn composite_siblings<'a>(approved: &FwDevice, devices: &'a [FwDevice]) -> Vec<&'a FwDevice> {
+    if approved.composite_id.is_empty() {
+        return Vec::new();
+    }
+    devices
+        .iter()
+        .filter(|d| d.id != approved.id && d.composite_id == approved.composite_id)
+        .filter(|d| d.has(device_flags::UPDATABLE))
+        .collect()
+}
+
+/// Whether `sibling` would also be flashed by `release`: one of its
+/// releases (`GetReleases`, downgrades included) is the same cabinet and
+/// not its current version.
+pub fn affected_by(
+    release: &FwRelease,
+    sibling: &FwDevice,
+    sibling_releases: &[FwRelease],
+) -> Option<FwAffected> {
+    let hit = sibling_releases
+        .iter()
+        .find(|r| same_cabinet(release, r) && r.version != sibling.version)?;
+    Some(FwAffected {
+        id: sibling.id.clone(),
+        name: sibling.name.clone(),
+        from_version: sibling.version.clone(),
+        to_version: hit.version.clone(),
+        affects_fde: sibling.affects_fde(),
+    })
+}
+
+/// Whether the install, with all the components it touches, can replace
+/// disk-encryption secrets.
+pub fn install_affects_fde(device: &FwDevice, affected: &[FwAffected]) -> bool {
+    device.affects_fde() || affected.iter().any(|a| a.affects_fde)
+}
+
+/// Whether the consent dialog's confirm button may be pressed: installs
+/// that affect disk encryption (on any component) need the recovery-key
+/// acknowledgment, because `--assume-yes` skips fwupdmgr's own warning.
+pub fn consent_complete(
+    device: &FwDevice,
+    affected: &[FwAffected],
+    recovery_key_acknowledged: bool,
+) -> bool {
+    !install_affects_fde(device, affected) || recovery_key_acknowledged
+}
+
+/// What the user reviewed and consented to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Approved {
+    pub device: FwDevice,
+    pub release: FwRelease,
+    pub affected: Vec<FwAffected>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionMatch {
+    Same,
+    Different,
+    /// Differs only in a way this cannot judge (hex, mixed formats).
+    Unsure,
+}
+
+/// Version equality as `fwupdmgr install <id> <version>` may see it:
+/// an exact string match, or dotted numbers equal after dropping leading
+/// zeros and trailing `.0` parts (`1.2` and `1.2.0`). Anything else that
+/// looks equal once case, `0x` and separators are ignored is `Unsure`.
+pub fn version_match(a: &str, b: &str) -> VersionMatch {
+    if a == b {
+        return VersionMatch::Same;
+    }
+    let numeric = |v: &str| {
+        !v.is_empty()
+            && v.split('.')
+                .all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
+    };
+    let key = |v: &str| -> Vec<String> {
+        let lower = v.to_ascii_lowercase();
+        let lower = lower.strip_prefix("0x").unwrap_or(&lower);
+        let mut parts: Vec<String> = lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .map(|p| {
+                let t = p.trim_start_matches('0');
+                if t.is_empty() && !p.is_empty() {
+                    "0"
+                } else {
+                    t
+                }
+                .to_string()
+            })
+            .collect();
+        while parts.last().is_some_and(|p| p == "0" || p.is_empty()) {
+            parts.pop();
+        }
+        parts
+    };
+    let equal = key(a) == key(b);
+    match (numeric(a) && numeric(b), equal) {
+        (true, true) => VersionMatch::Same,
+        (true, false) | (false, false) => VersionMatch::Different,
+        (false, true) => VersionMatch::Unsure,
+    }
+}
+
+/// Every release in `releases` whose version matches the approved one must
+/// be the approved cabinet; versions that may match but cannot be judged
+/// refuse too.
+fn check_version_cabinets(approved: &FwRelease, releases: &[FwRelease]) -> Result<(), String> {
+    let version = &approved.version;
+    for r in releases {
+        match version_match(version, &r.version) {
+            VersionMatch::Different => {}
+            VersionMatch::Same if same_cabinet(r, approved) => {}
+            VersionMatch::Same => {
+                return Err(format!(
+                    "fwupd offers more than one different package for version {version}, so \
+                     Caerus cannot be sure which one would be installed. Refresh and review again."
+                ));
+            }
+            VersionMatch::Unsure => {
+                return Err(format!(
+                    "fwupd lists version {} that may be the same as {version}; Caerus cannot \
+                     be sure which package would be installed.",
+                    r.version
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Checks fresh daemon data right before launching: the device must still
-/// be installable and still offer exactly the release the user approved.
+/// be installable, still offer exactly the reviewed cabinet (same
+/// checksum) and no other cabinet of that version, and the set of other
+/// components it flashes must be unchanged. `fresh_affected` is computed
+/// from the fresh device list. `releases` are the upgrades still offered;
+/// `all_releases` is `GetReleases` (downgrades, other branches and remotes
+/// included), which is what `fwupdmgr install <id> <version>` resolves the
+/// version against.
 pub fn revalidate_install(
-    approved: &FwDevice,
-    version: &str,
+    approved: &Approved,
     fresh: Option<&FwDevice>,
     releases: &[FwRelease],
+    all_releases: &[FwRelease],
+    fresh_affected: &[FwAffected],
     props: DaemonProps,
 ) -> Result<(), String> {
+    let name = &approved.device.name;
     let Some(fresh) = fresh else {
-        return Err(format!("{} is no longer listed by fwupd.", approved.name));
+        return Err(format!("{name} is no longer listed by fwupd."));
     };
-    if fresh.version != approved.version {
+    if fresh.version != approved.device.version {
         return Err(format!(
             "{} changed from version {} to {} while you were deciding; review it again.",
-            fresh.name, approved.version, fresh.version
+            fresh.name, approved.device.version, fresh.version
         ));
     }
-    if fresh.affects_fde() != approved.affects_fde() {
+    if fresh.composite_id != approved.device.composite_id {
+        return Err("The composite device this belongs to changed; review it again.".to_string());
+    }
+    if fresh.affects_fde() != approved.device.affects_fde() {
         return Err(
             "The disk encryption impact of this update changed; review it again.".to_string(),
         );
@@ -517,53 +817,91 @@ pub fn revalidate_install(
     if let Some(block) = install_block(fresh, props, !releases.is_empty()) {
         return Err(block.message());
     }
-    if !releases.iter().any(|r| r.version == version) {
+    let version = &approved.release.version;
+    if approved.release.checksums.is_empty() {
+        return Err(InstallBlock::NoChecksum.message());
+    }
+    let same_version: Vec<&FwRelease> = releases.iter().filter(|r| &r.version == version).collect();
+    if !same_version
+        .iter()
+        .any(|r| same_cabinet(r, &approved.release))
+    {
         return Err(format!(
-            "fwupd no longer offers version {version} for {}; review the available releases again.",
+            "fwupd no longer offers the reviewed package for version {version} of {}; \
+             review the available releases again.",
             fresh.name
         ));
+    }
+    check_version_cabinets(&approved.release, releases)?;
+    check_version_cabinets(&approved.release, all_releases)?;
+    let mut was = approved.affected.clone();
+    let mut now = fresh_affected.to_vec();
+    was.sort_by(|a, b| a.id.cmp(&b.id));
+    now.sort_by(|a, b| a.id.cmp(&b.id));
+    if was != now {
+        return Err(
+            "The other components this update applies to changed; review it again.".to_string(),
+        );
     }
     Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallOutcome {
+    /// The device reports exactly the approved version.
     Updated(String),
     /// Staged: it finishes after a restart (or shutdown).
     Pending,
     /// The device is not listed any more (it may have re-enumerated).
     DeviceGone,
+    /// The result could not be confirmed (no version reported).
+    Unverified(String),
     NotApplied(String),
 }
 
 /// What really happened after `fwupdmgr` exited 0, from a fresh read of the
-/// device: success is claimed only for a changed version or a staged update.
-/// `output_tail` is the last lines of fwupdmgr's output.
+/// device: "updated" only if the version now equals the approved one,
+/// "staged" only if the update state became pending/needs-reboot during
+/// this operation (`before` is the state read right before launching; a
+/// flag that was already set proves nothing). `output_tail` is the last
+/// lines of fwupdmgr's output.
 pub fn verify_install(
     before: &FwDevice,
     after: Option<&FwDevice>,
+    approved_version: &str,
     output_tail: &str,
 ) -> InstallOutcome {
     let Some(after) = after else {
         return InstallOutcome::DeviceGone;
     };
-    if after.version != before.version {
+    if after.version.trim().is_empty() {
+        return InstallOutcome::Unverified(
+            "fwupdmgr finished, but the device reports no version, so the result could not \
+             be verified."
+                .to_string(),
+        );
+    }
+    // Strict string equality is deliberate: a false "not verified" is the
+    // safe direction, a false "updated" is not.
+    if after.version == approved_version {
         return InstallOutcome::Updated(after.version.clone());
     }
-    let staged = matches!(
+    let staged_now = matches!(
         after.update_state,
         update_state::PENDING | update_state::NEEDS_REBOOT
-    ) || after.has(device_flags::NEEDS_REBOOT)
-        || after.has(device_flags::NEEDS_SHUTDOWN)
-        || after.problems & (1 << 3) != 0;
-    if staged {
+    );
+    if staged_now && after.update_state != before.update_state {
         return InstallOutcome::Pending;
     }
     let reason = [after.update_error.trim(), output_tail.trim()]
         .into_iter()
         .find(|s| !s.is_empty())
         .unwrap_or("no reason was given");
-    InstallOutcome::NotApplied(format!("fwupdmgr did not apply the update: {reason}"))
+    InstallOutcome::NotApplied(format!(
+        "The update was not applied: the device is at version {}, not {approved_version}. \
+         fwupdmgr said: {reason}",
+        after.version
+    ))
 }
 
 /// The last `count` non-empty lines, joined for a one-line status.
@@ -621,12 +959,16 @@ pub fn valid_version(version: &str) -> bool {
         && version.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// `fwupdmgr refresh --force`, only ever started by a click. `--force`
-/// because the user asked, even if fwupdmgr thinks the metadata is recent.
-/// No `--assume-yes`: fwupdmgr asks before enabling a remote, and that
+/// `fwupdmgr refresh [--force]`, only ever started by a click. `--force`
+/// only when the metadata is stale or missing (see `refresh_plan`). No
+/// `--assume-yes`: fwupdmgr asks before enabling a remote, and that
 /// decision must not be made for the user.
-pub fn refresh_args() -> Vec<String> {
-    vec!["refresh".to_string(), "--force".to_string()]
+pub fn refresh_args(force: bool) -> Vec<String> {
+    let mut args = vec!["refresh".to_string()];
+    if force {
+        args.push("--force".to_string());
+    }
+    args
 }
 
 /// `fwupdmgr install <id> <version> --assume-yes --no-reboot-check`: installs
@@ -1106,7 +1448,7 @@ mod tests {
         };
         assert_eq!(age(day - 1).banner(), None);
         assert!(!age(day - 1).is_stale());
-        assert_eq!(MetadataAge::NoRemotes.banner(), None);
+        assert!(MetadataAge::NoRemotes.banner().is_some());
         assert_eq!(
             age(day).banner().as_deref(),
             Some("Firmware metadata for \"lvfs\" is 1 day old")
@@ -1224,101 +1566,438 @@ mod tests {
     fn disk_encryption_needs_an_acknowledgment() {
         let plain = device(device_flags::UPDATABLE);
         let fde = device(device_flags::UPDATABLE | device_flags::AFFECTS_FDE);
-        assert!(consent_complete(&plain, false));
-        assert!(consent_complete(&plain, true));
-        assert!(!consent_complete(&fde, false));
-        assert!(consent_complete(&fde, true));
+        assert!(consent_complete(&plain, &[], false));
+        assert!(consent_complete(&plain, &[], true));
+        assert!(!consent_complete(&fde, &[], false));
+        assert!(consent_complete(&fde, &[], true));
+        // Any affected component needs it too.
+        let hub = FwAffected {
+            affects_fde: true,
+            ..affected("hub")
+        };
+        assert!(!consent_complete(
+            &plain,
+            &[affected("x"), hub.clone()],
+            false
+        ));
+        assert!(consent_complete(&plain, &[affected("x"), hub], true));
+        assert!(consent_complete(&plain, &[affected("x")], false));
+    }
+
+    fn affected(id: &str) -> FwAffected {
+        FwAffected {
+            id: id.into(),
+            name: id.into(),
+            from_version: "1".into(),
+            to_version: "2".into(),
+            affects_fde: false,
+        }
     }
 
     fn release(version: &str) -> FwRelease {
         FwRelease {
             version: version.into(),
+            checksums: vec![format!("sum-{version}")],
             ..FwRelease::default()
         }
     }
 
+    fn release_with(version: &str, sum: &str) -> FwRelease {
+        FwRelease {
+            version: version.into(),
+            checksums: vec![sum.into()],
+            ..FwRelease::default()
+        }
+    }
+
+    fn approve(device: &FwDevice, version: &str) -> Approved {
+        Approved {
+            device: device.clone(),
+            release: release(version),
+            affected: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn checksums_and_composite_ids_are_parsed() {
+        assert_eq!(parse_checksums("AB12, cd34,,"), ["ab12", "cd34"]);
+        assert!(parse_checksums("").is_empty());
+        let rel = parse_release(&dict(&[
+            ("Version", "1".to_variant()),
+            ("Checksum", "AA,bb".to_variant()),
+        ]))
+        .unwrap();
+        assert_eq!(rel.checksums, ["aa", "bb"]);
+        assert!(same_cabinet(&rel, &release_with("9", "bb")));
+        assert!(!same_cabinet(&rel, &release_with("1", "cc")));
+        assert!(!same_cabinet(&FwRelease::default(), &FwRelease::default()));
+        let dev = parse_device(&dict(&[
+            ("DeviceId", "d".to_variant()),
+            ("CompositeId", "dock1".to_variant()),
+        ]))
+        .unwrap();
+        assert_eq!(dev.composite_id, "dock1");
+    }
+
+    #[test]
+    fn composite_siblings_share_a_composite_id_and_are_updatable() {
+        let mk = |id: &str, composite: &str, flags: u64| FwDevice {
+            id: id.into(),
+            composite_id: composite.into(),
+            flags,
+            ..FwDevice::default()
+        };
+        let upd = device_flags::UPDATABLE;
+        let me = mk("a", "dock", upd);
+        let devices = [
+            me.clone(),
+            mk("b", "dock", upd),
+            mk("c", "dock", 0),
+            mk("d", "other", upd),
+            mk("e", "", upd),
+        ];
+        let ids: Vec<_> = composite_siblings(&me, &devices)
+            .iter()
+            .map(|d| d.id.clone())
+            .collect();
+        assert_eq!(ids, ["b"]);
+        // No composite id: no siblings, even if others have none either.
+        let lone = mk("e", "", upd);
+        assert!(composite_siblings(&lone, &devices).is_empty());
+    }
+
+    #[test]
+    fn a_sibling_is_affected_by_the_same_cabinet_at_another_version() {
+        let sibling = FwDevice {
+            id: "hub".into(),
+            name: "Hub".into(),
+            version: "1.0".into(),
+            flags: device_flags::UPDATABLE | device_flags::AFFECTS_FDE,
+            ..FwDevice::default()
+        };
+        let cabinet = release_with("2.0", "same");
+        let hit = affected_by(
+            &cabinet,
+            &sibling,
+            &[release_with("0.9", "other"), release_with("1.5", "same")],
+        )
+        .unwrap();
+        assert_eq!(hit.to_version, "1.5");
+        assert_eq!(hit.from_version, "1.0");
+        assert!(hit.affects_fde);
+        // Same cabinet but already at that version: fwupd skips it.
+        assert!(affected_by(&cabinet, &sibling, &[release_with("1.0", "same")]).is_none());
+        assert!(affected_by(&cabinet, &sibling, &[release_with("3", "x")]).is_none());
+        assert!(affected_by(&cabinet, &sibling, &[]).is_none());
+    }
+
     #[test]
     fn revalidation_requires_the_exact_reviewed_release() {
-        let approved = device(device_flags::UPDATABLE);
+        let device0 = device(device_flags::UPDATABLE);
+        let approved = approve(&device0, "2.0");
         let none = DaemonProps::default();
         let releases = [release("2.0"), release("1.5")];
         let check = |fresh: Option<&FwDevice>, version: &str, releases: &[FwRelease], p| {
-            revalidate_install(&approved, version, fresh, releases, p)
+            revalidate_install(
+                &approve(&device0, version),
+                fresh,
+                releases,
+                releases,
+                &[],
+                p,
+            )
         };
-        assert!(check(Some(&approved), "2.0", &releases, none).is_ok());
+        assert!(
+            revalidate_install(&approved, Some(&device0), &releases, &releases, &[], none).is_ok()
+        );
+        let fresh = Some(&device0);
         // An older approved release is fine as long as it is still offered.
-        assert!(check(Some(&approved), "1.5", &releases, none).is_ok());
+        assert!(check(fresh, "1.5", &releases, none).is_ok());
         // A newer release appeared: the approved one is still exact.
-        assert!(check(
-            Some(&approved),
-            "2.0",
-            &[release("3.0"), release("2.0")],
-            none
-        )
-        .is_ok());
+        assert!(check(fresh, "2.0", &[release("3.0"), release("2.0")], none).is_ok());
         // The approved release is gone.
-        assert!(check(Some(&approved), "2.0", &[release("3.0")], none)
+        assert!(check(fresh, "2.0", &[release("3.0")], none)
             .unwrap_err()
-            .contains("no longer offers version 2.0"));
-        assert!(check(Some(&approved), "2.0", &[], none).is_err());
+            .contains("no longer offers the reviewed package for version 2.0"));
+        assert!(check(fresh, "2.0", &[], none).is_err());
         assert!(check(None, "2.0", &releases, none)
             .unwrap_err()
             .contains("no longer listed"));
         // Device changed underneath.
-        let mut changed = approved.clone();
+        let mut changed = device0.clone();
         changed.version = "1.1".into();
         assert!(check(Some(&changed), "2.0", &releases, none).is_err());
-        let mut fde = approved.clone();
+        let mut fde = device0.clone();
         fde.flags |= device_flags::AFFECTS_FDE;
         assert!(check(Some(&fde), "2.0", &releases, none).is_err());
         // Newly blocked: problem or low battery.
-        let mut blocked = approved.clone();
+        let mut blocked = device0.clone();
         blocked.problems = 1 << 4;
         assert!(check(Some(&blocked), "2.0", &releases, none).is_err());
-        assert!(check(Some(&approved), "2.0", &releases, props(5, 30)).is_err());
+        assert!(check(fresh, "2.0", &releases, props(5, 30)).is_err());
+    }
+
+    #[test]
+    fn the_same_version_with_another_checksum_is_refused() {
+        let device0 = device(device_flags::UPDATABLE);
+        let approved = approve(&device0, "2.0");
+        let none = DaemonProps::default();
+        let check = |releases: &[FwRelease]| {
+            revalidate_install(&approved, Some(&device0), releases, releases, &[], none)
+        };
+        // A different cabinet replaced the reviewed one.
+        let swapped = [release_with("2.0", "evil")];
+        assert!(check(&swapped).unwrap_err().contains("no longer offers"));
+        // Two cabinets with that version: fwupdmgr could pick either.
+        let both = [release_with("2.0", "evil"), release("2.0")];
+        assert!(check(&both)
+            .unwrap_err()
+            .contains("more than one different"));
+        // The same cabinet listed from two remotes is fine.
+        assert!(check(&[release("2.0"), release("2.0")]).is_ok());
+        // A release without a checksum cannot be pinned.
+        let mut unpinned = approved.clone();
+        unpinned.release.checksums.clear();
+        assert!(
+            revalidate_install(&unpinned, Some(&device0), &[release("2.0")], &[], &[], none)
+                .unwrap_err()
+                .contains("no checksum")
+        );
+    }
+
+    #[test]
+    fn versions_are_compared_conservatively() {
+        use VersionMatch::*;
+        assert_eq!(version_match("1.2", "1.2"), Same);
+        assert_eq!(version_match("1.2", "1.2.0"), Same);
+        assert_eq!(version_match("01.2", "1.2.0.0"), Same);
+        assert_eq!(version_match("1.2", "1.20"), Different);
+        assert_eq!(version_match("1.2", "1.2.1"), Different);
+        assert_eq!(version_match("1.10", "1.1"), Different);
+        assert_eq!(version_match("0x0102", "0x0103"), Different);
+        assert_eq!(version_match("0x0102", "0x102"), Unsure);
+        assert_eq!(version_match("1.2-rc1", "1.2.rc1"), Unsure);
+        assert_eq!(version_match("1.2.0", "1.2-rc1"), Different);
+    }
+
+    #[test]
+    fn get_releases_with_the_same_version_must_be_the_same_cabinet() {
+        let device0 = device(device_flags::UPDATABLE);
+        let approved = approve(&device0, "1.2");
+        let none = DaemonProps::default();
+        let offered = [release("1.2")];
+        let check = |all: &[FwRelease]| {
+            revalidate_install(&approved, Some(&device0), &offered, all, &[], none)
+        };
+        assert!(check(&[release("1.2"), release("1.1")]).is_ok());
+        // Same version on another branch/remote with another checksum.
+        assert!(check(&[release("1.2"), release_with("1.2", "branch")]).is_err());
+        // "1.2.0" is the same version to fwupd.
+        assert!(check(&[release("1.2"), release_with("1.2.0", "other")])
+            .unwrap_err()
+            .contains("more than one"));
+        // Same cabinet under the other spelling is fine.
+        assert!(check(&[release("1.2"), release_with("1.2.0", "sum-1.2")]).is_ok());
+        // Hex vs. plain spelling: cannot tell, refuse.
+        let hex = approve(&device0, "0x0102");
+        let offered_hex = [release("0x0102")];
+        assert!(revalidate_install(
+            &hex,
+            Some(&device0),
+            &offered_hex,
+            &[release("0x0102"), release_with("0x102", "z")],
+            &[],
+            none
+        )
+        .unwrap_err()
+        .contains("cannot"));
+    }
+
+    #[test]
+    fn a_changed_composite_id_is_refused() {
+        let device0 = device(device_flags::UPDATABLE);
+        let approved = approve(&device0, "2.0");
+        let mut moved = device0.clone();
+        moved.composite_id = "dock".into();
+        let rel = [release("2.0")];
+        assert!(revalidate_install(
+            &approved,
+            Some(&moved),
+            &rel,
+            &rel,
+            &[],
+            DaemonProps::default()
+        )
+        .unwrap_err()
+        .contains("composite"));
+    }
+
+    #[test]
+    fn the_affected_set_must_not_change() {
+        let device0 = device(device_flags::UPDATABLE);
+        let mut approved = approve(&device0, "2.0");
+        approved.affected = vec![affected("b"), affected("a")];
+        let none = DaemonProps::default();
+        let rel = [release("2.0")];
+        let check = |now: &[FwAffected]| {
+            revalidate_install(&approved, Some(&device0), &rel, &rel, now, none)
+        };
+        assert!(check(&[affected("a"), affected("b")]).is_ok());
+        assert!(check(&[affected("a")]).is_err());
+        assert!(check(&[affected("a"), affected("b"), affected("c")]).is_err());
+        let fde = FwAffected {
+            affects_fde: true,
+            ..affected("b")
+        };
+        assert!(check(&[affected("a"), fde]).is_err());
     }
 
     #[test]
     fn install_is_only_reported_when_it_took_effect() {
         let before = device(device_flags::UPDATABLE);
-        let verify = |after: &FwDevice, tail| verify_install(&before, Some(after), tail);
+        let verify = |after: &FwDevice, tail| verify_install(&before, Some(after), "2.0", tail);
         let mut after = before.clone();
         after.version = "2.0".into();
         assert_eq!(verify(&after, ""), InstallOutcome::Updated("2.0".into()));
-        // Same version: staged updates count, nothing else does.
+        // Another version than the approved one is not "updated".
+        let mut other = before.clone();
+        other.version = "1.9".into();
+        assert!(matches!(
+            verify(&other, "tail"),
+            InstallOutcome::NotApplied(m) if m.contains("1.9") && m.contains("2.0")
+        ));
+        // A missing version cannot be verified.
+        let mut blank = before.clone();
+        blank.version = String::new();
+        assert!(matches!(verify(&blank, ""), InstallOutcome::Unverified(_)));
+        // Staged only if the update state changed during this operation.
         let mut staged = before.clone();
         staged.update_state = update_state::NEEDS_REBOOT;
         assert_eq!(verify(&staged, ""), InstallOutcome::Pending);
         staged.update_state = update_state::PENDING;
         assert_eq!(verify(&staged, ""), InstallOutcome::Pending);
+        // Already pending before: no change, no claim.
+        let mut was_pending = before.clone();
+        was_pending.update_state = update_state::PENDING;
+        assert!(matches!(
+            verify_install(&was_pending, Some(&was_pending), "2.0", ""),
+            InstallOutcome::NotApplied(_)
+        ));
+        // Flags alone (UEFI devices advertise NEEDS_REBOOT up front) prove nothing.
         let mut reboot = before.clone();
-        reboot.flags |= device_flags::NEEDS_REBOOT;
-        assert_eq!(verify(&reboot, ""), InstallOutcome::Pending);
-        let mut pending = before.clone();
-        pending.problems = 1 << 3;
-        assert_eq!(verify(&pending, ""), InstallOutcome::Pending);
+        reboot.flags |= device_flags::NEEDS_REBOOT | device_flags::NEEDS_SHUTDOWN;
+        reboot.problems = 1 << 3;
+        assert!(matches!(verify(&reboot, ""), InstallOutcome::NotApplied(_)));
         // A power-blocked run exits 0 but changes nothing.
         let mut failed = before.clone();
         failed.update_state = update_state::FAILED;
         failed.update_error = "Not enough battery".into();
-        assert_eq!(
+        assert!(matches!(
             verify(&failed, "tail"),
-            InstallOutcome::NotApplied(
-                "fwupdmgr did not apply the update: Not enough battery".into()
-            )
-        );
-        assert_eq!(
+            InstallOutcome::NotApplied(m) if m.contains("Not enough battery")
+        ));
+        assert!(matches!(
             verify(&before, "Nothing to do"),
-            InstallOutcome::NotApplied("fwupdmgr did not apply the update: Nothing to do".into())
-        );
+            InstallOutcome::NotApplied(m) if m.contains("Nothing to do")
+        ));
         assert!(matches!(
             verify(&before, ""),
             InstallOutcome::NotApplied(m) if m.contains("no reason")
         ));
         assert_eq!(
-            verify_install(&before, None, ""),
+            verify_install(&before, None, "2.0", ""),
             InstallOutcome::DeviceGone
         );
+    }
+
+    #[test]
+    fn refresh_is_forced_only_for_stale_data_and_never_without_remotes() {
+        let fresh = MetadataAge::Age {
+            secs: 60,
+            remote: "lvfs".into(),
+        };
+        let stale = MetadataAge::Age {
+            secs: STALE_AFTER_SECS,
+            remote: "lvfs".into(),
+        };
+        let missing = MetadataAge::Missing("lvfs".into());
+        let plan = |age: Option<&MetadataAge>, cooling| refresh_plan(age, cooling);
+        assert_eq!(plan(Some(&fresh), false), RefreshPlan::Run { force: false });
+        assert_eq!(plan(Some(&stale), false), RefreshPlan::Run { force: true });
+        assert_eq!(
+            plan(Some(&missing), false),
+            RefreshPlan::Run { force: true }
+        );
+        assert!(matches!(
+            plan(Some(&MetadataAge::NoRemotes), false),
+            RefreshPlan::Disabled(r) if r.contains("No enabled")
+        ));
+        assert!(matches!(plan(None, false), RefreshPlan::Disabled(_)));
+        // Right after a successful refresh the button waits.
+        assert!(matches!(plan(Some(&stale), true), RefreshPlan::Disabled(_)));
+        assert!(MetadataAge::NoRemotes
+            .banner()
+            .unwrap()
+            .contains("nothing to refresh"));
+    }
+
+    #[test]
+    fn refresh_success_needs_a_remote_whose_time_advanced() {
+        let r = |id: &str, enabled, kind, t| remote(id, enabled, kind, t);
+        let before = [r("lvfs", true, 1, 100), r("vendor", true, 1, u64::MAX)];
+        // Unchanged times: nothing was refreshed.
+        assert!(advanced_remotes(&before, &before).is_empty());
+        // One advanced, one still missing.
+        let after = [r("lvfs", true, 1, 200), r("vendor", true, 1, u64::MAX)];
+        assert_eq!(advanced_remotes(&before, &after), ["lvfs"]);
+        // A missing cache that now exists counts.
+        let after = [r("lvfs", true, 1, 100), r("vendor", true, 1, 50)];
+        assert_eq!(advanced_remotes(&before, &after), ["vendor"]);
+        // Time going backwards, disabled and non-download remotes do not.
+        let after = [
+            r("lvfs", true, 1, 50),
+            r("vendor", false, 1, 500),
+            r("local", true, 0, 500),
+        ];
+        assert!(advanced_remotes(&before, &after).is_empty());
+        let ok: Result<(), String> = Ok(());
+        let nothing: Result<(), String> = Err("Nothing to do: fwupd reports".into());
+        let adv = ["lvfs".to_string()];
+        assert_eq!(
+            refresh_outcome(&adv, true, &ok),
+            (
+                "Firmware metadata refreshed (lvfs).".to_string(),
+                RefreshKind::Refreshed
+            )
+        );
+        // Stale data that did not move is a failure.
+        assert_eq!(refresh_outcome(&[], true, &ok).1, RefreshKind::Failed);
+        assert_eq!(refresh_outcome(&[], true, &nothing).1, RefreshKind::Failed);
+        // Recent data that fwupdmgr declined to download is fine.
+        assert_eq!(refresh_outcome(&[], false, &ok).1, RefreshKind::UpToDate);
+        let up = refresh_outcome(&[], false, &nothing);
+        assert_eq!(up.1, RefreshKind::UpToDate);
+        assert!(up.0.contains("already up to date"));
+        // Other errors stay errors.
+        let broken: Result<(), String> = Err("fwupdmgr failed (exit status 1)".into());
+        assert_eq!(refresh_outcome(&[], false, &broken).1, RefreshKind::Failed);
+    }
+
+    #[test]
+    fn probe_keeps_bus_errors_unless_fwupd_is_listed() {
+        let owner = |b: bool| Ok((b,).to_variant());
+        let names =
+            |n: &[&str]| Ok((n.iter().map(ToString::to_string).collect::<Vec<_>>(),).to_variant());
+        let err = |m: &str| Err::<glib::Variant, String>(m.to_string());
+        let listed = probe_result(owner(true), err("boom"));
+        assert!(listed.listed && listed.errors.is_empty());
+        let both = probe_result(err("a"), err("b"));
+        assert!(!both.listed);
+        assert_eq!(both.errors, ["NameHasOwner: a", "ListActivatableNames: b"]);
+        let one = probe_result(owner(false), err("b"));
+        assert_eq!(one.errors, ["ListActivatableNames: b"]);
+        let clean = probe_result(owner(false), names(&["x"]));
+        assert!(!clean.listed && clean.errors.is_empty());
     }
 
     #[test]
@@ -1342,7 +2021,8 @@ mod tests {
 
     #[test]
     fn command_lines() {
-        assert_eq!(refresh_args(), ["refresh", "--force"]);
+        assert_eq!(refresh_args(true), ["refresh", "--force"]);
+        assert_eq!(refresh_args(false), ["refresh"]);
         assert_eq!(
             install_args("0123abcd", "1.2.3").unwrap(),
             [
