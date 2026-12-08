@@ -278,7 +278,7 @@ struct AppPage {
     summary: gtk::Label,
     description: gtk::Label,
     tiles: gtk::FlowBox,
-    homepage: gtk::LinkButton,
+    links: gtk::FlowBox,
 }
 
 struct Inner {
@@ -442,9 +442,12 @@ impl StoreView {
         let tiles = grid(4);
         tiles.set_margin_top(6);
         app_box.append(&tiles);
-        let homepage = gtk::LinkButton::with_label("https://flathub.org", "Website");
-        homepage.set_halign(gtk::Align::Start);
-        app_box.append(&homepage);
+        let links = gtk::FlowBox::new();
+        links.set_selection_mode(gtk::SelectionMode::None);
+        links.set_homogeneous(false);
+        links.set_halign(gtk::Align::Start);
+        links.set_max_children_per_line(9);
+        app_box.append(&links);
         root.add_named(&clamped_page(&app_box), Some("app"));
 
         let inner = Rc::new(Inner {
@@ -477,7 +480,7 @@ impl StoreView {
                 summary: app_summary,
                 description,
                 tiles,
-                homepage,
+                links,
             },
             current_app: RefCell::default(),
             app_return: Cell::new("explore"),
@@ -852,13 +855,15 @@ fn fill_app(inner: &Inner, app: &FlatpakApp) {
         page.tiles
             .insert(&tile("emblem-documents-symbolic", license, "License"), -1);
     }
-    match meta.map(|m| m.homepage.as_str()) {
-        Some(url) if url.starts_with("https://") || url.starts_with("http://") => {
-            page.homepage.set_uri(url);
-            page.homepage.set_visible(true);
-        }
-        _ => page.homepage.set_visible(false),
+    while let Some(child) = page.links.child_at_index(0) {
+        page.links.remove(&child);
     }
+    let links = meta.map_or(&[][..], |m| m.links.as_slice());
+    for (kind, url) in links {
+        page.links
+            .insert(&crate::ui::widgets::link_or_text(url, kind.label()), -1);
+    }
+    page.links.set_visible(!links.is_empty());
 }
 
 #[cfg(test)]
