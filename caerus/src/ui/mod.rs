@@ -14,6 +14,11 @@ pub mod detail_pane;
 pub mod dialog_util;
 pub mod file_owner_dialog;
 pub mod filter_sidebar;
+#[cfg(feature = "firmware")]
+pub mod firmware_page;
+#[cfg(not(feature = "firmware"))]
+#[path = "firmware_page_stub.rs"]
+pub mod firmware_page;
 #[cfg(feature = "flatpak")]
 pub mod flatpak_page;
 #[cfg(not(feature = "flatpak"))]

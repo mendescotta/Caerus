@@ -61,6 +61,16 @@ Discover groups applications available from your enabled repositories:
   `~/Applications`/`~/.local/share`, with GitHub-release update checking
   and per-app launch options (extra arguments and environment variables,
   written into the launcher's `Exec=` lines)
+- Firmware updates through fwupd: a device list with an "update available"
+  badge, details with the available releases and an LVFS "read more" link
+  (http(s) only), live updates from the daemon's signals, a stale-metadata
+  banner (Caerus never contacts LVFS on its own: refreshing is a click) and a
+  battery banner. Installing asks for confirmation (with a recovery-key
+  acknowledgment for updates that affect disk encryption), installs exactly
+  the release you reviewed, is disabled while fwupd reports a problem such as
+  AC power required or low battery, and runs `fwupdmgr` as your user (fwupd does its own polkit authorization). The
+  page appears only when the system bus offers `org.freedesktop.fwupd`
+  (install `fwupd`); build without it using `--no-default-features`
 
 The GUI runs unprivileged. Only the small `caerus-helper` is elevated, through
 polkit (`pkexec`), so a polkit authentication agent must be running.
