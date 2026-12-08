@@ -23,12 +23,59 @@ pub struct AppMeta {
     pub categories: Vec<String>,
     pub developer: String,
     pub license: String,
-    pub homepage: String,
+    /// The `<url>` links of the component, in the order listed, one per type.
+    /// Raw metadata: validate with `ui::widgets::web_url` before linking.
+    pub links: Vec<(LinkKind, String)>,
     /// The newest release's version and Unix time, when listed.
     pub release_version: String,
     pub release_time: u64,
     /// The largest cached icon on disk, when there is one.
     pub icon: Option<PathBuf>,
+}
+
+/// The AppStream `<url type=…>` kinds worth showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    Homepage,
+    Bugtracker,
+    Donation,
+    Help,
+    Faq,
+    Translate,
+    VcsBrowser,
+    Contact,
+    Contribute,
+}
+
+impl LinkKind {
+    pub fn from_type(t: &str) -> Option<Self> {
+        Some(match t {
+            "homepage" => Self::Homepage,
+            "bugtracker" => Self::Bugtracker,
+            "donation" => Self::Donation,
+            "help" => Self::Help,
+            "faq" => Self::Faq,
+            "translate" => Self::Translate,
+            "vcs-browser" => Self::VcsBrowser,
+            "contact" => Self::Contact,
+            "contribute" => Self::Contribute,
+            _ => return None,
+        })
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Homepage => "Website",
+            Self::Bugtracker => "Report an issue",
+            Self::Donation => "Donate",
+            Self::Help => "Help",
+            Self::Faq => "FAQ",
+            Self::Translate => "Translate",
+            Self::VcsBrowser => "Source code",
+            Self::Contact => "Contact",
+            Self::Contribute => "Contribute",
+        }
+    }
 }
 
 /// Details by app ID, for one remote.
@@ -129,7 +176,7 @@ enum Text {
     Name,
     Summary,
     License,
-    Homepage,
+    Url(LinkKind),
     Category,
     Developer,
     Paragraph,
@@ -232,11 +279,10 @@ pub fn parse_checked(xml: &[u8], dir: &Path) -> (Catalogue, Option<String>) {
                         {
                             Text::ListItem
                         }
-                        (_, b"url")
-                            if top && attr(&tag, b"type").as_deref() == Some("homepage") =>
-                        {
-                            Text::Homepage
-                        }
+                        (_, b"url") if top => attr(&tag, b"type")
+                            .as_deref()
+                            .and_then(LinkKind::from_type)
+                            .map_or(Text::None, Text::Url),
                         (_, b"icon")
                             if top
                                 && attr(&tag, b"type").as_deref() == Some("cached")
@@ -323,13 +369,21 @@ pub fn parse_checked(xml: &[u8], dir: &Path) -> (Catalogue, Option<String>) {
                 {
                     continue;
                 }
-                let value = collapse(&text);
+                // A URL keeps its exact text so a stray edge tab or newline
+                // gets it rejected by the link validator, not trimmed away.
+                let value = if matches!(text_kind, Text::Url(_)) {
+                    text.clone()
+                } else {
+                    collapse(&text)
+                };
                 match text_kind {
                     Text::Id => c.id = value,
                     Text::Name if c.meta.name.is_empty() => c.meta.name = value,
                     Text::Summary if c.meta.summary.is_empty() => c.meta.summary = value,
                     Text::License => c.meta.license = value,
-                    Text::Homepage => c.meta.homepage = value,
+                    Text::Url(kind) if !c.meta.links.iter().any(|(k, _)| *k == kind) => {
+                        c.meta.links.push((kind, value));
+                    }
                     Text::Developer if c.meta.developer.is_empty() => c.meta.developer = value,
                     Text::Category if !value.is_empty() => c.meta.categories.push(value),
                     Text::Paragraph if !value.is_empty() => c.paragraphs.push(value),
@@ -512,6 +566,58 @@ mod tests {
 </components>"#;
 
     #[test]
+    fn reads_every_known_url_type_and_ignores_others() {
+        let xml = r#"<components><component type="desktop-application">
+  <id>org.example.Links</id>
+  <url type="homepage">https://example.org/</url>
+  <url type="bugtracker">https://example.org/bugs</url>
+  <url type="donation">https://example.org/donate</url>
+  <url type="help">https://example.org/help</url>
+  <url type="faq">https://example.org/faq</url>
+  <url type="translate">https://example.org/tr</url>
+  <url type="vcs-browser">https://example.org/src</url>
+  <url type="contact">https://example.org/contact</url>
+  <url type="contribute">https://example.org/contribute</url>
+  <url type="unknown-kind">https://example.org/x</url>
+  <url>https://example.org/untyped</url>
+  <url type="homepage">https://example.org/second</url>
+</component></components>"#;
+        let dir = std::env::temp_dir().join("caerus-appstream-links-none");
+        let meta = &parse(xml.as_bytes(), &dir)["org.example.Links"];
+        let kinds: Vec<_> = meta.links.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            kinds,
+            [
+                LinkKind::Homepage,
+                LinkKind::Bugtracker,
+                LinkKind::Donation,
+                LinkKind::Help,
+                LinkKind::Faq,
+                LinkKind::Translate,
+                LinkKind::VcsBrowser,
+                LinkKind::Contact,
+                LinkKind::Contribute,
+            ]
+        );
+        assert_eq!(meta.links[0].1, "https://example.org/", "first one wins");
+        assert_eq!(meta.links[2].0.label(), "Donate");
+        assert_eq!(meta.links[6].0.label(), "Source code");
+    }
+
+    #[test]
+    fn url_text_is_kept_exact_so_edge_whitespace_is_rejected() {
+        let xml = "<components><component><id>a.b</id>\
+<url type=\"homepage\">https://example.org/&#x9;</url>\
+<url type=\"help\">\nhttps://example.org/help</url></component></components>";
+        let dir = std::env::temp_dir().join("caerus-appstream-edge-none");
+        let meta = &parse(xml.as_bytes(), &dir)["a.b"];
+        assert_eq!(meta.links.len(), 2);
+        for (_, url) in &meta.links {
+            assert_eq!(crate::ui::widgets::web_url(url), None, "{url:?}");
+        }
+    }
+
+    #[test]
     fn reads_untranslated_details_of_each_component() {
         let dir = std::env::temp_dir().join(format!("caerus-appstream-{}", std::process::id()));
         let icons = dir.join("icons/128x128");
@@ -527,7 +633,13 @@ mod tests {
         );
         assert_eq!(paint.developer, "Example Team");
         assert_eq!(paint.license, "GPL-3.0-or-later");
-        assert_eq!(paint.homepage, "https://example.org/");
+        assert_eq!(
+            paint.links,
+            [
+                (LinkKind::Bugtracker, "https://example.org/bugs".to_string()),
+                (LinkKind::Homepage, "https://example.org/".to_string()),
+            ]
+        );
         assert_eq!(paint.categories, ["Graphics", "2DGraphics"]);
         assert_eq!(
             paint.release_version, "2.1",

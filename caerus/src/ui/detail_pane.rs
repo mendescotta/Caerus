@@ -199,6 +199,7 @@ fn build_kv_row(key: &str, value: KvValue) -> gtk::Box {
             val.set_xalign(0.0);
             val.set_selectable(true);
             val.set_wrap(true);
+            val.set_wrap_mode(gtk::pango::WrapMode::WordChar);
             val.set_hexpand(true);
             row.append(&val);
         }
@@ -302,7 +303,14 @@ fn rebuild_source(inner: &Inner, extra: Option<&PackageExtraInfo>) {
         .and_then(|e| e.homepage.as_deref())
         .filter(|u| !u.is_empty())
     {
-        rows.push(("Homepage", KvValue::Link(url.to_string())));
+        rows.push((
+            "Homepage",
+            if crate::ui::widgets::web_url(url).is_some() {
+                KvValue::Link(url.to_string())
+            } else {
+                KvValue::Text(crate::ui::widgets::display_escape(url))
+            },
+        ));
     }
 
     rebuild_kv_card(&inner.source_card, &inner.source_list, rows);
