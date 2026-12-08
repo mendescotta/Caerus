@@ -15,6 +15,7 @@ Discover groups applications available from your enabled repositories:
 
 - Packages, Updates and Discover views, with searchable transaction history
 - Search by relevance, sort and bulk-mark packages
+- The package table remembers its column visibility, order, widths and sort between runs
 - Filter by state, repository or custom exclude patterns
 - Install, upgrade, remove, purge, force remove, hold and repo-lock
 - Full system upgrade, orphan removal, cache cleanup, kernel purge
