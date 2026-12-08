@@ -3,7 +3,8 @@
 //!
 //! Each integrated AppImage is a card in the style of Discover's app cards:
 //! its icon, name and version, a Launch button, and its update controls.
-use crate::backend::appimage::{AppImageApp, AppImageAppObject, AppImageStore};
+use crate::backend::appimage::{set_launch_options, AppImageApp, AppImageAppObject, AppImageStore};
+use crate::backend::appimage_launch::LaunchOptions;
 use crate::backend::appimage_update::{
     check_update, prepare_update, PreparedUpdate, Release, UpdateCheck, UpdateProgress,
 };
@@ -463,6 +464,8 @@ fn card(state: &Rc<State>, app: AppImageApp) -> gtk::Widget {
     update.set_visible(false);
     let check = gtk::Button::with_label("Check for Updates");
     check.add_css_class("flat");
+    let options = gtk::Button::with_label("Launch Options…");
+    options.add_css_class("flat");
     let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
     let remove = gtk::Button::from_icon_name("user-trash-symbolic");
@@ -472,6 +475,7 @@ fn card(state: &Rc<State>, app: AppImageApp) -> gtk::Widget {
     actions.append(&launch);
     actions.append(&update);
     actions.append(&check);
+    actions.append(&options);
     actions.append(&spacer);
     actions.append(&remove);
     root.append(&actions);
@@ -492,6 +496,7 @@ fn card(state: &Rc<State>, app: AppImageApp) -> gtk::Widget {
     if !app.appimage_path.exists() {
         parts.launch.set_visible(false);
         parts.check.set_visible(false);
+        options.set_visible(false);
         parts.set_detail("AppImage file is missing — Remove cleans up its launcher");
     }
     state
@@ -511,6 +516,7 @@ fn card(state: &Rc<State>, app: AppImageApp) -> gtk::Widget {
     connect_check(state, &parts, &app);
     connect_update(state, &parts, &app);
     connect_remove(state, &parts, &app);
+    connect_launch_options(state, &options, &app);
     root.upcast()
 }
 
@@ -530,6 +536,186 @@ fn connect_launch(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
             Err(e) => state.show_error(&format!("could not launch {name}: {e}")),
         }
     });
+}
+
+fn connect_launch_options(state: &Rc<State>, button: &gtk::Button, app: &AppImageApp) {
+    let state = Rc::downgrade(state);
+    let app = app.clone();
+    button.connect_clicked(move |button| {
+        let Some(state) = state.upgrade() else { return };
+        if state.busy.get(&app.desktop_path).is_some() {
+            state.show_busy(&app.name);
+            return;
+        }
+        let parent = button.root().and_downcast::<gtk::Window>();
+        launch_options_dialog(parent.as_ref(), &state, &app);
+    });
+}
+
+/// One environment variable row of the launch options editor.
+#[derive(Clone)]
+struct EnvRow {
+    container: gtk::Box,
+    name: gtk::Entry,
+    value: gtk::Entry,
+}
+
+type EnvRows = Rc<RefCell<Vec<EnvRow>>>;
+
+fn add_env_row(list: &gtk::Box, rows: &EnvRows, name: &str, value: &str) {
+    let container = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let name_entry = gtk::Entry::new();
+    name_entry.set_text(name);
+    name_entry.set_placeholder_text(Some("NAME"));
+    name_entry.set_width_chars(16);
+    name_entry.update_property(&[gtk::accessible::Property::Label("Variable name")]);
+    let value_entry = gtk::Entry::new();
+    value_entry.set_text(value);
+    value_entry.set_placeholder_text(Some("value"));
+    value_entry.set_hexpand(true);
+    value_entry.update_property(&[gtk::accessible::Property::Label("Variable value")]);
+    let remove = gtk::Button::from_icon_name("list-remove-symbolic");
+    remove.add_css_class("flat");
+    remove.set_tooltip_text(Some("Remove variable"));
+    remove.update_property(&[gtk::accessible::Property::Label("Remove variable")]);
+    container.append(&name_entry);
+    container.append(&gtk::Label::new(Some("=")));
+    container.append(&value_entry);
+    container.append(&remove);
+    list.append(&container);
+    rows.borrow_mut().push(EnvRow {
+        container: container.clone(),
+        name: name_entry,
+        value: value_entry,
+    });
+    let list = list.downgrade();
+    let rows = Rc::downgrade(rows);
+    remove.connect_clicked(move |_| {
+        if let (Some(list), Some(rows)) = (list.upgrade(), rows.upgrade()) {
+            list.remove(&container);
+            rows.borrow_mut().retain(|row| row.container != container);
+        }
+    });
+}
+
+/// The options as typed: blank rows are skipped, nothing else is judged
+/// here (`LaunchOptions::validated` does that).
+fn typed_options(args: &gtk::Entry, rows: &EnvRows) -> LaunchOptions {
+    LaunchOptions {
+        args: args.text().to_string(),
+        env: rows
+            .borrow()
+            .iter()
+            .map(|row| {
+                (
+                    row.name.text().trim().to_string(),
+                    row.value.text().to_string(),
+                )
+            })
+            .filter(|(name, value)| !(name.is_empty() && value.is_empty()))
+            .collect(),
+    }
+}
+
+/// Editor for an app's extra arguments and environment variables. Save
+/// rewrites the desktop entry; a failure is shown inside the dialog.
+fn launch_options_dialog(parent: Option<&gtk::Window>, state: &Rc<State>, app: &AppImageApp) {
+    let (dlg, outer) = modal_window("Launch options", parent, false, (520, -1), 10);
+
+    let heading = gtk::Label::new(Some(&format!("Launch options for {}", app.name)));
+    heading.set_xalign(0.0);
+    heading.set_wrap(true);
+    heading.add_css_class("heading");
+    outer.append(&heading);
+
+    outer.append(&caption(
+        "Arguments (quotes group words; nothing is expanded)",
+    ));
+    let args = gtk::Entry::new();
+    args.set_text(&app.launch.args);
+    args.set_placeholder_text(Some("--ozone-platform=wayland"));
+    args.set_activates_default(false);
+    args.update_property(&[gtk::accessible::Property::Label("Arguments")]);
+    outer.append(&args);
+
+    outer.append(&caption("Environment variables"));
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let rows: EnvRows = Rc::default();
+    for (name, value) in &app.launch.env {
+        add_env_row(&list, &rows, name, value);
+    }
+    outer.append(&list);
+    let add = gtk::Button::with_label("Add Variable");
+    add.add_css_class("flat");
+    add.set_halign(gtk::Align::Start);
+    {
+        let list = list.clone();
+        let rows = rows.clone();
+        add.connect_clicked(move |_| add_env_row(&list, &rows, "", ""));
+    }
+    outer.append(&add);
+
+    let error = gtk::Label::new(None);
+    error.set_xalign(0.0);
+    error.set_wrap(true);
+    error.set_selectable(true);
+    error.add_css_class("error");
+    error.set_visible(false);
+    outer.append(&error);
+
+    let (btn_box, cancel_btn) = cancel_button_row(4);
+    let save = gtk::Button::with_label("Save");
+    save.add_css_class("suggested-action");
+    btn_box.append(&save);
+    outer.append(&btn_box);
+
+    let dlg_for_cancel = dlg.clone();
+    cancel_btn.connect_clicked(move |_| dlg_for_cancel.close());
+
+    let state = Rc::downgrade(state);
+    let app = app.clone();
+    let dlg_for_save = dlg.clone();
+    save.connect_clicked(move |button| {
+        let Some(state) = state.upgrade() else { return };
+        let options = match typed_options(&args, &rows).validated() {
+            Ok(options) => options,
+            Err(message) => {
+                error.set_text(&message);
+                error.set_visible(true);
+                return;
+            }
+        };
+        error.set_visible(false);
+        button.set_sensitive(false);
+        let id = app.desktop_path.clone();
+        let app = app.clone();
+        let button = button.clone();
+        let error = error.clone();
+        let dlg = dlg_for_save.clone();
+        let state = Rc::downgrade(&state);
+        run_async(
+            move || set_launch_options(&app, &options),
+            move |result| {
+                button.set_sensitive(true);
+                match result.and_then(|r| r) {
+                    Ok(_) => {
+                        if let Some(state) = state.upgrade() {
+                            state.clear_error();
+                            state.checks.borrow_mut().forget(&id);
+                            state.store.reload();
+                        }
+                        dlg.close();
+                    }
+                    Err(message) => {
+                        error.set_text(&message);
+                        error.set_visible(true);
+                    }
+                }
+            },
+        );
+    });
+
+    dlg.present();
 }
 
 fn connect_check(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
@@ -1031,6 +1217,7 @@ mod tests {
                 update_source: source.into(),
                 version: version.into(),
                 revision: String::new(),
+                launch: Default::default(),
                 identity: Default::default(),
             };
             let store = AppImageStore::new();

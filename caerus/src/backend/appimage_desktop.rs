@@ -1,6 +1,8 @@
 //! Minimal freedesktop `.desktop` key=value parsing and writing, scoped to
 //! exactly the keys this feature needs.
 
+use crate::backend::appimage_launch::{encode_args, encode_env, LaunchOptions, ARGS_KEY, ENV_KEY};
+
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct DesktopEntry {
     pub name: Option<String>,
@@ -72,6 +74,7 @@ pub struct DesktopEntryFields<'a> {
     pub update_source: &'a str,
     pub version: &'a str,
     pub revision: &'a str,
+    pub launch: &'a LaunchOptions,
 }
 
 /// Always writes `Type=Application`, `Terminal=false`, the present input
@@ -96,6 +99,14 @@ pub fn write_desktop_entry(fields: &DesktopEntryFields) -> String {
     out.push_str(&format!("X-Caerus-UpdateSource={}\n", fields.update_source));
     out.push_str(&format!("X-Caerus-Version={}\n", fields.version));
     out.push_str(&format!("X-Caerus-AssetRevision={}\n", fields.revision));
+    // Unlike the keys above, launch options are written only when set, so
+    // entries without any look the way older versions wrote them.
+    if !fields.launch.args.trim().is_empty() {
+        out.push_str(&format!("{ARGS_KEY}={}\n", encode_args(fields.launch)));
+    }
+    if !fields.launch.env.is_empty() {
+        out.push_str(&format!("{ENV_KEY}={}\n", encode_env(fields.launch)));
+    }
     out
 }
 
@@ -137,6 +148,7 @@ mod tests {
             update_source: "",
             version: "",
             revision: "",
+            launch: &LaunchOptions::default(),
         });
         assert!(out.contains("X-Caerus-AppImagePath=/home/u/Applications/MyApp.AppImage\n"));
         assert!(out.contains("X-Caerus-UpdateSource=\n"));

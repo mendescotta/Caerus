@@ -60,6 +60,8 @@ pub mod appimage_desktop;
 #[cfg(feature = "appimage")]
 pub mod appimage_elf;
 #[cfg(feature = "appimage")]
+pub mod appimage_launch;
+#[cfg(feature = "appimage")]
 pub mod appimage_update;
 #[cfg(feature = "appimage")]
 pub mod appimage_update_source;
