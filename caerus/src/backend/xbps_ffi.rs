@@ -5,7 +5,7 @@
 //! Invariants the `unsafe` blocks below rely on:
 //! - A `xbps_handle` is used by one thread at a time: the worker owns its
 //!   handle, and `preview_transaction` makes and ends its own.
-//! - Handles start from `new_xbps_handle` (zeroed, `lock_fd = -1`), are
+//! - Handles start from `new_xbps_handle` (zeroed, `lock_fd = -1` when present), are
 //!   initialized with `xbps_init`, and ended with `xbps_end` exactly once.
 //! - Objects from `xbps_pkgdb_get_pkg`, `xbps_rpool_get_pkg`,
 //!   `xbps_pkgdb_get_pkg_revdeps` and `xbps_dictionary_get*` are borrowed
@@ -34,6 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::mpsc;
+use xbps_sys::read_only_handle as new_xbps_handle;
 
 pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     let ca = cstr(a);
@@ -41,18 +42,6 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     // SAFETY: both pointers are NUL-terminated strings that outlive the
     // call; xbps_cmpver only reads them.
     unsafe { xbps_sys::xbps_cmpver(ca.as_ptr(), cb.as_ptr()) }.cmp(&0)
-}
-
-// libxbps cleanup treats lock_fd >= 0 as an owned database lock descriptor.
-// A zeroed read-only handle otherwise closes stdin (or a watcher reusing fd 0).
-fn new_xbps_handle() -> xbps_sys::xbps_handle {
-    // SAFETY: xbps_handle is a bindgen C struct of integers, raw pointers,
-    // `Option<fn>` callbacks and char arrays, for all of which all-zero
-    // bytes are a valid value (null / None / empty); xbps_init fills in
-    // defaults for the zeroed fields.
-    let mut handle: xbps_sys::xbps_handle = unsafe { std::mem::zeroed() };
-    handle.lock_fd = -1;
-    handle
 }
 
 pub(super) fn worker_main(cmd_rx: mpsc::Receiver<Cmd>, result_tx: mpsc::Sender<LoadResult>) {

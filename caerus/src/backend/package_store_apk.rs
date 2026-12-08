@@ -1281,6 +1281,8 @@ fn plan_records(
         let mut args = vec!["query"];
         if installed {
             args.push("--installed");
+        } else {
+            args.extend(["--from", "repositories", "--all-matches"]);
         }
         args.extend(["--fields", fields, "--format", "json"]);
         args.extend(names);
@@ -1535,7 +1537,8 @@ mod tests {
                 Ok(if args.contains(&"--installed") {
                     r#"[{"name":"app","version":"1-r0","installed-size":10}]"#.into()
                 } else {
-                    r#"[{"name":"app","version":"2-r0","file-size":5},{"name":"dep","version":"1-r0"}]"#.into()
+                    assert!(args.starts_with(&["query", "--from", "repositories", "--all-matches"]));
+                    r#"[{"name":"app","version":"3-r0","file-size":9},{"name":"app","version":"2-r0","file-size":5},{"name":"dep","version":"1-r0"}]"#.into()
                 })
             },
             &["app", "dep", "gone"],
@@ -1543,8 +1546,12 @@ mod tests {
         .unwrap();
         assert_eq!(calls.len(), 2);
         assert!(calls.iter().all(|call| call.ends_with("json app dep gone")));
-        assert_eq!(available.len(), 2);
-        assert_eq!(available[0].file_size, 5);
+        assert_eq!(available.len(), 3);
+        let planned = available
+            .iter()
+            .find(|row| row.name == "app" && row.version == "2-r0")
+            .unwrap();
+        assert_eq!(planned.file_size, 5);
         assert_eq!(installed["app"].installed_size, 10);
         assert!(!installed.contains_key("dep"));
 

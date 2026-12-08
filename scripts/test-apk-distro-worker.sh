@@ -99,6 +99,15 @@ if [ "$GUI" = 1 ]; then
     step "GUI smoke test"
     export GSK_RENDERER=cairo NO_AT_BRIDGE=1
     shot="$out/$ID-$VERSION_ID.png"
+    cleanup_gui() {
+        for pid in "${gui_pid:-}" "${display_pid:-}"; do
+            [ -n "$pid" ] || continue
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        done
+    }
+    trap cleanup_gui EXIT
+    trap 'exit 1' HUP INT TERM
     if command -v Xvfb >/dev/null; then
         Xvfb -displayfd 3 -screen 0 1400x900x24 3>"$TMPDIR/display" >/dev/null 2>&1 &
         display_pid=$!
@@ -117,7 +126,6 @@ if [ "$GUI" = 1 ]; then
     else
         snap() { false; }
     fi
-    trap '[ -z "${display_pid:-}" ] || kill "$display_pid" 2>/dev/null || true' EXIT
     sleep 3
     if cargo test -q --locked -p caerus --no-default-features --features apk,flatpak,appimage -- --ignored --test-threads=1 >"$TMPDIR/t.log" 2>&1; then ok "GTK smoke test"; else bad "GTK smoke test"; fi
     grep -E "^test result|FAILED|panicked|confirmed by apk|needs .* by our graph" "$TMPDIR/t.log"
@@ -126,7 +134,8 @@ if [ "$GUI" = 1 ]; then
     sleep 25
     if kill -0 $gui_pid 2>/dev/null; then ok "GUI still running after 25s"; else bad "GUI exited early"; fi
     snap && ok "screenshot $shot" || bad screenshot
-    kill $gui_pid 2>/dev/null
+    cleanup_gui
+    gui_pid='' display_pid=''
     echo "--- gui log (tail)"; tail -15 "$TMPDIR/gui.log"
 fi
 printf "\nSUMMARY %s %s: %d failure(s)\n" "$ID" "$VERSION_ID" "$fails"

@@ -3,7 +3,9 @@
 //!
 //! Each integrated AppImage is a card in the style of Discover's app cards:
 //! its icon, name and version, a Launch button, and its update controls.
-use crate::backend::appimage::{set_launch_options, AppImageApp, AppImageAppObject, AppImageStore};
+use crate::backend::appimage::{
+    list_integrated, set_launch_options, AppImageApp, AppImageAppObject, AppImageStore,
+};
 use crate::backend::appimage_launch::LaunchOptions;
 use crate::backend::appimage_update::{
     check_update, prepare_update, PreparedUpdate, Release, UpdateCheck, UpdateProgress,
@@ -13,7 +15,7 @@ use crate::ui::dialog_util::{cancel_button_row, modal_window, run_async};
 use gio::prelude::*;
 use gtk::glib;
 use gtk::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -126,8 +128,7 @@ impl Checks {
 /// capture it strongly without a reference cycle.
 /// Integrates `path` off the GTK thread. Reading the image and copying the
 /// file (100+ MB across filesystems, say) would freeze the window for
-/// seconds. Only the plain-data result crosses back; `store.reload()` (a
-/// GObject list splice) stays on the main thread, same as Check/Apply.
+/// seconds. Only the plain-data result crosses back to GTK.
 fn add_appimage(
     button: &gtk::Button,
     state: &std::rc::Weak<State>,
@@ -145,7 +146,7 @@ fn add_appimage(
             match result.and_then(|r| r) {
                 Ok(_) => {
                     state.clear_error();
-                    state.store.reload();
+                    state.reload();
                 }
                 Err(e) => state.show_error(&e),
             }
@@ -153,9 +154,61 @@ fn add_appimage(
     );
 }
 
+fn check_before_add(button: gtk::Button, state: std::rc::Weak<State>, path: PathBuf) {
+    button.set_sensitive(false);
+    run_async(
+        move || {
+            let needs_runtime = crate::backend::appimage::extraction_runs_the_appimage(&path);
+            (path, needs_runtime)
+        },
+        move |result| {
+            let (path, needs_runtime) = match result {
+                Ok(result) => result,
+                Err(message) => {
+                    if let Some(state) = state.upgrade() {
+                        state.show_error(&message);
+                    }
+                    button.set_sensitive(true);
+                    return;
+                }
+            };
+            if !needs_runtime {
+                add_appimage(&button, &state, path, false);
+                return;
+            }
+            let Some(parent) = button.root().and_downcast::<gtk::Window>() else {
+                button.set_sensitive(true);
+                return;
+            };
+            // Running the extraction runtime requires explicit consent.
+            let ask = gtk::AlertDialog::builder()
+                .modal(true)
+                .message("Run this AppImage to add it?")
+                .detail(format!(
+                    "Caerus has to start {} to read its menu entry and icon. \
+                     The program runs with your permissions and can reach your \
+                     files and the network. Only continue if you trust where it came from.",
+                    path.display()
+                ))
+                .buttons(["Cancel", "Run and Add"])
+                .cancel_button(0)
+                .default_button(0)
+                .build();
+            ask.choose(Some(&parent), gio::Cancellable::NONE, move |choice| {
+                if choice.ok() == Some(1) {
+                    add_appimage(&button, &state, path, true);
+                } else {
+                    button.set_sensitive(true);
+                }
+            });
+        },
+    );
+}
+
 struct State {
     store: AppImageStore,
-    error_label: gtk::Label,
+    status_label: gtk::Label,
+    reload_request: Cell<u64>,
     busy: BusyIds,
     /// Update checks, kept here rather than on a card so a card rebuilt by
     /// a reload still shows them.
@@ -166,13 +219,41 @@ struct State {
 }
 
 impl State {
+    fn reload(self: &Rc<Self>) {
+        let request = self.reload_request.get() + 1;
+        self.reload_request.set(request);
+        let state = Rc::downgrade(self);
+        run_async(list_integrated, move |result| {
+            let Some(state) = state.upgrade() else { return };
+            if state.reload_request.get() != request {
+                return;
+            }
+            match result {
+                Ok(apps) => {
+                    state.cards.borrow_mut().clear();
+                    state.store.replace_list(apps);
+                }
+                Err(message) => state.show_error(&message),
+            }
+        });
+    }
+
+    fn show_status(&self, message: &str, error: bool) {
+        if error {
+            self.status_label.add_css_class("error");
+        } else {
+            self.status_label.remove_css_class("error");
+        }
+        self.status_label.set_text(message);
+        self.status_label.set_visible(true);
+    }
+
     fn show_error(&self, message: &str) {
-        self.error_label.set_text(message);
-        self.error_label.set_visible(true);
+        self.show_status(message, true);
     }
 
     fn clear_error(&self) {
-        self.error_label.set_visible(false);
+        self.status_label.set_visible(false);
     }
 
     /// The live card showing exactly this install, if any.
@@ -238,7 +319,7 @@ fn is_github(app: &AppImageApp) -> bool {
 /// The icon the AppImage shipped, loaded straight from the file Caerus
 /// installed (not by theme lookup, which can lag behind a new install).
 fn app_icon(app: &AppImageApp, size: i32) -> gtk::Image {
-    let image = match app.icon_path.as_ref().filter(|path| path.is_file()) {
+    let image = match &app.icon_path {
         Some(path) => gtk::Image::from_gicon(&gio::FileIcon::new(&gio::File::for_path(path))),
         None => gtk::Image::from_icon_name("application-x-executable"),
     };
@@ -493,7 +574,7 @@ fn card(state: &Rc<State>, app: AppImageApp) -> gtk::Widget {
     let id = app.desktop_path.clone();
     // A launcher left behind by a partial removal (or an AppImage deleted
     // by hand) can't run or update; Remove finishes cleaning it up.
-    if !app.appimage_path.exists() {
+    if !app.has_binary() {
         parts.launch.set_visible(false);
         parts.check.set_visible(false);
         options.set_visible(false);
@@ -503,7 +584,7 @@ fn card(state: &Rc<State>, app: AppImageApp) -> gtk::Widget {
         .cards
         .borrow_mut()
         .insert(id.clone(), (app.clone(), parts.downgrade()));
-    if app.appimage_path.exists() {
+    if app.has_binary() {
         state.render_check(&app);
     }
     match state.busy.get(&id) {
@@ -522,19 +603,37 @@ fn card(state: &Rc<State>, app: AppImageApp) -> gtk::Widget {
 
 fn connect_launch(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
     let state = Rc::downgrade(state);
-    let desktop_path = app.desktop_path.clone();
-    let name = app.name.clone();
+    let app = app.clone();
     parts.launch.connect_clicked(move |button| {
-        let Some(state) = state.upgrade() else { return };
-        let Some(info) = gio::DesktopAppInfo::from_filename(&desktop_path) else {
-            state.show_error(&format!("{name}'s launcher could not be read"));
-            return;
-        };
-        let context = button.display().app_launch_context();
-        match info.launch(&[], Some(&context)) {
-            Ok(()) => state.clear_error(),
-            Err(e) => state.show_error(&format!("could not launch {name}: {e}")),
-        }
+        let state = state.clone();
+        let app = app.clone();
+        let to_read = app.clone();
+        let display = button.display();
+        run_async(
+            move || to_read.launch_entry(),
+            move |result| {
+                let Some(state) = state.upgrade() else { return };
+                if matches!(state.busy.get(&app.desktop_path), Some(Busy::Removing))
+                    || state.card_for(&app).is_none()
+                {
+                    return;
+                }
+                let result = result.and_then(|entry| entry).and_then(|entry| {
+                    let key_file = glib::KeyFile::new();
+                    key_file
+                        .load_from_data(&entry, glib::KeyFileFlags::NONE)
+                        .map_err(|e| e.to_string())?;
+                    let info = gio::DesktopAppInfo::from_keyfile(&key_file)
+                        .ok_or_else(|| "invalid desktop entry".to_string())?;
+                    let context = display.app_launch_context();
+                    info.launch(&[], Some(&context)).map_err(|e| e.to_string())
+                });
+                match result {
+                    Ok(()) => state.clear_error(),
+                    Err(e) => state.show_error(&format!("could not launch {}: {e}", app.name)),
+                }
+            },
+        );
     });
 }
 
@@ -702,7 +801,7 @@ fn launch_options_dialog(parent: Option<&gtk::Window>, state: &Rc<State>, app: &
                         if let Some(state) = state.upgrade() {
                             state.clear_error();
                             state.checks.borrow_mut().forget(&id);
-                            state.store.reload();
+                            state.reload();
                         }
                         dlg.close();
                     }
@@ -745,17 +844,17 @@ fn connect_check(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
     });
 }
 
-fn finish_update(state: &State, id: &Path, result: Result<Option<AppImageApp>, String>) {
+fn finish_update(state: &Rc<State>, id: &Path, result: Result<Option<AppImageApp>, String>) {
     state.busy.release(id);
     match result {
-        Ok(Some(_)) => {
+        Ok(Some(app)) => {
             state.checks.borrow_mut().forget(id);
-            state.clear_error();
+            state.show_status(&format!("Updated {}", app.name), false);
         }
         Ok(None) => {}
         Err(message) => state.show_error(&message),
     }
-    state.store.reload();
+    state.reload();
 }
 
 fn connect_update(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
@@ -889,7 +988,7 @@ fn connect_remove(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
                         Ok(()) => state.clear_error(),
                         Err(message) => state.show_error(&message),
                     }
-                    state.store.reload();
+                    state.reload();
                 },
             );
         });
@@ -946,6 +1045,12 @@ pub struct AppImagePage {
 
 impl AppImagePage {
     pub fn new(store: AppImageStore) -> Self {
+        let page = Self::build(store);
+        page.inner.state.reload();
+        page
+    }
+
+    fn build(store: AppImageStore) -> Self {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 8);
         widget.set_margin_start(12);
         widget.set_margin_end(12);
@@ -956,16 +1061,16 @@ impl AppImagePage {
         let add_button = gtk::Button::with_label("Add AppImage…");
         add_button.add_css_class("suggested-action");
         toolbar.append(&add_button);
-        let error_label = gtk::Label::new(None);
-        error_label.add_css_class("error");
-        error_label.set_visible(false);
-        error_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        toolbar.append(&error_label);
+        let status_label = gtk::Label::new(None);
+        status_label.set_visible(false);
+        status_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        toolbar.append(&status_label);
         widget.append(&toolbar);
 
         let state = Rc::new(State {
             store: store.clone(),
-            error_label,
+            status_label,
+            reload_request: Cell::new(0),
             busy: BusyIds::default(),
             checks: RefCell::default(),
             cards: RefCell::default(),
@@ -990,36 +1095,7 @@ impl AppImagePage {
                 dialog.open(parent.as_ref(), gio::Cancellable::NONE, move |result| {
                     let Ok(file) = result else { return };
                     let Some(path) = file.path() else { return };
-                    // Reading an AppImage's menu entry means running its own
-                    // code with this user's permissions, so ask first.
-                    if !crate::backend::appimage::extraction_runs_the_appimage(&path) {
-                        // Read straight from the image: nothing is executed.
-                        add_appimage(&button, &state, path, false);
-                        return;
-                    }
-                    let ask = gtk::AlertDialog::builder()
-                        .modal(true)
-                        .message("Run this AppImage to add it?")
-                        .detail(format!(
-                            "Caerus has to start {} to read its menu entry and icon. \
-                             The program runs with your permissions and can reach your \
-                             files and the network. Only continue if you trust where \
-                             it came from.",
-                            path.display()
-                        ))
-                        .buttons(["Cancel", "Run and Add"])
-                        .cancel_button(0)
-                        .default_button(0)
-                        .build();
-                    let parent = button.root().and_downcast::<gtk::Window>();
-                    let state = state.clone();
-                    let button = button.clone();
-                    ask.choose(parent.as_ref(), gio::Cancellable::NONE, move |choice| {
-                        if choice.ok() != Some(1) {
-                            return;
-                        }
-                        add_appimage(&button, &state, path, true);
-                    });
+                    check_before_add(button, state, path);
                 });
             });
         }
@@ -1100,7 +1176,7 @@ mod tests {
                 ..Default::default()
             }));
             let weak = list.downgrade();
-            let page = AppImagePage::new(store);
+            let page = AppImagePage::build(store);
             let window = gtk::Window::new();
             window.set_default_size(600, 300);
             window.set_child(Some(page.widget()));
@@ -1218,12 +1294,12 @@ mod tests {
                 version: version.into(),
                 revision: String::new(),
                 launch: Default::default(),
-                identity: Default::default(),
+                identity: crate::backend::appimage::InstallIdentity::for_fixture(&me),
             };
             let store = AppImageStore::new();
             let list = store.list();
             list.remove_all();
-            let page = AppImagePage::new(store);
+            let page = AppImagePage::build(store);
             let state = page.inner.state.clone();
             let release = Release {
                 tag: "v2.1.0".into(),
@@ -1248,6 +1324,7 @@ mod tests {
                 fixture("Plain Tool", "", "", false),
                 AppImageApp {
                     appimage_path: "/nonexistent/Gone.AppImage".into(),
+                    identity: Default::default(),
                     ..fixture("Gone App", "1.0", "", false)
                 },
             ];

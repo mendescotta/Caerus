@@ -814,13 +814,9 @@ done
     )
     .unwrap();
     std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let path = std::env::var_os("PATH");
     let data = std::env::var_os("XDG_DATA_HOME");
-    let override_path = std::env::var_os("CAERUS_HELPER_PATH");
-    std::env::set_var("PATH", &root);
-    std::env::set_var("CAERUS_HELPER_PATH", &helper);
     std::env::set_var("XDG_DATA_HOME", root.join("data"));
-    let transaction = Transaction::new();
+    let transaction = Transaction::with_fixture(launcher, helper);
     let session: Rc<dyn Session> = Rc::new(transaction.clone());
     let finished = Rc::new(Cell::new(None));
     let result = finished.clone();
@@ -858,16 +854,10 @@ done
             }
         }
     }
-    for (key, value) in [
-        ("PATH", path),
-        ("XDG_DATA_HOME", data),
-        ("CAERUS_HELPER_PATH", override_path),
-    ] {
-        if let Some(value) = value {
-            std::env::set_var(key, value);
-        } else {
-            std::env::remove_var(key);
-        }
+    if let Some(data) = data {
+        std::env::set_var("XDG_DATA_HOME", data);
+    } else {
+        std::env::remove_var("XDG_DATA_HOME");
     }
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(finished.get(), Some(false));

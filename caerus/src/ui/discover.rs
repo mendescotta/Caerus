@@ -924,13 +924,7 @@ fn fill_app_page(inner: &Rc<Inner>, package: &str) {
     page.note.set_visible(pkg.mark != PkgMark::None);
 
     clear_flow(&page.tiles);
-    let version = match (&pkg.version_installed, &pkg.version_available) {
-        (Some(installed), Some(available)) if installed != available => {
-            format!("{installed} → {available}")
-        }
-        (Some(version), _) | (None, Some(version)) => version.clone(),
-        (None, None) => "—".into(),
-    };
+    let version = version_label(&pkg);
     let (category_icon, _) = category_style(app.category);
     let mut tiles = vec![
         tile("software-update-available-symbolic", &version, "Version"),
@@ -1067,9 +1061,41 @@ fn primary_action(inner: &Rc<Inner>, button: &gtk::Button) {
     }
 }
 
+fn version_label(pkg: &Package) -> String {
+    let mut version = match (&pkg.version_installed, &pkg.version_available) {
+        (Some(installed), Some(available)) if installed != available => {
+            format!("{installed} → {available}")
+        }
+        (Some(version), _) | (None, Some(version)) => version.clone(),
+        (None, None) => "—".into(),
+    };
+    if pkg.candidate_stale && pkg.version_available.is_some() {
+        version.push_str(" · Cached candidate");
+    }
+    version
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_label_identifies_cached_candidates() {
+        let mut pkg = Package {
+            version_installed: Some("1".into()),
+            version_available: Some("2".into()),
+            candidate_stale: true,
+            ..Package::default()
+        };
+        assert_eq!(version_label(&pkg), "1 → 2 · Cached candidate");
+        pkg.version_installed = None;
+        assert_eq!(version_label(&pkg), "2 · Cached candidate");
+        pkg.candidate_stale = false;
+        assert_eq!(version_label(&pkg), "2");
+        pkg.candidate_stale = true;
+        pkg.version_available = None;
+        assert_eq!(version_label(&pkg), "—");
+    }
 
     #[test]
     fn essential_apps_allow_updates_and_cancellation_but_not_removal() {

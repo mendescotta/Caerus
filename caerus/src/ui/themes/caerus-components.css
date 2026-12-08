@@ -367,7 +367,7 @@ window.caerus-themed,
   color: @caerus_dim;
 }
 .caerus-themed .phase-chip.active { background: alpha(@caerus_accent, 0.22); color: @caerus_accent_text; }
-.caerus-themed .phase-chip.done { background: alpha(@success_color, 0.18); color: @success_color; }
+.caerus-themed .phase-chip.done { background: alpha(@success_color, 0.18); color: @caerus_text; }
 .caerus-themed .phase-chip.err { background: alpha(@error_color, 0.18); color: @error_color; }
 .caerus-themed .urow:not(:last-child) { border-bottom: 1px solid alpha(@caerus_text, 0.07); }
 .caerus-themed .pkg-status.done { color: @success_color; }

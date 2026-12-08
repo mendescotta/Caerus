@@ -190,6 +190,7 @@ mod imp {
     const INTERFACE_SCHEME: &str = "gtk-interface-color-scheme";
     const PREFER_DARK: &str = "gtk-application-prefer-dark-theme";
     const THEME_NAME: &str = "gtk-theme-name";
+    const PROVIDER_SCHEME: &str = "prefers-color-scheme";
 
     const DARK_PALETTE: &str = include_str!("themes/caerus-dark.css");
     const LIGHT_PALETTE: &str = include_str!("themes/caerus-light.css");
@@ -200,15 +201,14 @@ mod imp {
     #[derive(Clone, Copy)]
     struct Base {
         resource: &'static str,
-        /// Separate dark sheet for GTK before 4.16, which has no
-        /// `prefers-color-scheme` media block in its base stylesheet.
-        dark_resource: Option<&'static str>,
-        media_driven: bool,
+        /// Separate dark sheet for GTK without configurable CSS media queries.
+        dark_resource: &'static str,
         pin: &'static str,
     }
 
     /// GTK 4.23 renamed the embedded Adwaita base to "Default".
     const DEFAULT_BASE: &str = "/org/gtk/libgtk/theme/Default/gtk.css";
+    const DEFAULT_BASE_DARK: &str = "/org/gtk/libgtk/theme/Default/gtk-dark.css";
     const ADWAITA_BASE: &str = "/org/gtk/libgtk/theme/Adwaita/gtk.css";
     const ADWAITA_BASE_DARK: &str = "/org/gtk/libgtk/theme/Adwaita/gtk-dark.css";
     /// Blank placeholder theme GTK embeds; pinning it empties GTK's own
@@ -387,6 +387,18 @@ mod imp {
         if has_interface_scheme(&settings) {
             assert_eq!(read_interface_scheme(&settings), Some(2));
         }
+        STATE.with(|state| {
+            let state = state.borrow();
+            if let Some(provider) = &state.base_provider {
+                if provider.find_property(PROVIDER_SCHEME).is_some() {
+                    let value = provider.property_value(PROVIDER_SCHEME);
+                    assert_eq!(
+                        glib::EnumValue::from_value(&value).map(|(_, value)| value.nick()),
+                        Some("dark")
+                    );
+                }
+            }
+        });
 
         // A forced scheme without the built-in theme leaves the desktop theme alone.
         apply(ColorScheme::Light, BuiltinTheme::System, true);
@@ -608,24 +620,14 @@ mod imp {
     /// Read the portal's color scheme and watch it for changes. A missing
     /// portal is not an error: the later sources in `resolve::system` answer.
     fn start_portal() {
-        let Ok(connection) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)
-        else {
-            return;
-        };
-        let initial = connection
-            .call_sync(
-                Some("org.freedesktop.portal.Desktop"),
-                "/org/freedesktop/portal/desktop",
-                "org.freedesktop.portal.Settings",
-                "Read",
-                Some(&("org.freedesktop.appearance", "color-scheme").to_variant()),
-                None,
-                gio::DBusCallFlags::NONE,
-                -1,
-                gio::Cancellable::NONE,
-            )
-            .ok()
-            .and_then(|reply| unwrap_variant(reply.child_value(0)).get::<u32>());
+        gio::bus_get(gio::BusType::Session, gio::Cancellable::NONE, |result| {
+            if let Ok(connection) = result {
+                watch_portal(connection);
+            }
+        });
+    }
+
+    fn watch_portal(connection: gio::DBusConnection) {
         connection.signal_subscribe(
             Some("org.freedesktop.portal.Desktop"),
             Some("org.freedesktop.portal.Settings"),
@@ -655,10 +657,36 @@ mod imp {
                 }
             },
         );
+        connection.call(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Settings",
+            "Read",
+            Some(&("org.freedesktop.appearance", "color-scheme").to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            5000,
+            gio::Cancellable::NONE,
+            |result| {
+                let initial = result
+                    .ok()
+                    .and_then(|reply| reply.try_child_value(0))
+                    .and_then(|value| unwrap_variant(value).get::<u32>());
+                if let Some(initial) = initial {
+                    // A SettingChanged signal may have delivered a newer scheme.
+                    STATE.with(|s| {
+                        s.borrow_mut().portal.get_or_insert(initial);
+                    });
+                    on_external_change();
+                }
+            },
+        );
         STATE.with(|s| {
             let mut st = s.borrow_mut();
-            st.portal = initial;
             st.portal_connection = Some(connection);
+            if st.accent_sources {
+                request_portal_accent(&st);
+            }
         });
     }
 
@@ -728,7 +756,8 @@ mod imp {
             |reply| {
                 let value = reply
                     .ok()
-                    .and_then(|r| portal_accent_value(&r.child_value(0)));
+                    .and_then(|r| r.try_child_value(0))
+                    .and_then(|value| portal_accent_value(&value));
                 let wanted = STATE.with(|s| {
                     let mut st = s.borrow_mut();
                     if st.accent_sources {
@@ -882,17 +911,13 @@ mod imp {
         st.base = if resource_exists(DEFAULT_BASE) {
             Some(Base {
                 resource: DEFAULT_BASE,
-                dark_resource: None,
-                media_driven: true,
+                dark_resource: DEFAULT_BASE_DARK,
                 pin: pin_for("Default"),
             })
         } else if resource_exists(ADWAITA_BASE) {
-            let media_driven = gtk::major_version() > 4
-                || (gtk::major_version() == 4 && gtk::minor_version() >= 16);
             Some(Base {
                 resource: ADWAITA_BASE,
-                dark_resource: Some(ADWAITA_BASE_DARK),
-                media_driven,
+                dark_resource: ADWAITA_BASE_DARK,
                 pin: pin_for("Adwaita"),
             })
         } else {
@@ -904,6 +929,15 @@ mod imp {
                  layered over the desktop theme instead of replacing it"
             );
         }
+    }
+
+    fn provider_scheme(provider: &gtk::CssProvider, dark: bool) -> Option<glib::Value> {
+        let property = provider.find_property(PROVIDER_SCHEME)?;
+        glib::EnumClass::with_type(property.value_type())?.to_value_by_nick(if dark {
+            "dark"
+        } else {
+            "light"
+        })
     }
 
     fn theme_sheet(dark: bool) -> String {
@@ -927,13 +961,21 @@ mod imp {
                     Some(p) => (p, false),
                     None => (gtk::CssProvider::new(), true),
                 };
-                let wanted_dark = !base.media_driven && dark;
-                if st.base_loaded_dark != Some(wanted_dark) {
-                    match (wanted_dark, base.dark_resource) {
-                        (true, Some(path)) => provider.load_from_resource(path),
-                        _ => provider.load_from_resource(base.resource),
+                if st.base_loaded_dark != Some(dark) {
+                    if let Some(scheme) = provider_scheme(&provider, dark) {
+                        provider.set_property_from_value(PROVIDER_SCHEME, &scheme);
+                        if fresh {
+                            provider.load_from_resource(base.resource);
+                        }
+                    } else {
+                        let path = if dark && resource_exists(base.dark_resource) {
+                            base.dark_resource
+                        } else {
+                            base.resource
+                        };
+                        provider.load_from_resource(path);
                     }
-                    st.base_loaded_dark = Some(wanted_dark);
+                    st.base_loaded_dark = Some(dark);
                 }
                 if fresh {
                     gtk::style_context_add_provider_for_display(
