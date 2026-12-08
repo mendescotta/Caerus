@@ -459,7 +459,10 @@ mod tests {
             crate::ui::detail_pane::smoke_test_metadata_replies();
             crate::ui::window::smoke_test_compact_layout();
             #[cfg(feature = "xbps")]
-            crate::ui::window::smoke_test_partial_inventory();
+            {
+                crate::ui::window::smoke_test_partial_inventory();
+                crate::ui::window::smoke_test_pending_review();
+            }
             crate::ui::apply_confirm::smoke_test_incomplete_previews();
             crate::ui::apply_dialog::smoke_test_transaction_history();
         });
