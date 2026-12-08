@@ -476,6 +476,7 @@ fn run_inner(
         })
     };
     let active = Rc::new(RefCell::new(HashSet::<String>::new()));
+    let restarts: Rc<RefCell<Vec<progress::Restart>>> = Rc::default();
     let apply_event: Rc<dyn Fn(Event)> = {
         let rows = rows.clone();
         let active = active.clone();
@@ -484,6 +485,7 @@ fn run_inner(
         let refresh_overall = refresh_overall.clone();
         let phase_index = phase_index.clone();
         let plan = plan.clone();
+        let restarts = restarts.clone();
         Rc::new(move |event| {
             debug_assert!(Event::parse(&event.encode()).is_some());
             match event {
@@ -534,6 +536,7 @@ fn run_inner(
                     phase.set_text(&stage);
                     phase_index.set(stage_phase.max(phase_index.get()));
                 }
+                Event::Restart(item) => restarts.borrow_mut().push(item),
                 Event::Finished(success) => {
                     for name in active.borrow().iter() {
                         if let Some(row) = rows.borrow_mut().get_mut(name) {
@@ -664,6 +667,14 @@ fn run_inner(
             };
             status.set_text(message);
             status.update_property(&[gtk::accessible::Property::Description(message)]);
+            // A restart notice keeps the dialog open: closing it would lose it.
+            let mut has_restart_notice = false;
+            if success {
+                if let Some(notice) = crate::ui::restart_card::build(&restarts.borrow()) {
+                    outer.insert_child_after(&notice, Some(&card));
+                    has_restart_notice = true;
+                }
+            }
             close.set_sensitive(true);
             close.grab_focus();
             if !success {
@@ -695,7 +706,7 @@ fn run_inner(
             } else {
                 done_cb(success);
             }
-            if success && AUTO_CLOSE_ON_SUCCESS.get() {
+            if success && AUTO_CLOSE_ON_SUCCESS.get() && !has_restart_notice {
                 close.emit_clicked();
             }
         }),

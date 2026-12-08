@@ -23,6 +23,10 @@ Discover groups applications available from your enabled repositories:
 - Dependency-aware previews before anything is applied; mixed changes are
   reviewed and applied one step at a time
 - Per-package progress, copyable logs and detailed history
+- After a successful install, upgrade or removal, a report-only note lists the
+  runit services, programs and session processes still using replaced libraries
+  and whether a reboot is advisable after a kernel update (nothing is restarted
+  automatically)
 - Discover combines a curated catalog with conservative classification of repository
   packages; ambiguous applications appear in Uncategorized (can be hidden)
 - Adaptive layout: sidebar, package table and inspector on desktop; bottom
