@@ -1,3 +1,9 @@
+#[cfg(feature = "apk")]
+pub mod apk_key;
+#[cfg(feature = "apk")]
+#[allow(dead_code)] // the helper-side writing helpers are not used here
+#[path = "../../../shared/apk_repo.rs"]
+pub mod apk_repo_line;
 pub mod custom_filters;
 pub mod db_watch;
 pub mod history;

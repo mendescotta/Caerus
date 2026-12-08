@@ -105,8 +105,9 @@ fn on_disk(env: &Environment, absolute: &str) -> PathBuf {
     env.root.join(absolute.trim_start_matches('/'))
 }
 
-/// Refuses a directory that is not a plain, root-owned, unshared directory.
-fn check_directory(env: &Environment, path: &Path) -> Result<(), String> {
+/// Refuses a directory that is not a plain directory owned by `owner`
+/// and writable only by its owner.
+pub(crate) fn check_plain_directory(path: &Path, owner: u32) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if meta.file_type().is_symlink() {
         return Err(format!("{} is a symbolic link", path.display()));
@@ -114,7 +115,7 @@ fn check_directory(env: &Environment, path: &Path) -> Result<(), String> {
     if !meta.is_dir() {
         return Err(format!("{} is not a directory", path.display()));
     }
-    if meta.uid() != env.dir_uid {
+    if meta.uid() != owner {
         return Err(format!("{} is not owned by root", path.display()));
     }
     if meta.mode() & 0o022 != 0 {
@@ -123,16 +124,23 @@ fn check_directory(env: &Environment, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Applies [`check_plain_directory`] to every component of the absolute
+/// directory `dir`, from just below `root`, so no unprivileged user can
+/// redirect or swap any step of the path.
+pub(crate) fn check_directory_chain(root: &Path, owner: u32, dir: &str) -> Result<(), String> {
+    let mut current = root.to_path_buf();
+    for component in dir.split('/').filter(|c| !c.is_empty()) {
+        current.push(component);
+        check_plain_directory(&current, owner)?;
+    }
+    Ok(())
+}
+
 fn check_directories(env: &Environment, absolute: &str) -> Result<(), String> {
     let (dir, _) = absolute
         .rsplit_once('/')
         .ok_or_else(|| "path must be absolute".to_string())?;
-    let mut current = env.root.clone();
-    for component in dir.split('/').filter(|c| !c.is_empty()) {
-        current.push(component);
-        check_directory(env, &current)?;
-    }
-    Ok(())
+    check_directory_chain(&env.root, env.dir_uid, dir)
 }
 
 fn regular_file_meta(path: &Path) -> Result<Option<Metadata>, String> {

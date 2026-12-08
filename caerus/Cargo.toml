@@ -41,7 +41,7 @@ flatpak = ["dep:quick-xml"]
 # GitHub updates are checked against the asset's SHA-256 digest when supplied.
 appimage = ["dep:serde_json", "dep:sha2"]
 xbps = ["dep:xbps-sys"]
-apk = ["dep:serde_json", "dep:serde"]
+apk = ["dep:serde_json", "dep:serde", "dep:sha2"]
 adwaita = ["dep:adw"]
 
 [[bin]]

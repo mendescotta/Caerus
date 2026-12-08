@@ -86,6 +86,21 @@ fn parse(line: &str) -> Option<HistoryEntry> {
     }
 }
 
+/// The command as shown in history: without the reviewed-plan suffix (protocol
+/// detail) and without key content (`APK_ADDKEY`/`APK_ADDREPO` keep their
+/// leading words, up to the key file name).
+fn history_command(command: &str) -> String {
+    let command = command
+        .split_once(" @EXPECT ")
+        .map_or(command, |(command, _)| command);
+    let keep = match command.split(' ').next() {
+        Some("APK_ADDKEY") => 2,
+        Some("APK_ADDREPO") => 4,
+        _ => usize::MAX,
+    };
+    command.split(' ').take(keep).collect::<Vec<_>>().join(" ")
+}
+
 pub fn record(commands: &[String], success: bool) {
     record_detailed(commands, success, "", "");
 }
@@ -113,9 +128,7 @@ pub fn record_detailed(commands: &[String], success: bool, changes: &str, log: &
         encode(
             &commands
                 .iter()
-                .map(|c| c
-                    .split_once(" @EXPECT ")
-                    .map_or(c.as_str(), |(command, _)| command))
+                .map(|c| history_command(c))
                 .collect::<Vec<_>>()
                 .join(" | ")
         ),
@@ -149,6 +162,22 @@ pub fn load() -> Vec<HistoryEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_drops_key_content_and_plan_suffix() {
+        assert_eq!(history_command("APK_ADDKEY a.pub QUJD"), "APK_ADDKEY a.pub");
+        assert_eq!(
+            history_command("APK_ADDREPO v3 https://h/m a.pub QUJD"),
+            "APK_ADDREPO v3 https://h/m a.pub"
+        );
+        assert_eq!(
+            history_command("APK_ADDREPO v2 https://h/m"),
+            "APK_ADDREPO v2 https://h/m"
+        );
+        assert_eq!(history_command("APK_ADDKEY a.pub"), "APK_ADDKEY a.pub");
+        assert_eq!(history_command("INSTALL foo @EXPECT x"), "INSTALL foo");
+        assert_eq!(history_command("ADDREPO https://x"), "ADDREPO https://x");
+    }
 
     /// Scratch directory under the system temp dir, removed on drop.
     struct Scratch(PathBuf);
