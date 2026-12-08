@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 mod apk_guard;
+mod confnew;
+#[path = "../../shared/confnew.rs"]
+mod confnew_names;
 #[path = "../../shared/flatpak_args.rs"]
 mod flatpak_args;
 #[path = "../../shared/proc_ids.rs"]
@@ -831,6 +834,27 @@ fn handle_vkpurge(rest: &str) {
     }
 }
 
+fn handle_confnew(verb: &str, rest: &str) {
+    let flavor = if uses_apk() {
+        confnew_names::Flavor::Apk
+    } else {
+        confnew_names::Flavor::Xbps
+    };
+    let env = confnew::Environment::system();
+    let result = if verb == "CONFNEW_ACCEPT" {
+        confnew_names::parse_accept_args(rest)
+            .map_err(str::to_string)
+            .and_then(|(path, pending, base)| {
+                confnew::accept(&env, path, flavor, &pending, base.as_ref())
+            })
+    } else {
+        confnew_names::parse_discard_args(rest)
+            .map_err(str::to_string)
+            .and_then(|(path, pending)| confnew::discard(&env, path, flavor, &pending))
+    };
+    respond_result(result.map(|message| println!("LOG {message}")));
+}
+
 fn handle_alternative(rest: &str) {
     let parts: Vec<&str> = rest.split_whitespace().collect();
     if parts.len() != 2 {
@@ -914,6 +938,7 @@ fn handle_line(line: &str) {
     }
     match verb {
         "VKPURGE" => handle_vkpurge(rest),
+        "CONFNEW_ACCEPT" | "CONFNEW_DISCARD" => handle_confnew(verb, rest),
         "ALTERNATIVE" => handle_alternative(rest),
         "SYNC_TRUST" if uses_apk() => {
             reply("ERROR repository key pinning is not supported by the APK backend");
@@ -922,6 +947,18 @@ fn handle_line(line: &str) {
         _ if handle_flatpak(verb, rest) => {}
         _ if handle_repo(verb, rest) => {}
         _ => reply(&format!("ERROR unknown command: {line}")),
+    }
+}
+
+/// The command text of a received line. The line reader already removed the
+/// terminator; only the CONFNEW verbs keep any trailing whitespace, so a path
+/// ending in a tab or space is rejected (control-character and argument
+/// checks) instead of being silently rewritten.
+fn protocol_line(line: &str) -> &str {
+    if line.starts_with("CONFNEW_") {
+        line
+    } else {
+        line.trim_end()
     }
 }
 
@@ -938,7 +975,7 @@ fn main() {
     let stdin = io::stdin();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
-        let line = line.trim_end();
+        let line = protocol_line(&line);
 
         if line == "QUIT" {
             reply("OK");
@@ -1007,6 +1044,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn only_confnew_lines_keep_trailing_whitespace() {
+        assert_eq!(protocol_line("INSTALL foo \t"), "INSTALL foo");
+        assert_eq!(
+            protocol_line("CONFNEW_DISCARD /etc/a.new-1_1\t"),
+            "CONFNEW_DISCARD /etc/a.new-1_1\t"
+        );
+        assert!(has_control_char(protocol_line(
+            "CONFNEW_DISCARD /etc/a.new-1_1 1:2:3:4\t"
+        )));
+        assert!(confnew_names::parse_discard_args("/etc/a.new-1_1 1:2:3:4 ").is_err());
     }
 
     #[test]

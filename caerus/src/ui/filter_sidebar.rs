@@ -26,6 +26,7 @@ pub enum SidebarAction {
     Alternatives,
     History,
     ManageRepos,
+    ConfigFiles,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +127,12 @@ const TOOLS_ACTIONS: &[(&str, &str, &str, SidebarAction)] = &[
         "Browse past install, remove, and upgrade transactions",
         SidebarAction::History,
     ),
+    (
+        "applications-system-symbolic",
+        "Configuration Files\u{2026}",
+        "Review configuration files the package manager left next to ones you modified",
+        SidebarAction::ConfigFiles,
+    ),
 ];
 
 /// Why an action is unavailable on this backend, if it is.
@@ -137,7 +144,8 @@ fn unavailable_reason(action: SidebarAction) -> Option<&'static str> {
         SidebarAction::FullUpgrade
         | SidebarAction::FindOwner
         | SidebarAction::ManageRepos
-        | SidebarAction::History => None,
+        | SidebarAction::History
+        | SidebarAction::ConfigFiles => None,
         SidebarAction::Alternatives => Some("System alternatives are not provided by APK"),
         _ => Some("This maintenance action is specific to XBPS"),
     }

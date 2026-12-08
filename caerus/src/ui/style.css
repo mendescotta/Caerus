@@ -201,3 +201,9 @@ gridview.store-grid > child:focus-visible .app-card { outline: 2px solid @accent
   border: 1px solid @borders;
   box-shadow: 0 4px 16px alpha(black, 0.3); }
 .toast-card.toast-err { border-color: alpha(@error_color, 0.7); }
+/* Configuration Files dialog: unified diff lines (config_files_dialog.rs). */
+.diff-line { padding: 0 8px; }
+.diff-add  { background: alpha(@success_color, 0.2); }
+.diff-del  { background: alpha(@error_color, 0.2); }
+.diff-hunk { background: alpha(currentColor, 0.08); opacity: 0.8; }
+.diff-head { font-weight: bold; }
