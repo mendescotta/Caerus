@@ -19,6 +19,12 @@
 @define-color caerus_dim #a3b0a9;
 @define-color caerus_accent #7fd1a5;
 @define-color caerus_accent_fg #0f3524;
+/* Accent as text, and the suggested-action hover/active fills: the colours a
+ * desktop accent override recomputes (see ui/accent.rs). Hover is the accent
+ * 14% toward white, active 14% toward black. */
+@define-color caerus_accent_text #7fd1a5;
+@define-color caerus_accent_hover #91d7b2;
+@define-color caerus_accent_active #6db48e;
 @define-color caerus_sel_bg #2f6b4c;
 @define-color caerus_sel_fg #dff5ec;
 @define-color caerus_control #232d28;
@@ -50,7 +56,7 @@
 @define-color success_color #5fb488;
 @define-color warning_color #e5b567;
 @define-color error_color #f07178;
-@define-color accent_color @caerus_accent;
+@define-color accent_color @caerus_accent_text;
 @define-color accent_bg_color @caerus_accent;
 @define-color accent_fg_color @caerus_accent_fg;
 

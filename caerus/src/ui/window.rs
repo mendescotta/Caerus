@@ -66,6 +66,7 @@ struct WindowState {
     auto_close_on_success: std::cell::Cell<bool>,
     color_scheme: Cell<ColorScheme>,
     theme: Cell<BuiltinTheme>,
+    desktop_accent: Cell<bool>,
     flatpak_scope: Rc<Cell<crate::backend::flatpak_session::FlatpakScope>>,
     action_busy: Cell<bool>,
     /// A repository SYNC is in flight. Marks stay editable, but nothing may
@@ -87,6 +88,7 @@ struct WindowGeometry {
     discovery_visible: bool,
     color_scheme: ColorScheme,
     theme: BuiltinTheme,
+    desktop_accent: bool,
     flatpak_scope: crate::backend::flatpak_session::FlatpakScope,
 }
 
@@ -108,6 +110,7 @@ impl Default for WindowGeometry {
             discovery_visible: true,
             color_scheme: ColorScheme::System,
             theme: BuiltinTheme::System,
+            desktop_accent: true,
             flatpak_scope: crate::backend::flatpak_session::FlatpakScope::User,
         }
     }
@@ -168,6 +171,12 @@ impl WindowGeometry {
                 "theme" => {
                     if let Some(theme) = BuiltinTheme::parse(value) {
                         geometry.theme = theme;
+                    }
+                    continue;
+                }
+                "desktop_accent" => {
+                    if let Ok(b) = value.parse::<i32>() {
+                        geometry.desktop_accent = b != 0;
                     }
                     continue;
                 }
@@ -257,9 +266,10 @@ impl WindowGeometry {
             i32::from(self.stale_repos_visible)
         ));
         contents.push_str(&format!(
-            "color_scheme={}\ntheme={}\n",
+            "color_scheme={}\ntheme={}\ndesktop_accent={}\n",
             self.color_scheme.key(),
-            self.theme.key()
+            self.theme.key(),
+            i32::from(self.desktop_accent)
         ));
         contents.push_str(&format!("flatpak_scope={}\n", self.flatpak_scope.key()));
         contents
@@ -297,7 +307,11 @@ fn build_window_state(
     window.set_default_size(geometry.width, geometry.height);
 
     install_css(&window);
-    theme::apply(geometry.color_scheme, geometry.theme);
+    theme::apply(
+        geometry.color_scheme,
+        geometry.theme,
+        geometry.desktop_accent,
+    );
     theme::style_toplevel(&window);
     ensure_icon_theme_fallback(&window);
 
@@ -539,6 +553,7 @@ fn build_window_state(
         auto_close_on_success: std::cell::Cell::new(geometry.auto_close_on_success),
         color_scheme: Cell::new(geometry.color_scheme),
         theme: Cell::new(geometry.theme),
+        desktop_accent: Cell::new(geometry.desktop_accent),
         flatpak_scope,
         action_busy: Cell::new(false),
         syncing: Cell::new(false),
@@ -778,6 +793,14 @@ fn appearance_dropdown(
     dropdown_row(label, &dropdown)
 }
 
+fn apply_appearance(state: &WindowState) {
+    theme::apply(
+        state.color_scheme.get(),
+        state.theme.get(),
+        state.desktop_accent.get(),
+    );
+}
+
 fn dropdown_row(label: &str, dropdown: &gtk::DropDown) -> gtk::Box {
     dropdown.update_property(&[gtk::accessible::Property::Label(label)]);
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -1001,9 +1024,23 @@ fn populate_menu_popover(state: &Rc<WindowState>) {
             move |index| {
                 let Some(state) = weak.upgrade() else { return };
                 state.theme.set(BuiltinTheme::from_index(index));
-                theme::apply(state.color_scheme.get(), state.theme.get());
+                apply_appearance(&state);
             },
         ));
+        let (accent_row, sw_accent) = switch_row("Use desktop accent colour", None);
+        accent_row.set_tooltip_text(Some(
+            "With the Caerus theme, take the accent colour from the desktop (your GTK 4 \
+             colours or the system accent setting) instead of the built-in green. Colours \
+             that would be hard to read are adjusted or ignored.",
+        ));
+        sw_accent.set_active(state.desktop_accent.get());
+        let weak = Rc::downgrade(state);
+        sw_accent.connect_active_notify(move |sw| {
+            let Some(state) = weak.upgrade() else { return };
+            state.desktop_accent.set(sw.is_active());
+            apply_appearance(&state);
+        });
+        settings.append(&accent_row);
     }
     {
         let labels: Vec<&str> = ColorScheme::ALL.iter().map(|s| s.label()).collect();
@@ -1016,7 +1053,7 @@ fn populate_menu_popover(state: &Rc<WindowState>) {
             move |index| {
                 let Some(state) = weak.upgrade() else { return };
                 state.color_scheme.set(ColorScheme::from_index(index));
-                theme::apply(state.color_scheme.get(), state.theme.get());
+                apply_appearance(&state);
             },
         ));
     }
@@ -1647,6 +1684,7 @@ fn wire_up(state: &Rc<WindowState>) {
                 discovery_visible: state.workflows.discover_button.get_visible(),
                 color_scheme: state.color_scheme.get(),
                 theme: state.theme.get(),
+                desktop_accent: state.desktop_accent.get(),
                 flatpak_scope: state.flatpak_scope.get(),
             }
             .save();
@@ -3724,8 +3762,10 @@ mod tests {
         assert_eq!(old.color_scheme, ColorScheme::System);
         assert_eq!(old.theme, BuiltinTheme::System);
 
+        assert!(old.desktop_accent, "the accent option defaults on");
         let mut current = WindowGeometry::default();
-        current.apply_contents("color_scheme=dark\ntheme=caerus\nwidth=1000\n");
+        current.apply_contents("color_scheme=dark\ntheme=caerus\ndesktop_accent=0\nwidth=1000\n");
+        assert!(!current.desktop_accent);
         assert_eq!(current.color_scheme, ColorScheme::Dark);
         assert_eq!(current.theme, BuiltinTheme::Caerus);
         assert_eq!(current.width, 1000);
@@ -3739,6 +3779,7 @@ mod tests {
         round.apply_contents(&current.contents());
         assert_eq!(round.color_scheme, ColorScheme::Dark);
         assert_eq!(round.theme, BuiltinTheme::Caerus);
+        assert!(!round.desktop_accent);
         assert_eq!(round.width, 1000);
         assert!(current.contents().contains("color_scheme=dark\n"));
     }
