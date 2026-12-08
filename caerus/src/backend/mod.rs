@@ -72,3 +72,10 @@ pub mod appimage_launch;
 pub mod appimage_update;
 #[cfg(feature = "appimage")]
 pub mod appimage_update_source;
+
+#[cfg(feature = "firmware")]
+pub mod firmware;
+#[cfg(feature = "firmware")]
+pub mod firmware_cli;
+#[cfg(feature = "firmware")]
+pub mod firmware_dbus;
