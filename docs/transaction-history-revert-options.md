@@ -191,7 +191,8 @@ Because the cache has no repodata:
 - **D1. Temporary local repository (recommended).** New helper verb (e.g.
   `REVERT <pkgver>...`): the helper hard-links/copies the needed `.xbps` +
   `.sig2` files from the cache into a root-owned temp dir, runs
-  `xbps-rindex -a` on it, then `xbps-install -y -f -i -R <dir> -- <pkgver>...`,
+  `xbps-rindex -a <dir>/*.xbps` on the staged package files (add mode takes
+  the `.xbps` paths, not the directory), then `xbps-install -y -f -i -R <dir> -- <pkgver>...`,
   and removes the dir afterwards. Dry-run with `-n -i` first to feed the
   preview. `-i` excludes the configured repositories, so a missing dependency
   cannot be resolved from a remote repository instead of the staged cache.

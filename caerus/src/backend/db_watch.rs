@@ -319,6 +319,25 @@ impl ChangeTracker {
     }
 }
 
+/// Whether the database file in `dir` was written at or after `since`.
+/// Covers writes made between a package snapshot and the monitor attaching,
+/// which raise no event. Blocking: call off the GTK thread.
+pub fn db_modified_since(dir: &Path, since: std::time::SystemTime) -> bool {
+    // File timestamps come from a coarse kernel clock that can trail
+    // `SystemTime::now()` by a few milliseconds.
+    let since = since - std::time::Duration::from_millis(100);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.file_name().to_str().is_some_and(is_db_file_name)
+            && entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t >= since)
+    })
+}
+
 /// Keeps the directory monitor alive; dropping it stops the watch.
 pub struct DbWatch {
     monitor: gio::FileMonitor,
@@ -353,6 +372,30 @@ pub fn watch(dir: &Path, on_change: impl Fn() + 'static) -> Option<DbWatch> {
 mod tests {
     use super::*;
     use gio::FileMonitorEvent as E;
+
+    #[test]
+    fn a_db_write_after_the_snapshot_is_detected() {
+        use std::time::{Duration, SystemTime};
+        let dir = std::env::temp_dir().join(format!(
+            "caerus-dbstamp-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let name = if cfg!(feature = "apk") {
+            "installed"
+        } else {
+            "pkgdb-0.38.plist"
+        };
+        let file = std::fs::File::create(dir.join(name)).unwrap();
+        let now = SystemTime::now();
+        file.set_modified(now - Duration::from_secs(60)).unwrap();
+        assert!(!db_modified_since(&dir, now));
+        file.set_modified(now + Duration::from_secs(1)).unwrap();
+        assert!(db_modified_since(&dir, now));
+        std::fs::write(dir.join("unrelated"), b"x").unwrap();
+        assert!(!db_modified_since(&dir, now + Duration::from_secs(60)));
+    }
 
     #[test]
     fn xbps_name_matching_ignores_version_and_temp_files() {
