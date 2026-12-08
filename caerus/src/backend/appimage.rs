@@ -288,7 +288,10 @@ fn is_managed_binary(app: &AppImageApp) -> bool {
 fn vendor_key(contents: &str, key: &str) -> Option<String> {
     contents.lines().find_map(|line| {
         let (k, v) = line.split_once('=')?;
-        (k.trim() == key).then(|| v.trim().to_string())
+        // Only space and tab are padding: other Unicode whitespace at the
+        // edge of a value (an argument of U+00A0) is part of it.
+        let pad = [' ', '\t'];
+        (k.trim_matches(pad) == key).then(|| v.trim_matches(pad).to_string())
     })
 }
 
@@ -1487,6 +1490,13 @@ impl Default for AppImageStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vendor_key_keeps_unicode_whitespace_at_the_edges() {
+        let contents = "[Desktop Entry]\nX-A = x\u{a0}\nX-B=  y \t\n";
+        assert_eq!(vendor_key(contents, "X-A").as_deref(), Some("x\u{a0}"));
+        assert_eq!(vendor_key(contents, "X-B").as_deref(), Some("y"));
+    }
 
     #[test]
     fn noexec_mounts_are_detected_from_mountinfo() {

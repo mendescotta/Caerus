@@ -31,7 +31,8 @@ pub const GRACE_MS: u64 = 3000;
 /// in `etc_dir` replaces the vendor one), each directory in file name order,
 /// the last assignment winning. Returns the metadata directory, `var/db/xbps`
 /// below `rootdir` (default `/`). xbps.d(5) has no `metadir` key: libxbps sets
-/// that only through its API, which Caerus leaves at the default.
+/// that only through its API, which Caerus leaves at the default. A
+/// one-level `include=` is followed.
 pub fn xbps_db_dir(etc_dir: &Path, vendor_dir: &Path) -> PathBuf {
     let mut rootdir = None;
     let list = |dir: &Path| -> Vec<(std::ffi::OsString, PathBuf)> {
@@ -56,23 +57,36 @@ pub fn xbps_db_dir(etc_dir: &Path, vendor_dir: &Path) -> PathBuf {
         .collect();
     ordered.extend(etc_files.into_iter().map(|(_, path)| path));
     for path in ordered {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        for line in text.lines() {
-            let Some((key, value)) = line.trim().split_once('=') else {
-                continue;
-            };
-            let value = value.trim();
-            if value.is_empty() {
-                continue;
-            }
-            if key.trim() == "rootdir" {
-                rootdir = Some(value.to_owned());
-            }
-        }
+        read_rootdir(&path, false, &mut rootdir);
     }
     PathBuf::from(rootdir.unwrap_or_else(|| "/".into())).join("var/db/xbps")
+}
+
+/// Applies the `rootdir=` assignments of one configuration file to `rootdir`.
+/// `include=path` is read in place, as libxbps does, but only one level deep
+/// (xbps.d(5)); a relative path is taken relative to the including file's
+/// directory.
+fn read_rootdir(path: &Path, nested: bool, rootdir: &mut Option<String>) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    for line in text.lines() {
+        let Some((key, value)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key.trim() {
+            "rootdir" => *rootdir = Some(value.to_owned()),
+            "include" if !nested => {
+                let target = path.parent().unwrap_or(Path::new("/")).join(value);
+                read_rootdir(&target, true, rootdir);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Directory holding the installed-package database: `/lib/apk/db` (APK) or
@@ -241,7 +255,11 @@ impl Drop for TxnGuard {
 pub struct ChangeTracker {
     last_change: Cell<Option<u64>>,
     timer_armed: Cell<bool>,
+    retries: Cell<u8>,
 }
+
+/// How many times a failed external-change reload is tried again.
+pub const MAX_RELOAD_RETRIES: u8 = 3;
 
 impl ChangeTracker {
     /// Records a database event; true if it was kept.
@@ -268,6 +286,27 @@ impl ChangeTracker {
             self.last_change.set(None);
         }
         step
+    }
+
+    /// A reload that `step` released failed before publishing data: record
+    /// the change again so it is retried, up to [`MAX_RELOAD_RETRIES`] times.
+    /// A newer event received during the load is kept as it is.
+    pub fn reload_failed(&self, now: u64) -> bool {
+        let tries = self.retries.get();
+        if tries >= MAX_RELOAD_RETRIES {
+            self.retries.set(0);
+            return false;
+        }
+        self.retries.set(tries + 1);
+        if self.last_change.get().is_none() {
+            self.last_change.set(Some(now));
+        }
+        true
+    }
+
+    /// The reload succeeded: forget earlier failures.
+    pub fn reload_succeeded(&self) {
+        self.retries.set(0);
     }
 
     /// Claims the single pending timer; false if one is already armed.
@@ -528,6 +567,57 @@ rootdir = /etc-root
     }
 
     #[test]
+    fn xbps_conf_follows_one_level_of_include() {
+        let d = fixture("include");
+        let (etc, vendor) = (d.join("etc"), d.join("vendor"));
+        let outer = d.join("outer.conf");
+        let inner = d.join("inner.conf");
+        std::fs::write(&inner, "rootdir=/deep\n").unwrap();
+        std::fs::write(&outer, "rootdir=/mnt/target\ninclude=inner.conf\n").unwrap();
+        std::fs::write(etc.join("a.conf"), format!("include={}\n", outer.display())).unwrap();
+        // The include is read in place and its own include is ignored.
+        assert_eq!(
+            xbps_db_dir(&etc, &vendor),
+            Path::new("/mnt/target/var/db/xbps")
+        );
+        std::fs::write(&outer, "rootdir=/mnt/target\n").unwrap();
+        assert_eq!(
+            xbps_db_dir(&etc, &vendor),
+            Path::new("/mnt/target/var/db/xbps")
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn failed_reload_is_retried_a_bounded_number_of_times() {
+        let t = ChangeTracker::default();
+        let txn = TxnActivity::default();
+        assert!(t.on_event(0, &txn));
+        assert_eq!(t.step(QUIET_MS, &txn, false), Step::Reload);
+        assert_eq!(t.step(QUIET_MS, &txn, false), Step::Idle);
+        for i in 0..MAX_RELOAD_RETRIES {
+            assert!(t.reload_failed(10_000 * u64::from(i)));
+            assert_eq!(
+                t.step(10_000 * u64::from(i) + QUIET_MS, &txn, false),
+                Step::Reload
+            );
+        }
+        assert!(!t.reload_failed(99_999));
+        assert_eq!(t.step(200_000, &txn, false), Step::Idle);
+    }
+
+    #[test]
+    fn failed_reload_keeps_a_newer_event() {
+        let t = ChangeTracker::default();
+        let txn = TxnActivity::default();
+        t.on_event(0, &txn);
+        t.step(QUIET_MS, &txn, false);
+        t.on_event(2000, &txn); // arrives during the load
+        assert!(t.reload_failed(3000));
+        assert_eq!(t.step(2000 + QUIET_MS, &txn, false), Step::Reload);
+    }
+
+    #[test]
     fn timer_is_claimed_once() {
         let t = ChangeTracker::default();
         assert!(t.arm_timer());
@@ -546,15 +636,21 @@ rootdir = /etc-root
         } else {
             "pkgdb-0.38.plist"
         };
+        // A private context: the shared default one also holds sources other
+        // tests attach from their own threads, which this thread must not run.
+        let ctx = glib::MainContext::new();
         let hits = std::rc::Rc::new(Cell::new(0u32));
         let counter = hits.clone();
-        let watch = watch(&dir, move || counter.set(counter.get() + 1)).expect("monitor");
+        let watch = ctx
+            .with_thread_default(|| {
+                watch(&dir, move || counter.set(counter.get() + 1)).expect("monitor")
+            })
+            .unwrap();
         // Unrelated file first: must not count.
         std::fs::write(dir.join("lock"), "x").unwrap();
         let tmp = dir.join("tmp-new");
         std::fs::write(&tmp, "db").unwrap();
         std::fs::rename(&tmp, dir.join(name)).unwrap();
-        let ctx = glib::MainContext::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while hits.get() == 0 && std::time::Instant::now() < deadline {
             ctx.iteration(false);

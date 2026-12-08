@@ -94,6 +94,9 @@ pub fn parse_color(input: &str) -> Option<Rgb> {
 const MAX_CSS_BYTES: u64 = 256 * 1024;
 const MAX_IMPORT_DEPTH: usize = 3;
 const MAX_FILES: usize = 8;
+/// The entry files, in lookup order; also what is watched before the first
+/// scan has reported which files it looked up.
+pub const DEFAULT_FILES: [&str; 2] = ["gtk.css", "colors.css"];
 /// Longest `@name` reference chain followed when resolving a colour.
 const MAX_REF_DEPTH: usize = 8;
 
@@ -136,6 +139,10 @@ fn parse_items(css: &str) -> Vec<Item> {
                         break;
                     }
                     prev = n;
+                }
+                // A comment separates tokens: `@define-color/**/name`.
+                if depth == 0 {
+                    statement.push(' ');
                 }
             }
             '"' | '\'' => {
@@ -215,14 +222,26 @@ pub fn collect_defines_tracked(
     read: &dyn Fn(&str) -> Option<String>,
     files: &mut Vec<String>,
 ) -> HashMap<String, String> {
+    collect_defines_limited(entry, read, files, MAX_FILES)
+}
+
+/// `collect_defines_tracked` that stops looking files up once `files` holds
+/// `limit` names.
+fn collect_defines_limited(
+    entry: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+    files: &mut Vec<String>,
+    limit: usize,
+) -> HashMap<String, String> {
     fn walk(
         name: &str,
         read: &dyn Fn(&str) -> Option<String>,
         depth: usize,
         files: &mut Vec<String>,
         out: &mut HashMap<String, String>,
+        limit: usize,
     ) {
-        if files.len() >= MAX_FILES {
+        if files.len() >= limit {
             return;
         }
         files.push(name.to_owned());
@@ -234,14 +253,14 @@ pub fn collect_defines_tracked(
                 }
                 Item::Import(file) => {
                     if depth < MAX_IMPORT_DEPTH && is_local_import(&file) {
-                        walk(&file, read, depth + 1, files, out);
+                        walk(&file, read, depth + 1, files, out, limit);
                     }
                 }
             }
         }
     }
     let mut out = HashMap::new();
-    walk(entry, read, 0, files, &mut out);
+    walk(entry, read, 0, files, &mut out, limit);
     out
 }
 
@@ -278,8 +297,14 @@ pub struct CssScan {
 pub fn scan_user_css(dir: &Path) -> CssScan {
     let read = |name: &str| read_bounded(&dir.join(name));
     let mut scan = CssScan::default();
-    for entry in ["gtk.css", "colors.css"] {
-        let defines = collect_defines_tracked(entry, &read, &mut scan.files);
+    for (i, entry) in DEFAULT_FILES.iter().enumerate() {
+        // gtk.css and its imports leave one lookup for the colors.css fallback.
+        let limit = if i + 1 < DEFAULT_FILES.len() {
+            MAX_FILES - (DEFAULT_FILES.len() - 1 - i)
+        } else {
+            MAX_FILES
+        };
+        let defines = collect_defines_limited(entry, &read, &mut scan.files, limit);
         if scan.accent.is_none() {
             scan.accent = accent_from_defines(&defines);
         }
@@ -682,6 +707,30 @@ mod tests {
         let files = [("gtk.css", css)];
         let defs = collect_defines("gtk.css", &fixture(&files));
         assert_eq!(accent_from_defines(&defs), Some(Rgb(0x35, 0x84, 0xe4)));
+    }
+
+    #[test]
+    fn a_comment_between_directive_and_name_still_separates_them() {
+        let css = "@define-color/**/accent_bg_color/**/#3584e4;";
+        let defs = collect_defines("gtk.css", &fixture(&[("gtk.css", css)]));
+        assert_eq!(accent_from_defines(&defs), Some(Rgb(0x35, 0x84, 0xe4)));
+    }
+
+    #[test]
+    fn missing_imports_cannot_use_up_the_colors_css_lookup() {
+        let dir = temp_dir("reserve");
+        let imports: String = (0..7).map(|i| format!("@import \"m{i}.css\";\n")).collect();
+        std::fs::write(dir.join("gtk.css"), imports).unwrap();
+        std::fs::write(
+            dir.join("colors.css"),
+            "@define-color accent_bg_color #3584e4;",
+        )
+        .unwrap();
+        let scan = scan_user_css(&dir);
+        assert_eq!(scan.accent, Some(Rgb(0x35, 0x84, 0xe4)));
+        assert!(scan.files.iter().any(|f| f == "colors.css"));
+        assert!(scan.files.len() <= MAX_FILES);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

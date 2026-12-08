@@ -60,7 +60,19 @@ fn valid_authority(authority: &str) -> bool {
     // An IPv6 literal contains colons itself: the port follows the `]`.
     let (host, port) = if authority.starts_with('[') {
         match authority.find(']') {
-            Some(end) => (&authority[..=end], authority[end + 1..].strip_prefix(':')),
+            Some(end) => {
+                let after = &authority[end + 1..];
+                let port = if after.is_empty() {
+                    None
+                } else {
+                    // Anything after `]` other than `:port` is junk.
+                    match after.strip_prefix(':') {
+                        Some(port) => Some(port),
+                        None => return false,
+                    }
+                };
+                (&authority[..=end], port)
+            }
             None => return false,
         }
     } else {
@@ -75,7 +87,6 @@ fn valid_authority(authority: &str) -> bool {
             && p.bytes().all(|b| b.is_ascii_digit())
             && p.parse::<u32>().is_ok_and(|n| (1..=65535).contains(&n))
     });
-    // `[..]:` followed by junk, or a stray text after `]`, fails the host test.
     port_ok && valid_host(host)
 }
 
@@ -177,6 +188,8 @@ mod tests {
             "https://example.org",
             "https://example.org:8443/a/b-c_d.e",
             "https://[2001:db8::1]:443/x",
+            "https://[::1]/repo",
+            "https://[::1]:443/repo",
             "https://192.168.1.2/repo/",
             "file:///srv/repo",
             "/srv/repo",
@@ -197,6 +210,9 @@ mod tests {
             "https://h:99999/x",
             "https://h:/x",
             "https://[::1/x",
+            "https://[::1]junk/repo",
+            "https://[::1]x:443/repo",
+            "https://[::1]:/repo",
             "https://[zz]/x",
             "ftp://h/x",
             "file://host/x",

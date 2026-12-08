@@ -99,9 +99,16 @@ pub fn split_arguments(text: &str) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
+/// Whether `args` holds no argument. Judged as `split_arguments` does: only
+/// space and tab separate, so other Unicode whitespace (U+00A0, ...) is an
+/// argument.
+pub fn args_blank(args: &str) -> bool {
+    args.trim_matches([' ', '\t']).is_empty()
+}
+
 impl LaunchOptions {
     pub fn is_empty(&self) -> bool {
-        self.args.trim().is_empty() && self.env.is_empty()
+        args_blank(&self.args) && self.env.is_empty()
     }
 
     /// Checks the options and returns them with the arguments trimmed.
@@ -441,7 +448,7 @@ pub fn apply_to_entry(
         return Err("the desktop entry has no [Desktop Entry] section".into());
     }
     let mut extra = Vec::new();
-    if !new.args.trim().is_empty() {
+    if !args_blank(&new.args) {
         extra.push(format!("{ARGS_KEY}={}", encode_args(&new)));
     }
     if !new.env.is_empty() {
@@ -511,6 +518,21 @@ mod tests {
         assert!(opts("  --x  ", &[]).validated().is_ok());
         assert_eq!(split_arguments("  --x  ").unwrap(), ["--x"]);
         assert_eq!(split_arguments("foo\\ ").unwrap(), ["foo "]);
+    }
+
+    #[test]
+    fn unicode_whitespace_is_an_argument_not_blank() {
+        assert!(args_blank("") && args_blank(" \t "));
+        assert!(!args_blank("\u{a0}"));
+        assert!(!opts("\u{a0}", &[]).is_empty());
+        let out = apply_to_entry(
+            "[Desktop Entry]\nExec=/a/x.AppImage\n",
+            "/a/x.AppImage",
+            &opts("", &[]),
+            &opts("\u{a0}", &[]),
+        )
+        .unwrap();
+        assert!(out.contains("X-Caerus-LaunchArgs=\u{a0}"), "{out}");
     }
 
     #[test]

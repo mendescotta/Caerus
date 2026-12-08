@@ -51,6 +51,13 @@ window.caerus-themed,
 .caerus-themed link,
 .caerus-themed label.link,
 .caerus-themed button.link { color: @caerus_accent_text; }
+/* Link text is only checked against the surfaces and accent tints, so a link
+   button keeps no fill of its own (the generic button hover fill measured
+   3.9:1 against Dark Caerus accent text). */
+.caerus-themed button.link,
+.caerus-themed button.link:hover,
+.caerus-themed button.link:active,
+.caerus-themed button.link:checked { background: none; }
 .caerus-themed separator { background: alpha(@caerus_text, 0.1); }
 .caerus-themed paned > separator { background: @caerus_border; }
 
@@ -373,7 +380,9 @@ window.caerus-themed,
 .caerus-themed .pkg-status.done { color: @success_color; }
 .caerus-themed .pkg-status.warn { color: @warning_color; }
 .caerus-themed .pkg-status.failed { color: @error_color; }
-.caerus-themed .pkg-status.accent { color: @caerus_accent_text; }
+/* The tint is of the fill the contrast guard checks (up to 22%), not of the
+   text shade that style.css would reach through @accent_color. */
+.caerus-themed .pkg-status.accent { color: @caerus_accent_text; background: alpha(@caerus_accent, 0.18); }
 
 /* ---- Toasts --------------------------------------------------------------- */
 .caerus-themed .toast-card {

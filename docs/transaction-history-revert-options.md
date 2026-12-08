@@ -140,7 +140,10 @@ non-package actions only.
 **Complement to any option:** have Caerus record structured per-package
 changes itself (a `v3` history record with name, old pkgver, new pkgver,
 action). Then Caerus-run transactions are revertible even without socklog,
-and matching in A becomes exact rather than heuristic.
+and matching in A gets better, but it stays heuristic: Caerus records carry no
+run ID that syslog lines share, so a Caerus run and a terminal run that touch
+the same package close together can still be confused, unless both sources
+gain a common identifier.
 
 **Fallback without socklog:** the pkgdb `install-date` (as in xtools
 `xilog`) can still show *that* a package changed and when, including
@@ -188,10 +191,12 @@ Because the cache has no repodata:
 - **D1. Temporary local repository (recommended).** New helper verb (e.g.
   `REVERT <pkgver>...`): the helper hard-links/copies the needed `.xbps` +
   `.sig2` files from the cache into a root-owned temp dir, runs
-  `xbps-rindex -a` on it, then `xbps-install -y -f -R <dir> -- <pkgver>...`,
-  and removes the dir afterwards. Dry-run with `-n` first to feed the preview.
+  `xbps-rindex -a` on it, then `xbps-install -y -f -i -R <dir> -- <pkgver>...`,
+  and removes the dir afterwards. Dry-run with `-n -i` first to feed the
+  preview. `-i` excludes the configured repositories, so a missing dependency
+  cannot be resolved from a remote repository instead of the staged cache.
   This is the same technique as xtools `xdowngrade`, which also checks that
-  every package was registered and passes `-i` to ignore configured repos.
+  every package was registered and passes `-i`.
   The helper must validate pkgvers and resolve paths itself; it must not
   accept a directory from the client.
 - **D2. Install the `.xbps` file paths directly.** Not supported by
