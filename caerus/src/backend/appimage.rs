@@ -7,6 +7,7 @@ use crate::backend::appimage_desktop::{
     parse_desktop_entry, write_desktop_entry, DesktopEntryFields,
 };
 use crate::backend::appimage_elf::{read_upd_info_from_path, squashfs_offset};
+use crate::backend::appimage_launch::{self, LaunchOptions};
 use crate::backend::appimage_update_source::{embedded_info_to_source, format_update_source};
 use gio::prelude::*;
 use glib::subclass::prelude::*;
@@ -29,6 +30,9 @@ pub struct AppImageApp {
     /// `appimage_update::Release::revision`); empty until Caerus applies an
     /// update.
     pub revision: String,
+    /// Extra arguments and environment variables written into the entry's
+    /// `Exec=` lines.
+    pub launch: LaunchOptions,
     pub(crate) identity: InstallIdentity,
 }
 
@@ -177,11 +181,40 @@ fn writer_lock() -> Result<std::fs::File, String> {
 /// concurrent or interrupted operations never collide.
 fn operation_tag() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
     format!(
-        "{}-{}",
+        "{}-{nanos:x}-{}",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+/// Creates `path` (which must not exist; `O_EXCL` also refuses a symlink
+/// planted there), writes `contents`, applies `permissions` if given and
+/// syncs it to disk. The file is removed again if any step fails.
+fn write_new_file(
+    path: &Path,
+    contents: &str,
+    permissions: Option<std::fs::Permissions>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    let written = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| match permissions {
+            Some(permissions) => file.set_permissions(permissions),
+            None => Ok(()),
+        })
+        .and_then(|()| file.sync_all());
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written
 }
 
 fn sanitize_id(file_name: &str) -> String {
@@ -762,6 +795,7 @@ struct InstallTarget<'a> {
     update_source: &'a str,
     version: &'a str,
     revision: &'a str,
+    launch: &'a LaunchOptions,
     /// Copy `source_path` instead of moving it, leaving it where it is.
     keep_source: bool,
     /// The integration this install replaces in place (an update), if any.
@@ -860,10 +894,15 @@ fn install(
             appimage_dest.display()
         ));
     }
-    let exec = format!(
-        "{} %U",
-        crate::backend::appimage_desktop::exec_argument(&appimage_path_str)
-    );
+    let exec =
+        match appimage_launch::compose_exec(&appimage_path_str, target.launch, &["%U".to_string()])
+        {
+            Ok(exec) => exec,
+            Err(e) => {
+                discard_staged(false);
+                return Err(format!("invalid launch options: {e}"));
+            }
+        };
     let render = |icon: Option<&str>| {
         write_desktop_entry(&DesktopEntryFields {
             name: &name,
@@ -875,12 +914,17 @@ fn install(
             update_source: target.update_source,
             version: target.version,
             revision: target.revision,
+            launch: target.launch,
         })
     };
 
-    if let Err(e) = std::fs::create_dir_all(applications_dir())
-        .and_then(|()| std::fs::write(&desktop_staged, render(icon_path.as_ref().map(|_| id))))
-    {
+    if let Err(e) = std::fs::create_dir_all(applications_dir()).and_then(|()| {
+        write_new_file(
+            &desktop_staged,
+            &render(icon_path.as_ref().map(|_| id)),
+            None,
+        )
+    }) {
         discard_staged(false);
         return Err(format!("could not write the desktop entry: {e}"));
     }
@@ -966,7 +1010,8 @@ fn install(
         }
     }
     let committed = if icon_path.is_none() && icon_staged.is_some() {
-        std::fs::write(&desktop_staged, render(None))
+        std::fs::remove_file(&desktop_staged)
+            .and_then(|()| write_new_file(&desktop_staged, &render(None), None))
             .and_then(|()| std::fs::rename(&desktop_staged, &desktop_dest))
     } else {
         std::fs::rename(&desktop_staged, &desktop_dest)
@@ -1031,6 +1076,7 @@ fn install(
         update_source: target.update_source.to_string(),
         version: target.version.to_string(),
         revision: target.revision.to_string(),
+        launch: target.launch.clone(),
     })
 }
 
@@ -1102,6 +1148,7 @@ fn integrate_file(
             update_source: &update_source,
             version: "",
             revision: "",
+            launch: &LaunchOptions::default(),
             keep_source,
             replacing: None,
         },
@@ -1173,10 +1220,44 @@ pub(crate) fn replace(
             update_source: &app.update_source,
             version,
             revision,
+            launch: &app.launch,
             keep_source: false,
             replacing: Some(app),
         },
     )
+}
+
+/// Stores `options` in `app`'s desktop entry and rewrites every `Exec=` line
+/// to match, through a staged file renamed into place under the writer lock.
+/// Nothing is written if the entry no longer matches `app` or an `Exec=`
+/// line does not launch the AppImage.
+pub fn set_launch_options(
+    app: &AppImageApp,
+    options: &LaunchOptions,
+) -> Result<AppImageApp, String> {
+    let options = options.validated()?;
+    let _lock = writer_lock()?;
+    verify_current_install(app)?;
+    let (contents, metadata) = read_launcher(&app.desktop_path)
+        .ok_or_else(|| "the desktop entry could not be read".to_string())?;
+    let appimage_path = app.appimage_path.to_string_lossy();
+    let updated =
+        appimage_launch::apply_to_entry(&contents, &appimage_path, &app.launch, &options)?;
+    let staged = app.desktop_path.with_file_name(format!(
+        "{}.{}.tmp",
+        app.desktop_path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+        operation_tag()
+    ));
+    let written = write_new_file(&staged, &updated, Some(metadata.permissions()))
+        .and_then(|()| std::fs::rename(&staged, &app.desktop_path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("could not write the desktop entry: {e}"));
+    }
+    read_integrated(&app.desktop_path)
+        .ok_or_else(|| "the saved desktop entry could not be read back".to_string())
 }
 
 fn find_icon_path(id: &str) -> Option<PathBuf> {
@@ -1186,7 +1267,9 @@ fn find_icon_path(id: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn read_integrated(path: &Path) -> Option<AppImageApp> {
+/// Opens a launcher without following a symlink or blocking on a FIFO,
+/// and reads it if it is a regular file.
+fn read_launcher(path: &Path) -> Option<(String, std::fs::Metadata)> {
     use std::os::unix::fs::OpenOptionsExt;
     // A user-editable launcher can be replaced by a symlink, device or FIFO.
     let mut file = std::fs::OpenOptions::new()
@@ -1200,6 +1283,11 @@ fn read_integrated(path: &Path) -> Option<AppImageApp> {
     }
     let mut contents = String::new();
     file.read_to_string(&mut contents).ok()?;
+    Some((contents, metadata))
+}
+
+fn read_integrated(path: &Path) -> Option<AppImageApp> {
+    let (contents, metadata) = read_launcher(path)?;
     let contents = contents.as_str();
     let appimage_path = PathBuf::from(vendor_key(contents, "X-Caerus-AppImagePath")?);
     let parsed = parse_desktop_entry(contents);
@@ -1216,6 +1304,10 @@ fn read_integrated(path: &Path) -> Option<AppImageApp> {
         update_source: vendor_key(contents, "X-Caerus-UpdateSource").unwrap_or_default(),
         version: vendor_key(contents, "X-Caerus-Version").unwrap_or_default(),
         revision: vendor_key(contents, "X-Caerus-AssetRevision").unwrap_or_default(),
+        launch: appimage_launch::decode(
+            vendor_key(contents, appimage_launch::ARGS_KEY).as_deref(),
+            vendor_key(contents, appimage_launch::ENV_KEY).as_deref(),
+        ),
     })
 }
 
@@ -2002,6 +2094,105 @@ mod tests {
             .map(|e| e.file_name())
             .collect();
         assert_eq!(installed.len(), 1, "{installed:?}");
+    }
+
+    #[test]
+    fn staging_files_never_follow_or_replace_an_existing_path() {
+        let dir = std::env::temp_dir().join(format!("caerus-stage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "precious").unwrap();
+        let planted = dir.join("app.desktop.tmp");
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        assert!(write_new_file(&planted, "clobbered", None).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        assert!(planted.symlink_metadata().unwrap().file_type().is_symlink());
+        let fresh = dir.join("fresh");
+        write_new_file(&fresh, "x", None).unwrap();
+        assert!(write_new_file(&fresh, "y", None).is_err());
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "x");
+        assert_ne!(operation_tag(), operation_tag());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn exec_lines(app: &AppImageApp) -> Vec<String> {
+        std::fs::read_to_string(&app.desktop_path)
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("Exec="))
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn launch_options_are_saved_reloaded_and_survive_replace() {
+        let env = TestEnv::new("launch-options");
+        let path = env.source_dir().join("App.AppImage");
+        write_fixture_appimage(&path, DESKTOP_WITH_ICON);
+        let app = integrate(&path).unwrap();
+        assert_eq!(app.launch, LaunchOptions::default());
+        assert!(!std::fs::read_to_string(&app.desktop_path)
+            .unwrap()
+            .contains("X-Caerus-Launch"));
+
+        let options = LaunchOptions {
+            args: "--ozone-platform=wayland \"two words\"".into(),
+            env: vec![
+                ("GDK_BACKEND".into(), "x11".into()),
+                ("V".into(), "a b;c%".into()),
+            ],
+        };
+        let saved = set_launch_options(&app, &options).unwrap();
+        assert_eq!(saved.launch, options);
+        assert_eq!(exec_lines(&saved).len(), 1);
+        assert!(exec_lines(&saved)[0].starts_with("Exec=env \"GDK_BACKEND=x11\" \"V=a b;c%%\" \""));
+        assert!(exec_lines(&saved)[0].ends_with(" \"--ozone-platform=wayland\" \"two words\" %U"));
+        // A fresh read of the file gives the same app.
+        assert_eq!(list_integrated(), vec![saved.clone()]);
+        // The stale copy is refused.
+        assert!(set_launch_options(&app, &LaunchOptions::default()).is_err());
+
+        let release = env.source_dir().join("release/app.AppImage");
+        write_fixture_appimage(&release, DESKTOP_WITH_ICON);
+        let updated = replace(&saved, &release, "v2", "", true).unwrap();
+        assert_eq!(updated.launch, options);
+        assert_eq!(exec_lines(&updated), exec_lines(&saved));
+        assert_eq!(list_integrated(), vec![updated.clone()]);
+
+        let cleared = set_launch_options(&updated, &LaunchOptions::default()).unwrap();
+        assert_eq!(cleared.launch, LaunchOptions::default());
+        assert_eq!(exec_lines(&cleared).len(), 1);
+        assert!(exec_lines(&cleared)[0].ends_with(" %U"));
+        assert!(!exec_lines(&cleared)[0].contains("env"));
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn invalid_launch_options_change_nothing() {
+        let env = TestEnv::new("launch-invalid");
+        let path = env.source_dir().join("App.AppImage");
+        write_fixture_appimage(&path, DESKTOP_WITH_ICON);
+        let app = integrate(&path).unwrap();
+        let before = std::fs::read_to_string(&app.desktop_path).unwrap();
+        for bad in [
+            LaunchOptions {
+                args: "a\nb".into(),
+                env: vec![],
+            },
+            LaunchOptions {
+                args: String::new(),
+                env: vec![("1X".into(), "v".into())],
+            },
+            LaunchOptions {
+                args: String::new(),
+                env: vec![("X".into(), "v\r".into())],
+            },
+        ] {
+            assert!(set_launch_options(&app, &bad).is_err());
+        }
+        assert_eq!(std::fs::read_to_string(&app.desktop_path).unwrap(), before);
     }
 
     #[test]

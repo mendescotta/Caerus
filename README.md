@@ -49,6 +49,8 @@ Discover groups applications available from your enabled repositories:
 - AppImage management (integrate, update and remove local `.AppImage`
   files), entirely user-scope: desktop entry and icon extraction into
   `~/Applications`/`~/.local/share`, with GitHub-release update checking
+  and per-app launch options (extra arguments and environment variables,
+  written into the launcher's `Exec=` lines)
 
 The GUI runs unprivileged. Only the small `caerus-helper` is elevated, through
 polkit (`pkexec`), so a polkit authentication agent must be running.
