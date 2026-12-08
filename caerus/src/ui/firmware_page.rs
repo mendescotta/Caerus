@@ -5,10 +5,11 @@
 //! Installing and refreshing run `fwupdmgr` as the user (`firmware_cli`);
 //! the privileged helper is not involved.
 use crate::backend::firmware::{
-    advanced_remotes, battery_too_low, consent_complete, fwupdmgr_from_env, install_affects_fde,
-    install_args, install_block, metadata_age, owner_transition, refresh_args, refresh_outcome,
-    refresh_plan, revalidate_install, tail_lines, verify_install, Approved, DaemonProps, FwDevice,
-    FwRelease, InstallBlock, InstallOutcome, MetadataAge, RefreshKind, RefreshPlan, ServiceEvent,
+    advanced_remotes, battery_too_low, composite_fde_sibling, consent_complete, fwupdmgr_from_env,
+    install_affects_fde, install_args, install_block, metadata_age, owner_transition, refresh_args,
+    refresh_outcome, refresh_plan, revalidate_install, tail_lines, verify_install, Approved,
+    DaemonProps, FwDevice, FwRelease, InstallBlock, InstallOutcome, MetadataAge, RefreshKind,
+    RefreshPlan, ServiceEvent,
 };
 use crate::backend::firmware_cli::{self, CliEvent};
 use crate::backend::firmware_dbus::{self, Change};
@@ -920,7 +921,10 @@ impl Inner {
         glib::spawn_future_local(async move {
             let affected = async {
                 let devices = firmware_dbus::fetch_devices(&proxy).await?;
-                firmware_dbus::fetch_affected(&proxy, &devices, &device, &release).await
+                let composite_fde = composite_fde_sibling(&device, &devices);
+                firmware_dbus::fetch_affected(&proxy, &devices, &device, &release)
+                    .await
+                    .map(|affected| (affected, composite_fde))
             }
             .await;
             let Some(this) = weak.upgrade() else {
@@ -931,7 +935,7 @@ impl Inner {
             // once, whether or not the dialog is confirmed.
             this.replay_deferred_change();
             match affected {
-                Ok(affected) => {
+                Ok((affected, composite_fde)) => {
                     this.set_status("", false);
                     this.update_busy_ui();
                     this.render_detail();
@@ -941,6 +945,7 @@ impl Inner {
                             device,
                             release,
                             affected,
+                            composite_fde,
                         },
                     );
                 }
@@ -958,7 +963,9 @@ impl Inner {
             device,
             release,
             affected,
+            composite_fde,
         } = &approved;
+        let composite_fde = *composite_fde;
         let (dialog, outer) = modal_window("Update firmware", parent, false, (460, -1), 12);
         let heading = gtk::Label::new(Some(&format!(
             "Update {} to version {}?",
@@ -1020,7 +1027,7 @@ impl Inner {
         // it is asked here instead and the button waits for the answer.
         let acknowledged =
             gtk::CheckButton::with_label("I have my disk encryption recovery key available");
-        if install_affects_fde(device, affected) {
+        if install_affects_fde(device, affected, composite_fde) {
             let warning = gtk::Label::new(Some(
                 "This update affects disk encryption. After the restart the encrypted \
                  volume may ask for its recovery key; without it the data on the volume \
@@ -1032,12 +1039,22 @@ impl Inner {
             outer.append(&warning);
             outer.append(&acknowledged);
         }
-        confirm.set_sensitive(consent_complete(device, affected, acknowledged.is_active()));
+        confirm.set_sensitive(consent_complete(
+            device,
+            affected,
+            composite_fde,
+            acknowledged.is_active(),
+        ));
         {
             let confirm = confirm.clone();
             let (device, affected) = (device.clone(), affected.clone());
             acknowledged.connect_toggled(move |check| {
-                confirm.set_sensitive(consent_complete(&device, &affected, check.is_active()));
+                confirm.set_sensitive(consent_complete(
+                    &device,
+                    &affected,
+                    composite_fde,
+                    check.is_active(),
+                ));
             });
         }
         buttons.append(&confirm);
@@ -1109,7 +1126,17 @@ impl Inner {
                     }
                     None => Vec::new(),
                 };
-                revalidate_install(&approved, fresh, &releases, &all_releases, &affected, props)?;
+                let composite_fde =
+                    fresh.is_some_and(|fresh| composite_fde_sibling(fresh, &devices));
+                revalidate_install(
+                    &approved,
+                    fresh,
+                    &releases,
+                    &all_releases,
+                    &affected,
+                    composite_fde,
+                    props,
+                )?;
                 // The state right before launching, to tell later whether an
                 // update was staged by this run.
                 Ok::<_, String>(fresh.cloned())

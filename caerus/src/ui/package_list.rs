@@ -338,13 +338,15 @@ impl PackageList {
         }
     }
 
-    /// Saves a column layout change still waiting out its debounce; for
-    /// window close.
+    /// Saves a column layout change still waiting out its debounce and waits
+    /// for every queued write (one the debounce already handed to the
+    /// writer included); for window close.
     pub fn flush_column_layout(&self) {
         if let Some(pending) = self.inner.column_save.take() {
             pending.remove();
             save_column_layout_now(&self.inner);
         }
+        table_columns::flush();
     }
 
     pub fn widget(&self) -> &gtk::Box {
