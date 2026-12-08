@@ -3,9 +3,10 @@
 //! authorization itself; Caerus's privileged helper is not involved.
 use crate::backend::firmware::{describe_exit, LineSplitter};
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub enum CliEvent {
@@ -21,7 +22,48 @@ pub enum CliEvent {
 /// running firmware write is not affected.
 const POST_EXIT_DRAIN: Duration = Duration::from_millis(1500);
 
+/// Extra time, after the stray process group was told to terminate, for the
+/// readers to flush what is left and reach EOF.
+const POST_KILL_GRACE: Duration = Duration::from_millis(500);
+
 type Stream = Box<dyn Read + Send>;
+
+/// Set (under the lock) once `Done` has been sent. Readers send only while
+/// holding the lock and seeing `false`, so nothing can follow `Done`.
+type Closed = Arc<Mutex<bool>>;
+
+/// Sends a line unless the run is already closed. Returns false once closed.
+fn send_line(tx: &mpsc::Sender<CliEvent>, closed: &Closed, line: String) -> bool {
+    let guard = closed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *guard {
+        return false;
+    }
+    let _ = tx.send(CliEvent::Line(line));
+    true
+}
+
+/// Asks every process left in group `pgid` to terminate. That closes the
+/// pipe ends a stray descendant holds, so the readers reach EOF. Only
+/// called after the direct child exited and the drain deadline passed; the
+/// firmware itself is written by the fwupd daemon, not by a descendant of
+/// fwupdmgr, so this never interrupts a flash. SIGTERM, not SIGKILL.
+fn terminate_group(pgid: u32) {
+    let program = if Path::new("/bin/kill").exists() {
+        "/bin/kill"
+    } else {
+        "kill"
+    };
+    let _ = Command::new(program)
+        .arg("-TERM")
+        .arg("--")
+        .arg(format!("-{pgid}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
 
 /// Starts `program args` on background threads and returns the event
 /// channel. `timeout` kills the process (use `None` for firmware writes,
@@ -44,6 +86,7 @@ pub fn spawn(
 fn read_lines(
     streams: &mpsc::Receiver<Stream>,
     tx: &mpsc::Sender<CliEvent>,
+    closed: &Closed,
     done: &mpsc::Sender<()>,
 ) {
     if let Ok(mut stream) = streams.recv() {
@@ -54,13 +97,16 @@ fn read_lines(
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     for line in splitter.push(&buf[..n]) {
-                        let _ = tx.send(CliEvent::Line(line));
+                        if !send_line(tx, closed, line) {
+                            let _ = done.send(());
+                            return;
+                        }
                     }
                 }
             }
         }
         if let Some(line) = splitter.finish() {
-            let _ = tx.send(CliEvent::Line(line));
+            send_line(tx, closed, line);
         }
     }
     let _ = done.send(());
@@ -76,24 +122,28 @@ fn spawn_with(
 ) -> Result<mpsc::Receiver<CliEvent>, String> {
     let (tx, rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel::<()>();
+    let closed: Closed = Arc::new(Mutex::new(false));
     // Reserve every worker first; each waits for what it supervises. If a
     // later step fails, dropping the senders ends the workers.
     let mut stream_senders = Vec::new();
     for _ in 0..2 {
         let (stream_tx, stream_rx) = mpsc::channel::<Stream>();
         let (tx, done) = (tx.clone(), done_tx.clone());
+        let closed = Arc::clone(&closed);
         std::thread::Builder::new()
-            .spawn(move || read_lines(&stream_rx, &tx, &done))
+            .spawn(move || read_lines(&stream_rx, &tx, &closed, &done))
             .map_err(|e| format!("could not start a reader thread: {e}"))?;
         stream_senders.push(stream_tx);
     }
     drop(done_tx);
     let (child_tx, child_rx) = mpsc::channel::<Child>();
     let waiter_tx = tx;
+    let waiter_closed = Arc::clone(&closed);
     let job = move || {
         let Ok(mut child) = child_rx.recv() else {
             return;
         };
+        let pgid = child.id();
         let started = Instant::now();
         let mut timed_out = false;
         let status = loop {
@@ -111,16 +161,37 @@ fn spawn_with(
         // Wait for the readers to reach EOF, but only for a bounded time
         // after the child exited: a descendant may hold the pipes open.
         let deadline = Instant::now() + POST_EXIT_DRAIN;
-        for _ in 0..2 {
+        let mut finished = 0;
+        while finished < 2 {
             let left = deadline.saturating_duration_since(Instant::now());
             if done_rx.recv_timeout(left).is_err() {
                 break;
+            }
+            finished += 1;
+        }
+        if finished < 2 {
+            // A stray descendant still holds a pipe. End its process group
+            // so the readers get EOF instead of living on indefinitely.
+            terminate_group(pgid);
+            let deadline = Instant::now() + POST_KILL_GRACE;
+            while finished < 2 {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if done_rx.recv_timeout(left).is_err() {
+                    break;
+                }
+                finished += 1;
             }
         }
         let outcome = match status {
             Ok(status) => describe_exit(status.code(), timed_out),
             Err(e) => Err(format!("could not wait for fwupdmgr: {e}")),
         };
+        // Close and send under the lock: no reader can deliver a line after
+        // this, even one still blocked on a pipe a descendant keeps open.
+        let mut closed = waiter_closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *closed = true;
         let _ = waiter_tx.send(CliEvent::Done(outcome));
     };
     start_waiter(Box::new(job)).map_err(|e| format!("could not start a worker thread: {e}"))?;
@@ -129,6 +200,9 @@ fn spawn_with(
         // fwupdmgr treats an argument naming an existing file as a local
         // install; a fixed directory keeps a stray file from matching.
         .current_dir("/")
+        // Own process group (pgid == pid), so stray descendants can be ended
+        // as a group once the run is over.
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -254,6 +328,37 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5), "waited for EOF");
         assert!(lines.contains(&"early".to_string()));
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn a_stray_descendant_is_ended_and_nothing_follows_done() {
+        // The child exits at once; a background process holds the pipes and
+        // would print after the drain limit. It is terminated with the
+        // group, so the readers end (channel disconnects) with no line
+        // after Done.
+        let (_dir, tool) = script("stray", "echo early\n( sleep 4; echo late ) &\nexit 0");
+        let rx = start(&tool, &[], None);
+        let (lines, result) = collect(&rx);
+        assert!(lines.contains(&"early".to_string()));
+        assert!(result.is_ok());
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            other => panic!(
+                "readers still alive or delivered after Done: {:?}",
+                other.is_ok()
+            ),
+        }
+    }
+
+    #[test]
+    fn readers_deliver_nothing_once_closed() {
+        let (tx, rx) = mpsc::channel();
+        let closed: Closed = Arc::new(Mutex::new(false));
+        assert!(send_line(&tx, &closed, "a".into()));
+        *closed.lock().unwrap() = true;
+        assert!(!send_line(&tx, &closed, "b".into()));
+        let got: Vec<_> = rx.try_iter().collect();
+        assert_eq!(got.len(), 1);
     }
 
     #[test]

@@ -156,12 +156,20 @@ fn base_state_of(base: &Path) -> (BaseState, Option<Identity>) {
 /// `etc` that cannot be listed is an error, not an empty result.
 pub fn try_scan(root: &Path, flavor: Flavor) -> Result<Vec<PendingConfig>, String> {
     let etc = root.join("etc");
-    fs::read_dir(&etc).map_err(|e| format!("Cannot read {}: {e}", etc.display()))?;
-    Ok(scan(root, flavor))
+    scan_listing(root, flavor).map_err(|e| format!("Cannot read {}: {e}", etc.display()))
 }
 
 /// [`try_scan`] without the root check: an unreadable `etc` yields nothing.
+#[cfg(test)]
 pub fn scan(root: &Path, flavor: Flavor) -> Vec<PendingConfig> {
+    scan_listing(root, flavor).unwrap_or_default()
+}
+
+/// The scan itself. The only error is the listing of `<root>/etc` that the
+/// scan actually uses (a single open, so there is no second attempt whose
+/// failure could be mistaken for "nothing pending"); child directories
+/// that cannot be listed are skipped.
+fn scan_listing(root: &Path, flavor: Flavor) -> io::Result<Vec<PendingConfig>> {
     let mut found = Vec::new();
     let mut budget = MAX_ENTRIES;
     let mut chain = Vec::new();
@@ -172,9 +180,9 @@ pub fn scan(root: &Path, flavor: Flavor) -> Vec<PendingConfig> {
         &mut budget,
         &mut found,
         &mut chain,
-    );
+    )?;
     found.sort_by(|a, b| a.new_path.cmp(&b.new_path));
-    found
+    Ok(found)
 }
 
 pub fn scan_system() -> Result<Vec<PendingConfig>, String> {
@@ -188,14 +196,17 @@ fn walk(
     budget: &mut usize,
     found: &mut Vec<PendingConfig>,
     chain: &mut Vec<DirId>,
-) {
+) -> io::Result<()> {
     // `dir` must itself be a real directory, not a symlink to one.
     let Some(id) = DirId::of(dir) else {
-        return;
+        // Not a real directory: nothing to scan, but a directory that
+        // cannot be listed at all is reported.
+        return fs::read_dir(dir).map(drop);
     };
     chain.push(id);
-    walk_entries(dir, flavor, depth, budget, found, chain);
+    let result = walk_entries(dir, flavor, depth, budget, found, chain);
     chain.pop();
+    result
 }
 
 fn walk_entries(
@@ -205,17 +216,15 @@ fn walk_entries(
     budget: &mut usize,
     found: &mut Vec<PendingConfig>,
     chain: &mut Vec<DirId>,
-) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
+) -> io::Result<()> {
+    let entries = fs::read_dir(dir)?;
     // The directory that was opened is the one that was checked.
     if !chain_intact(chain) {
-        return;
+        return Ok(());
     }
     for entry in entries.flatten() {
         if *budget == 0 || found.len() >= MAX_RESULTS {
-            return;
+            return Ok(());
         }
         *budget -= 1;
         let Ok(kind) = entry.file_type() else {
@@ -224,7 +233,8 @@ fn walk_entries(
         let path = entry.path();
         if kind.is_dir() {
             if depth < MAX_DEPTH && chain_intact(chain) {
-                walk(&path, flavor, depth + 1, budget, found, chain);
+                // A child directory that cannot be listed is skipped.
+                let _ = walk(&path, flavor, depth + 1, budget, found, chain);
             }
         } else if kind.is_file() {
             let name = entry.file_name();
@@ -251,6 +261,7 @@ fn walk_entries(
             });
         }
     }
+    Ok(())
 }
 
 impl PendingConfig {
@@ -614,6 +625,31 @@ mod tests {
             assert!(try_scan(&fx.0, Flavor::Xbps).is_err());
         }
         fs::set_permissions(fx.0.join("etc"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn the_root_listing_error_is_propagated_and_child_errors_are_skipped() {
+        let fx = Fixture::new();
+        // The one listing the scan uses fails: the error comes from it.
+        let (mut found, mut budget, mut chain) = (Vec::new(), MAX_ENTRIES, Vec::new());
+        let missing = fx.0.join("etc/missing");
+        let err = walk_entries(
+            &missing,
+            Flavor::Xbps,
+            1,
+            &mut budget,
+            &mut found,
+            &mut chain,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        // An unlistable child directory is skipped; siblings still found.
+        fx.write("etc/a.conf.new-1.0_1", b"x\n");
+        fs::create_dir_all(fx.0.join("etc/locked")).unwrap();
+        fs::set_permissions(fx.0.join("etc/locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        let result = try_scan(&fx.0, Flavor::Xbps);
+        fs::set_permissions(fx.0.join("etc/locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(result.unwrap().len(), 1);
     }
 
     #[test]

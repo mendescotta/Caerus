@@ -703,10 +703,26 @@ pub fn affected_by(
     })
 }
 
-/// Whether the install, with all the components it touches, can replace
-/// disk-encryption secrets.
-pub fn install_affects_fde(device: &FwDevice, affected: &[FwAffected]) -> bool {
-    device.affects_fde() || affected.iter().any(|a| a.affects_fde)
+/// Whether any other device sharing `device`'s non-empty composite id
+/// affects disk encryption, listed as affected or not, updatable or not.
+/// Caerus cannot see which components the cabinet really flashes (see
+/// `fetch_affected`), so a composite sibling that touches encryption is
+/// assumed to be flashed too: the recovery-key acknowledgment is required.
+pub fn composite_fde_sibling(device: &FwDevice, devices: &[FwDevice]) -> bool {
+    !device.composite_id.is_empty()
+        && devices
+            .iter()
+            .any(|d| d.id != device.id && d.composite_id == device.composite_id && d.affects_fde())
+}
+
+/// Whether the install, with all the components it touches (`composite_fde`
+/// is [`composite_fde_sibling`]), can replace disk-encryption secrets.
+pub fn install_affects_fde(
+    device: &FwDevice,
+    affected: &[FwAffected],
+    composite_fde: bool,
+) -> bool {
+    device.affects_fde() || composite_fde || affected.iter().any(|a| a.affects_fde)
 }
 
 /// Whether the consent dialog's confirm button may be pressed: installs
@@ -715,9 +731,10 @@ pub fn install_affects_fde(device: &FwDevice, affected: &[FwAffected]) -> bool {
 pub fn consent_complete(
     device: &FwDevice,
     affected: &[FwAffected],
+    composite_fde: bool,
     recovery_key_acknowledged: bool,
 ) -> bool {
-    !install_affects_fde(device, affected) || recovery_key_acknowledged
+    !install_affects_fde(device, affected, composite_fde) || recovery_key_acknowledged
 }
 
 /// What the user reviewed and consented to.
@@ -726,6 +743,8 @@ pub struct Approved {
     pub device: FwDevice,
     pub release: FwRelease,
     pub affected: Vec<FwAffected>,
+    /// [`composite_fde_sibling`] at review time.
+    pub composite_fde: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -911,8 +930,8 @@ fn check_version_cabinets(approved: &FwRelease, releases: &[FwRelease]) -> Resul
 /// Checks fresh daemon data right before launching: the device must still
 /// be installable, still offer exactly the reviewed cabinet (same
 /// checksum) and no other cabinet of that version, and the set of other
-/// components it flashes must be unchanged. `fresh_affected` is computed
-/// from the fresh device list. `releases` are the upgrades still offered;
+/// components it flashes must be unchanged. `fresh_affected` and
+/// `fresh_composite_fde` are computed from the fresh device list. `releases` are the upgrades still offered;
 /// `all_releases` is `GetReleases` (downgrades, other branches and remotes
 /// included), which is what `fwupdmgr install <id> <version>` resolves the
 /// version against.
@@ -922,6 +941,7 @@ pub fn revalidate_install(
     releases: &[FwRelease],
     all_releases: &[FwRelease],
     fresh_affected: &[FwAffected],
+    fresh_composite_fde: bool,
     props: DaemonProps,
 ) -> Result<(), String> {
     let name = &approved.device.name;
@@ -940,6 +960,12 @@ pub fn revalidate_install(
     if fresh.affects_fde() != approved.device.affects_fde() {
         return Err(
             "The disk encryption impact of this update changed; review it again.".to_string(),
+        );
+    }
+    if fresh_composite_fde != approved.composite_fde {
+        return Err(
+            "The disk encryption impact of the composite device changed; review it again."
+                .to_string(),
         );
     }
     if let Some(block) = install_block(fresh, props, !releases.is_empty()) {
@@ -1713,13 +1739,62 @@ mod tests {
     }
 
     #[test]
+    fn a_composite_sibling_that_affects_fde_needs_the_acknowledgment() {
+        let mk = |id: &str, composite: &str, flags: u64| FwDevice {
+            id: id.into(),
+            composite_id: composite.into(),
+            flags,
+            ..device(flags)
+        };
+        let me = mk("me", "dock", device_flags::UPDATABLE);
+        let fde = device_flags::AFFECTS_FDE;
+        let devices = [
+            me.clone(),
+            mk("other-dock", "other", fde),
+            mk("plain", "dock", device_flags::UPDATABLE),
+        ];
+        assert!(!composite_fde_sibling(&me, &devices));
+        // Even a sibling that is not updatable (and so never listed as
+        // affected) counts.
+        let mut devices = devices.to_vec();
+        devices.push(mk("hub", "dock", fde));
+        assert!(composite_fde_sibling(&me, &devices));
+        assert!(!consent_complete(&me, &[], true, false));
+        assert!(consent_complete(&me, &[], true, true));
+        assert!(install_affects_fde(&me, &[], true));
+        // No composite id: nothing is shared, even with other id-less devices.
+        let lone = mk("lone", "", device_flags::UPDATABLE);
+        devices.push(mk("x", "", fde));
+        assert!(!composite_fde_sibling(&lone, &devices));
+        // A device is not its own sibling.
+        let own = mk("own", "dock", fde);
+        assert!(!composite_fde_sibling(&own, std::slice::from_ref(&own)));
+    }
+
+    #[test]
+    fn a_changed_composite_fde_impact_is_refused_before_launch() {
+        let device0 = device(device_flags::UPDATABLE);
+        let mut approved = approve(&device0, "2.0");
+        let rel = [release("2.0")];
+        let none = DaemonProps::default();
+        let check = |a: &Approved, now: bool| {
+            revalidate_install(a, Some(&device0), &rel, &rel, &[], now, none)
+        };
+        assert!(check(&approved, false).is_ok());
+        assert!(check(&approved, true).unwrap_err().contains("composite"));
+        approved.composite_fde = true;
+        assert!(check(&approved, true).is_ok());
+        assert!(check(&approved, false).is_err());
+    }
+
+    #[test]
     fn disk_encryption_needs_an_acknowledgment() {
         let plain = device(device_flags::UPDATABLE);
         let fde = device(device_flags::UPDATABLE | device_flags::AFFECTS_FDE);
-        assert!(consent_complete(&plain, &[], false));
-        assert!(consent_complete(&plain, &[], true));
-        assert!(!consent_complete(&fde, &[], false));
-        assert!(consent_complete(&fde, &[], true));
+        assert!(consent_complete(&plain, &[], false, false));
+        assert!(consent_complete(&plain, &[], false, true));
+        assert!(!consent_complete(&fde, &[], false, false));
+        assert!(consent_complete(&fde, &[], false, true));
         // Any affected component needs it too.
         let hub = FwAffected {
             affects_fde: true,
@@ -1728,10 +1803,11 @@ mod tests {
         assert!(!consent_complete(
             &plain,
             &[affected("x"), hub.clone()],
+            false,
             false
         ));
-        assert!(consent_complete(&plain, &[affected("x"), hub], true));
-        assert!(consent_complete(&plain, &[affected("x")], false));
+        assert!(consent_complete(&plain, &[affected("x"), hub], false, true));
+        assert!(consent_complete(&plain, &[affected("x")], false, false));
     }
 
     fn affected(id: &str) -> FwAffected {
@@ -1765,6 +1841,7 @@ mod tests {
             device: device.clone(),
             release: release(version),
             affected: Vec::new(),
+            composite_fde: false,
         }
     }
 
@@ -1854,12 +1931,20 @@ mod tests {
                 releases,
                 releases,
                 &[],
+                false,
                 p,
             )
         };
-        assert!(
-            revalidate_install(&approved, Some(&device0), &releases, &releases, &[], none).is_ok()
-        );
+        assert!(revalidate_install(
+            &approved,
+            Some(&device0),
+            &releases,
+            &releases,
+            &[],
+            false,
+            none
+        )
+        .is_ok());
         let fresh = Some(&device0);
         // An older approved release is fine as long as it is still offered.
         assert!(check(fresh, "1.5", &releases, none).is_ok());
@@ -1893,7 +1978,15 @@ mod tests {
         let approved = approve(&device0, "2.0");
         let none = DaemonProps::default();
         let check = |releases: &[FwRelease]| {
-            revalidate_install(&approved, Some(&device0), releases, releases, &[], none)
+            revalidate_install(
+                &approved,
+                Some(&device0),
+                releases,
+                releases,
+                &[],
+                false,
+                none,
+            )
         };
         // A different cabinet replaced the reviewed one.
         let swapped = [release_with("2.0", "evil")];
@@ -1908,11 +2001,17 @@ mod tests {
         // A release without a checksum cannot be pinned.
         let mut unpinned = approved.clone();
         unpinned.release.checksums.clear();
-        assert!(
-            revalidate_install(&unpinned, Some(&device0), &[release("2.0")], &[], &[], none)
-                .unwrap_err()
-                .contains("no checksum")
-        );
+        assert!(revalidate_install(
+            &unpinned,
+            Some(&device0),
+            &[release("2.0")],
+            &[],
+            &[],
+            false,
+            none
+        )
+        .unwrap_err()
+        .contains("no checksum"));
     }
 
     #[test]
@@ -1952,6 +2051,7 @@ mod tests {
                 &offered,
                 all,
                 &[],
+                false,
                 DaemonProps::default(),
             )
         };
@@ -1968,7 +2068,7 @@ mod tests {
         let none = DaemonProps::default();
         let offered = [release("1.2")];
         let check = |all: &[FwRelease]| {
-            revalidate_install(&approved, Some(&device0), &offered, all, &[], none)
+            revalidate_install(&approved, Some(&device0), &offered, all, &[], false, none)
         };
         assert!(check(&[release("1.2"), release("1.1")]).is_ok());
         // Same version on another branch/remote with another checksum.
@@ -1988,6 +2088,7 @@ mod tests {
             &offered_hex,
             &[release("0x0102"), release_with("0x102", "z")],
             &[],
+            false,
             none
         )
         .unwrap_err()
@@ -2007,6 +2108,7 @@ mod tests {
             &rel,
             &rel,
             &[],
+            false,
             DaemonProps::default()
         )
         .unwrap_err()
@@ -2021,7 +2123,7 @@ mod tests {
         let none = DaemonProps::default();
         let rel = [release("2.0")];
         let check = |now: &[FwAffected]| {
-            revalidate_install(&approved, Some(&device0), &rel, &rel, now, none)
+            revalidate_install(&approved, Some(&device0), &rel, &rel, now, false, none)
         };
         assert!(check(&[affected("a"), affected("b")]).is_ok());
         assert!(check(&[affected("a")]).is_err());

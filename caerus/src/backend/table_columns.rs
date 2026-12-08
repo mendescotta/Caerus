@@ -243,24 +243,47 @@ pub fn load(table: &str) -> Layout {
 /// write is done.
 type Job = (Option<PathBuf>, String, Option<std::sync::mpsc::Sender<()>>);
 
+/// What the writer thread is asked to do, in queue order.
+enum Msg {
+    Write(Job),
+    /// Reached only after every earlier write finished.
+    Barrier(std::sync::mpsc::Sender<()>),
+}
+
+#[cfg(test)]
+static TEST_WRITE_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn write_job((path, contents, done): Job) {
+    #[cfg(test)]
+    std::thread::sleep(std::time::Duration::from_millis(
+        TEST_WRITE_DELAY_MS.load(std::sync::atomic::Ordering::SeqCst),
+    ));
     crate::backend::user_dirs::save_setting(path, &contents);
     if let Some(done) = done {
         let _ = done.send(());
     }
 }
 
+fn handle(msg: Msg) {
+    match msg {
+        Msg::Write(job) => write_job(job),
+        Msg::Barrier(done) => {
+            let _ = done.send(());
+        }
+    }
+}
+
 /// One writer thread for every save, so writes land in the order they were
 /// queued. `None` if the thread cannot be started; callers then write inline.
-fn writer() -> Option<&'static std::sync::mpsc::Sender<Job>> {
-    static WRITER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Job>>> =
+fn writer() -> Option<&'static std::sync::mpsc::Sender<Msg>> {
+    static WRITER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Msg>>> =
         std::sync::OnceLock::new();
     WRITER
         .get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<Job>();
+            let (tx, rx) = std::sync::mpsc::channel::<Msg>();
             std::thread::Builder::new()
                 .name("caerus-columns-writer".into())
-                .spawn(move || rx.into_iter().for_each(write_job))
+                .spawn(move || rx.into_iter().for_each(handle))
                 .ok()
                 .map(|_| tx)
         })
@@ -274,14 +297,15 @@ fn submit(table: &str, layout: &Layout, wait: bool) {
     }
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let job: Job = (path(table), serialize(layout), wait.then_some(done_tx));
-    match writer().map(|w| w.send(job)) {
+    match writer().map(|w| w.send(Msg::Write(job))) {
         Some(Ok(())) => {
             if wait {
                 let _ = done_rx.recv();
             }
         }
         // No writer thread: write here rather than lose the setting.
-        Some(Err(std::sync::mpsc::SendError(job))) => write_job(job),
+        Some(Err(std::sync::mpsc::SendError(Msg::Write(job)))) => write_job(job),
+        Some(Err(_)) => {}
         None => write_job((path(table), serialize(layout), None)),
     }
 }
@@ -290,6 +314,15 @@ fn submit(table: &str, layout: &Layout, wait: bool) {
 /// by a background thread, in order with every other save.
 pub fn save_queued(table: &str, layout: &Layout) {
     submit(table, layout, false);
+}
+
+/// Returns once every save queued so far has been written. For window
+/// close: a debounced save may already have been handed to the writer.
+pub fn flush() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(Ok(())) = writer().map(|w| w.send(Msg::Barrier(tx))) {
+        let _ = rx.recv();
+    }
 }
 
 /// Saves and returns once the file is written, after any queued saves. For
@@ -497,6 +530,26 @@ mod tests {
         }
         save("q", &layout(true));
         assert_eq!(load("q"), layout(true));
+        set_test_dir(None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn flush_waits_for_a_queued_write_that_is_still_in_flight() {
+        let dir = std::env::temp_dir().join(format!("caerus-table-f-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        set_test_dir(Some(dir.clone()));
+        let layout = Layout {
+            columns: vec![choice("name", false, None)],
+            sort: None,
+        };
+        TEST_WRITE_DELAY_MS.store(400, std::sync::atomic::Ordering::SeqCst);
+        save_queued("f", &layout);
+        // The worker is still delayed: nothing has landed yet.
+        assert_eq!(load("f"), Layout::default());
+        flush();
+        TEST_WRITE_DELAY_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(load("f"), layout);
         set_test_dir(None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
