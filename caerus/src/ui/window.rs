@@ -2666,6 +2666,12 @@ fn dispatch_action(state: &Rc<WindowState>, action: crate::ui::filter_sidebar::S
         SidebarAction::History => {
             crate::ui::history_dialog::show(Some(state.window.upcast_ref()));
         }
+        SidebarAction::ConfigFiles => {
+            crate::ui::config_files_dialog::show(
+                Some(state.window.upcast_ref()),
+                &state.session_dyn,
+            );
+        }
         SidebarAction::ManageRepos => {
             let state_for_reload = state.clone();
             crate::ui::repo_manager::show(

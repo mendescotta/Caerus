@@ -81,8 +81,13 @@ pub fn close_button(outer: &gtk::Box, dlg: &gtk::Window, margin_top: i32) -> gtk
     close_btn.set_halign(gtk::Align::End);
     close_btn.set_margin_top(margin_top);
     outer.append(&close_btn);
-    let dlg = dlg.clone();
-    close_btn.connect_clicked(move |_| dlg.destroy());
+    // Weak: a handler on a child that owns its window would keep it alive.
+    let dlg = dlg.downgrade();
+    close_btn.connect_clicked(move |_| {
+        if let Some(dlg) = dlg.upgrade() {
+            dlg.destroy();
+        }
+    });
     close_btn
 }
 

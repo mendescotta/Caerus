@@ -1,6 +1,7 @@
 pub mod custom_filters;
 pub mod history;
 pub mod package;
+pub mod pending_configs;
 #[cfg(all(feature = "apk", feature = "xbps"))]
 compile_error!("features `apk` and `xbps` are mutually exclusive; select one package backend");
 
@@ -19,6 +20,8 @@ pub mod user_dirs;
 #[allow(unsafe_code)]
 mod xbps_ffi;
 
+#[path = "../../../shared/confnew.rs"]
+pub mod confnew;
 #[cfg(feature = "flatpak")]
 #[path = "../../../shared/flatpak_args.rs"]
 pub mod flatpak_args;

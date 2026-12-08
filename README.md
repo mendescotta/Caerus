@@ -18,6 +18,9 @@ Discover groups applications available from your enabled repositories:
 - Filter by state, repository or custom exclude patterns
 - Install, upgrade, remove, purge, force remove, hold and repo-lock
 - Full system upgrade, orphan removal, cache cleanup, kernel purge
+- Configuration files: review the `.new-<version>` (XBPS) or `.apk-new` (APK) files
+  left next to configuration you modified, see a diff, then use the new version
+  (yours is kept as `.caerus-old`) or keep yours
 - Repository and alternatives management; package details show where an installed
   package came from (XBPS) and every repository copy with its version
 - Dependency-aware previews before anything is applied; mixed changes are

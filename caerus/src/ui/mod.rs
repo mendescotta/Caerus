@@ -6,6 +6,7 @@ pub mod appimage_page;
 pub mod appimage_page;
 pub mod apply_confirm;
 pub mod apply_dialog;
+pub mod config_files_dialog;
 pub mod custom_filters_dialog;
 pub mod deps_confirm;
 pub mod detail_pane;
