@@ -65,12 +65,14 @@ pub struct Transaction {
     inner: Rc<Inner>,
 }
 
-/// Whether any command of a batch can write the package database; the
-/// configuration-file verbs only touch files under `/etc`.
+/// Whether any command of a batch can write the native package database. The
+/// configuration-file verbs only touch files under `/etc` and the Flatpak
+/// verbs only touch Flatpak installations, so neither takes the guard.
 fn batch_touches_package_database(commands: &[String]) -> bool {
-    commands
-        .iter()
-        .any(|command| !command.starts_with("CONFNEW_"))
+    commands.iter().any(|command| {
+        let verb = command.split(' ').next().unwrap_or_default();
+        !verb.starts_with("CONFNEW_") && !verb.starts_with("FLATPAK_")
+    })
 }
 
 impl Transaction {
@@ -182,11 +184,10 @@ impl Transaction {
             on_finished(true);
             return;
         }
-        // A helper batch that writes the package database is a Caerus-run
-        // transaction: the watcher must not mistake its writes for outside
-        // changes. Configuration-file batches never touch it, and their
-        // completion does not reload packages, so a pending external change
-        // must survive them.
+        // A helper batch that writes the native package database is a
+        // Caerus-run transaction: the watcher must not mistake its writes for
+        // outside changes. Configuration-file and Flatpak-only batches never
+        // touch it, so a pending external change must survive them.
         let txn = batch_touches_package_database(&commands)
             .then(crate::backend::db_watch::TxnGuard::begin);
         let on_finished = move |ok: bool| {
@@ -767,6 +768,35 @@ mod tests {
             confnew("CONFNEW_ACCEPT"),
             "REMOVE hello".to_string()
         ]));
+    }
+
+    #[test]
+    fn flatpak_only_batches_leave_pending_database_events_intact() {
+        use crate::backend::db_watch::{txn_activity, ChangeTracker, Step};
+        let flatpak = |v: &str| format!("{v} flathub org.example.App");
+        assert!(!batch_touches_package_database(&[flatpak(
+            "FLATPAK_INSTALL"
+        )]));
+        assert!(!batch_touches_package_database(&[
+            flatpak("FLATPAK_UPDATE"),
+            flatpak("FLATPAK_REMOVE"),
+            "FLATPAK_REMOTE_ADD flathub https://example.org/f.flatpakrepo".to_string(),
+        ]));
+        assert!(batch_touches_package_database(&[
+            flatpak("FLATPAK_UPDATE"),
+            "UPDATE hello".to_string()
+        ]));
+
+        let tracker = ChangeTracker::default();
+        let activity = txn_activity();
+        assert!(tracker.on_event(0, &activity));
+        let txn = Transaction::without_poll();
+        // Busy: the batch is queued without spawning a helper.
+        txn.inner.state.set(TxnState::Busy);
+        txn.run_batch(vec![flatpak("FLATPAK_UPDATE")], |_| {});
+        assert!(!activity.running());
+        assert_eq!(activity.last_end(), None);
+        assert_eq!(tracker.step(60_000, &activity, false), Step::Reload);
     }
 
     #[test]

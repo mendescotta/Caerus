@@ -251,7 +251,8 @@ enum Msg {
 }
 
 #[cfg(test)]
-static TEST_WRITE_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static TEST_WRITE_DELAY_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 fn write_job((path, contents, done): Job) {
     #[cfg(test)]

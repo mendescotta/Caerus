@@ -1816,6 +1816,92 @@ fn update_results(inner: &Inner) {
 }
 
 #[cfg(test)]
+mod layout_flush_tests {
+    use super::*;
+    use crate::backend::table_columns::{self, TEST_WRITE_DELAY_MS};
+    use std::sync::atomic::Ordering;
+
+    fn pump(duration: std::time::Duration) {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + duration;
+        while std::time::Instant::now() < deadline {
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Restores the writer's delay and the scratch directory, even on panic.
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            TEST_WRITE_DELAY_MS.store(0, Ordering::SeqCst);
+            table_columns::flush();
+            table_columns::set_test_dir(None);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn closing_waits_for_a_column_layout_the_debounce_already_queued() {
+        crate::ui::run_on_gtk_thread(|| {
+            let dir = std::env::temp_dir().join(format!(
+                "caerus-columns-flush-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let _scratch = Scratch(dir.clone());
+            table_columns::set_test_dir(Some(dir.clone()));
+            let file = dir.join(format!("columns-{COLUMNS_TABLE}.conf"));
+
+            let list = PackageList::new(PackageStore::new());
+            // Let any save from building the view land, then start clean.
+            pump(std::time::Duration::from_millis(600));
+            list.flush_column_layout();
+            let _ = std::fs::remove_file(&file);
+
+            let view = list.inner.column_view.borrow().clone().unwrap();
+            let sizes = view
+                .columns()
+                .iter::<gtk::ColumnViewColumn>()
+                .flatten()
+                .find(|column| column.title().as_deref() == Some("Download Size"))
+                .unwrap();
+            let wanted = !sizes.is_visible();
+
+            TEST_WRITE_DELAY_MS.store(500, Ordering::SeqCst);
+            sizes.set_visible(wanted);
+            // The debounce fires and hands the layout to the delayed writer.
+            pump(std::time::Duration::from_millis(550));
+            assert!(
+                list.inner.column_save.borrow().is_none(),
+                "the debounce should have fired"
+            );
+            assert!(
+                !file.exists(),
+                "the delayed writer must not have finished yet"
+            );
+
+            list.flush_column_layout();
+            assert!(file.exists(), "window close must wait for the queued write");
+            let saved = table_columns::load(COLUMNS_TABLE);
+            let column = saved
+                .columns
+                .iter()
+                .find(|c| c.key == "download-size")
+                .expect("the saved layout lists the column");
+            assert_eq!(column.visible, wanted);
+        });
+    }
+}
+
+#[cfg(test)]
 mod search_tests {
     use super::*;
     #[test]
