@@ -1,3 +1,4 @@
+pub mod accent;
 pub mod alternatives_dialog;
 #[cfg(feature = "appimage")]
 pub mod appimage_page;

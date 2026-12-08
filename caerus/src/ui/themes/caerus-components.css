@@ -50,7 +50,7 @@ window.caerus-themed,
 .caerus-themed .section-header { opacity: 1; color: @caerus_dim; }
 .caerus-themed link,
 .caerus-themed label.link,
-.caerus-themed button.link { color: @caerus_accent; }
+.caerus-themed button.link { color: @caerus_accent_text; }
 .caerus-themed separator { background: alpha(@caerus_text, 0.1); }
 .caerus-themed paned > separator { background: @caerus_border; }
 
@@ -96,12 +96,12 @@ window.caerus-themed,
 .caerus-themed button.suggested-action label,
 .caerus-themed button.suggested-action image { color: @caerus_accent_fg; }
 .caerus-themed button.suggested-action:hover {
-  background-color: @caerus_accent;
-  background-image: linear-gradient(alpha(white, 0.14), alpha(white, 0.14));
+  background-color: @caerus_accent_hover;
+  background-image: none;
 }
 .caerus-themed button.suggested-action:active {
-  background-color: @caerus_accent;
-  background-image: linear-gradient(alpha(black, 0.14), alpha(black, 0.14));
+  background-color: @caerus_accent_active;
+  background-image: none;
 }
 .caerus-themed button.suggested-action:disabled { background: alpha(@caerus_accent, 0.2); }
 .caerus-themed button.suggested-action:disabled label,
@@ -307,7 +307,7 @@ window.caerus-themed,
 .caerus-themed .workflow-navigation button:hover { background: alpha(@caerus_text, 0.08); }
 .caerus-themed .workflow-navigation button:checked {
   background: alpha(@caerus_accent, 0.2);
-  color: @caerus_accent;
+  color: @caerus_accent_text;
 }
 .caerus-themed .category-tile,
 .caerus-themed .app-card {
@@ -323,7 +323,7 @@ window.caerus-themed,
 .caerus-themed button.inline-link {
   background: transparent;
   border: none;
-  color: @caerus_accent;
+  color: @caerus_accent_text;
 }
 .caerus-themed .icon-btn { background: @caerus_control; border: 1px solid @caerus_border; }
 .caerus-themed .icon-btn:hover { background: @caerus_control_hover; }
@@ -350,7 +350,7 @@ window.caerus-themed,
 }
 .caerus-themed .update-chip:checked {
   background: alpha(@caerus_accent, 0.2);
-  color: @caerus_accent;
+  color: @caerus_accent_text;
 }
 .caerus-themed .updates-card-title { padding: 16px 20px 2px; font-size: 1.05em; }
 .caerus-themed .updates-card-sub { padding: 0 20px 10px; }
@@ -358,7 +358,7 @@ window.caerus-themed,
 .caerus-themed .action-bar { padding: 14px 20px; }
 .caerus-themed .overall-card { border-radius: 16px; padding: 18px 20px; }
 .caerus-themed .overall-title { font-size: 1.1em; }
-.caerus-themed .overall-pct { font-size: 1.7em; font-weight: 700; color: @caerus_accent; }
+.caerus-themed .overall-pct { font-size: 1.7em; font-weight: 700; color: @caerus_accent_text; }
 .caerus-themed .overall-ok .overall-pct { color: @success_color; }
 .caerus-themed .overall-warn .overall-pct { color: @warning_color; }
 .caerus-themed .overall-err .overall-pct { color: @error_color; }
@@ -366,14 +366,14 @@ window.caerus-themed,
   background: alpha(@caerus_text, 0.08);
   color: @caerus_dim;
 }
-.caerus-themed .phase-chip.active { background: alpha(@caerus_accent, 0.22); color: @caerus_accent; }
+.caerus-themed .phase-chip.active { background: alpha(@caerus_accent, 0.22); color: @caerus_accent_text; }
 .caerus-themed .phase-chip.done { background: alpha(@success_color, 0.18); color: @success_color; }
 .caerus-themed .phase-chip.err { background: alpha(@error_color, 0.18); color: @error_color; }
 .caerus-themed .urow:not(:last-child) { border-bottom: 1px solid alpha(@caerus_text, 0.07); }
 .caerus-themed .pkg-status.done { color: @success_color; }
 .caerus-themed .pkg-status.warn { color: @warning_color; }
 .caerus-themed .pkg-status.failed { color: @error_color; }
-.caerus-themed .pkg-status.accent { color: @caerus_accent; }
+.caerus-themed .pkg-status.accent { color: @caerus_accent_text; }
 
 /* ---- Toasts --------------------------------------------------------------- */
 .caerus-themed .toast-card {

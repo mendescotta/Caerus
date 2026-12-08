@@ -40,7 +40,9 @@ Discover groups applications available from your enabled repositories:
   the pending-changes review
 - Color scheme setting (System, Light, Dark) that also works without a desktop
   portal, plus an optional built-in green theme with light and dark variants
-  (off by default; plain-GTK build only)
+  (off by default; plain-GTK build only) that follows the desktop accent
+  colour (your GTK 4 `accent_bg_color`, else the portal accent) unless
+  "Use desktop accent colour" is turned off
 - Progress card with phases and collapsible output when applying changes, and
   toasts for results that do not need a dialog
 - Flatpak browsing, install, update and remove, plus a remote manager (add,

@@ -5,6 +5,8 @@
 //! desktop's dark/light preference lives here. The scheme-resolution order is a
 //! pure function (`resolve_system`) so it can be tested without a display.
 //!
+//! The built-in theme can follow the desktop accent colour (`accent.rs`).
+//!
 //! The approach to the built-in theme (taking the desktop GTK theme out of the
 //! picture, loading libgtk's embedded base stylesheet, scoping every component
 //! rule under a root class) is adapted from Shelly's `services/theme.zig`
@@ -180,6 +182,7 @@ pub use imp::{apply, style_toplevel};
 mod imp {
     use super::resolve::{self, Reports, Source};
     use super::{BuiltinTheme, ColorScheme, ROOT_CLASS};
+    use crate::ui::accent::{self, Outcome, Rgb};
     use gio::prelude::*;
     use gtk::prelude::*;
     use std::cell::{Cell, RefCell};
@@ -234,6 +237,16 @@ mod imp {
         gnome: Option<gio::Settings>,
         portal: Option<u32>,
         portal_connection: Option<gio::DBusConnection>,
+        use_accent: bool,
+        css_accent: Option<Rgb>,
+        portal_accent: Option<Rgb>,
+        accent_provider: Option<gtk::CssProvider>,
+        accent_loaded: Option<String>,
+        accent_warned: Option<Rgb>,
+        accent_monitor: Option<gio::FileMonitor>,
+        monitor_on_dir: bool,
+        css_files: Vec<String>,
+        accent_sources: bool,
     }
 
     thread_local! {
@@ -253,18 +266,34 @@ mod imp {
             gnome: None,
             portal: None,
             portal_connection: None,
+            use_accent: true,
+            css_accent: None,
+            portal_accent: None,
+            accent_provider: None,
+            accent_loaded: None,
+            accent_warned: None,
+            accent_monitor: None,
+            monitor_on_dir: false,
+            css_files: Vec::new(),
+            accent_sources: false,
         }) };
+        /// Bumped on every user-CSS change; a debounce timer acts only if no
+        /// newer change arrived.
+        static CSS_EVENTS: Cell<u32> = const { Cell::new(0) };
+        #[cfg(test)]
+        static TEST_CSS_ACCENT: Cell<Option<Option<Rgb>>> = const { Cell::new(None) };
         /// Set while this module writes GtkSettings, so the notify handlers
         /// it triggers do not re-enter.
         static APPLYING: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Apply the saved choices (first call) or a live change from settings.
-    pub fn apply(scheme: ColorScheme, theme: BuiltinTheme) {
+    pub fn apply(scheme: ColorScheme, theme: BuiltinTheme, desktop_accent: bool) {
         let first = STATE.with(|s| {
             let mut st = s.borrow_mut();
             st.scheme = scheme;
             st.theme = theme;
+            st.use_accent = desktop_accent;
             !st.watchers_started
         });
         if first {
@@ -298,6 +327,11 @@ mod imp {
     }
 
     #[cfg(test)]
+    fn accent_active() -> bool {
+        STATE.with(|s| s.borrow().accent_provider.is_some())
+    }
+
+    #[cfg(test)]
     pub fn is_dark() -> bool {
         STATE.with(|s| s.borrow().dark)
     }
@@ -317,7 +351,7 @@ mod imp {
             Vec::<String>::new(),
             "theme sheets must parse"
         );
-        apply(ColorScheme::System, BuiltinTheme::System);
+        apply(ColorScheme::System, BuiltinTheme::System, true);
         let desktop_theme = settings.gtk_theme_name();
         let desktop_scheme = raw_interface_scheme();
         let desktop_dark = is_dark();
@@ -328,7 +362,7 @@ mod imp {
             "system mode adds no class"
         );
 
-        apply(ColorScheme::Light, BuiltinTheme::Caerus);
+        apply(ColorScheme::Light, BuiltinTheme::Caerus, true);
         assert!(
             early.has_css_class(ROOT_CLASS),
             "existing toplevels get the class"
@@ -347,7 +381,7 @@ mod imp {
             assert_eq!(read_interface_scheme(&settings), Some(3));
         }
 
-        apply(ColorScheme::Dark, BuiltinTheme::Caerus);
+        apply(ColorScheme::Dark, BuiltinTheme::Caerus, true);
         assert!(is_dark());
         assert!(late.has_css_class(ROOT_CLASS));
         if has_interface_scheme(&settings) {
@@ -355,7 +389,7 @@ mod imp {
         }
 
         // A forced scheme without the built-in theme leaves the desktop theme alone.
-        apply(ColorScheme::Light, BuiltinTheme::System);
+        apply(ColorScheme::Light, BuiltinTheme::System, true);
         assert!(!early.has_css_class(ROOT_CLASS));
         assert!(!late.has_css_class(ROOT_CLASS));
         assert_eq!(
@@ -364,9 +398,35 @@ mod imp {
             "the theme pin is released"
         );
 
-        apply(ColorScheme::System, BuiltinTheme::Caerus);
+        apply(ColorScheme::System, BuiltinTheme::Caerus, true);
         assert_eq!(is_dark(), desktop_dark, "System follows the desktop again");
-        apply(ColorScheme::System, BuiltinTheme::System);
+        // The accent provider exists only with the built-in theme and the
+        // option on, and only while a usable desktop accent is known.
+        TEST_CSS_ACCENT.set(Some(Some(Rgb(0x35, 0x84, 0xe4))));
+        apply(ColorScheme::System, BuiltinTheme::System, true);
+        assert!(
+            STATE.with(|s| !s.borrow().accent_sources),
+            "nothing is read while the built-in theme is off"
+        );
+        apply(ColorScheme::Light, BuiltinTheme::Caerus, true);
+        assert!(accent_active(), "desktop accent applied");
+        apply(ColorScheme::Light, BuiltinTheme::Caerus, false);
+        assert!(!accent_active(), "option off keeps the green");
+        apply(ColorScheme::Light, BuiltinTheme::Caerus, true);
+        assert!(accent_active());
+        apply(ColorScheme::Light, BuiltinTheme::System, true);
+        assert!(!accent_active(), "no accent without the built-in theme");
+        apply(ColorScheme::Light, BuiltinTheme::Caerus, false);
+        assert!(
+            STATE.with(|s| !s.borrow().accent_sources),
+            "nothing is read while the option is off"
+        );
+        TEST_CSS_ACCENT.set(Some(Some(accent::WHITE)));
+        apply(ColorScheme::Light, BuiltinTheme::Caerus, true);
+        assert!(!accent_active(), "unreadable accent falls back");
+        TEST_CSS_ACCENT.set(None);
+        apply(ColorScheme::System, BuiltinTheme::Caerus, true);
+        apply(ColorScheme::System, BuiltinTheme::System, true);
         assert_eq!(settings.gtk_theme_name(), desktop_theme);
         assert_eq!(
             raw_interface_scheme(),
@@ -574,14 +634,24 @@ mod imp {
             None,
             gio::DBusSignalFlags::NONE,
             |_conn, _sender, _path, _iface, _signal, params| {
-                if params.n_children() == 3
-                    && params.child_value(0).str() == Some("org.freedesktop.appearance")
-                    && params.child_value(1).str() == Some("color-scheme")
+                if params.n_children() != 3
+                    || params.child_value(0).str() != Some("org.freedesktop.appearance")
                 {
-                    if let Some(value) = unwrap_variant(params.child_value(2)).get::<u32>() {
-                        STATE.with(|s| s.borrow_mut().portal = Some(value));
+                    return;
+                }
+                match params.child_value(1).str() {
+                    Some("color-scheme") => {
+                        if let Some(value) = unwrap_variant(params.child_value(2)).get::<u32>() {
+                            STATE.with(|s| s.borrow_mut().portal = Some(value));
+                            on_external_change();
+                        }
+                    }
+                    Some("accent-color") => {
+                        let value = portal_accent_value(&params.child_value(2));
+                        STATE.with(|s| s.borrow_mut().portal_accent = value);
                         on_external_change();
                     }
+                    _ => {}
                 }
             },
         );
@@ -590,6 +660,203 @@ mod imp {
             st.portal = initial;
             st.portal_connection = Some(connection);
         });
+    }
+
+    /// The portal's `accent-color`: `(ddd)`, each 0..1; out of range = none.
+    fn portal_accent_value(value: &glib::Variant) -> Option<Rgb> {
+        let (r, g, b) = unwrap_variant(value.clone()).get::<(f64, f64, f64)>()?;
+        accent::portal_accent(r, g, b)
+    }
+
+    // ---- desktop accent --------------------------------------------------
+
+    const GTK_DIR_NAME: &str = "gtk-4.0";
+
+    fn user_gtk_dir() -> std::path::PathBuf {
+        glib::user_config_dir().join(GTK_DIR_NAME)
+    }
+
+    /// The user's GTK 4 CSS accent. Tests substitute a value so they never
+    /// read the real configuration.
+    fn read_user_css() -> accent::CssScan {
+        #[cfg(test)]
+        if let Some(accent) = TEST_CSS_ACCENT.get() {
+            return accent::CssScan {
+                accent,
+                files: Vec::new(),
+            };
+        }
+        accent::scan_user_css(&user_gtk_dir())
+    }
+
+    /// Start everything the desktop accent needs: read the user CSS, watch
+    /// it, and ask the portal. Runs only while the built-in theme and the
+    /// option are both on, so nothing is read or asked otherwise.
+    fn start_accent_sources(st: &mut State) {
+        st.accent_sources = true;
+        let scan = read_user_css();
+        st.css_accent = scan.accent;
+        st.css_files = scan.files;
+        arm_monitor(st);
+        request_portal_accent(st);
+    }
+
+    fn stop_accent_sources(st: &mut State) {
+        st.accent_sources = false;
+        st.accent_monitor = None;
+        st.css_accent = None;
+        st.css_files.clear();
+        st.portal_accent = None;
+    }
+
+    /// Ask the portal for `accent-color` without blocking: a portal that
+    /// answers the scheme but stalls here must not hold up the window.
+    fn request_portal_accent(st: &State) {
+        let Some(connection) = st.portal_connection.as_ref() else {
+            return;
+        };
+        connection.call(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Settings",
+            "Read",
+            Some(&("org.freedesktop.appearance", "accent-color").to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            5000,
+            gio::Cancellable::NONE,
+            |reply| {
+                let value = reply
+                    .ok()
+                    .and_then(|r| portal_accent_value(&r.child_value(0)));
+                let wanted = STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    if st.accent_sources {
+                        st.portal_accent = value;
+                    }
+                    st.accent_sources
+                });
+                if wanted {
+                    on_external_change();
+                }
+            },
+        );
+    }
+
+    /// Watch `~/.config/gtk-4.0` (catches editors that replace a file) or,
+    /// while it does not exist yet, `~/.config` for its creation.
+    fn arm_monitor(st: &mut State) {
+        let exists = user_gtk_dir().is_dir();
+        if st.accent_monitor.is_some() && st.monitor_on_dir == exists {
+            return;
+        }
+        let watched = if exists {
+            user_gtk_dir()
+        } else {
+            glib::user_config_dir()
+        };
+        let monitor = gio::File::for_path(watched)
+            .monitor_directory(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
+            .ok();
+        if let Some(monitor) = &monitor {
+            monitor.connect_changed(|_, file, other, _| {
+                let name = |f: Option<&gio::File>| {
+                    f.and_then(FileExt::basename)
+                        .and_then(|n| n.to_str().map(str::to_owned))
+                };
+                let relevant = STATE.with(|s| match s.try_borrow() {
+                    Ok(st) => [name(Some(file)), name(other)]
+                        .iter()
+                        .flatten()
+                        .any(|n| accent::change_is_relevant(n, &st.css_files, GTK_DIR_NAME)),
+                    Err(_) => true,
+                });
+                if relevant {
+                    schedule_css_reload();
+                }
+            });
+        }
+        st.accent_monitor = monitor;
+        st.monitor_on_dir = exists;
+    }
+
+    fn schedule_css_reload() {
+        let ticket = CSS_EVENTS.get().wrapping_add(1);
+        CSS_EVENTS.set(ticket);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+            if CSS_EVENTS.get() != ticket || !STATE.with(|s| s.borrow().accent_sources) {
+                return;
+            }
+            let scan = read_user_css();
+            STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                if st.accent_sources {
+                    st.css_accent = scan.accent;
+                    st.css_files = scan.files;
+                    arm_monitor(&mut st);
+                }
+            });
+            on_external_change();
+        });
+    }
+
+    /// Install, update or remove the accent override sheet. Only
+    /// accent-related colours are overridden, above the theme sheet.
+    fn apply_accent(st: &mut State, display: &gtk::gdk::Display) {
+        let wanted = st.theme == BuiltinTheme::Caerus && st.use_accent;
+        if wanted && !st.accent_sources {
+            start_accent_sources(st);
+        } else if !wanted && st.accent_sources {
+            stop_accent_sources(st);
+        }
+        let outcome = if wanted {
+            let palette = if st.dark { DARK_PALETTE } else { LIGHT_PALETTE };
+            accent::resolve(
+                st.css_accent,
+                st.portal_accent,
+                st.dark,
+                &accent::palette_surfaces(palette),
+            )
+        } else {
+            Outcome::NoSource
+        };
+        // Warn once per unreadable colour, not on every refresh.
+        let unreadable = match outcome {
+            Outcome::Unreadable(c) => Some(c),
+            _ => None,
+        };
+        if unreadable.is_some() && unreadable != st.accent_warned {
+            eprintln!(
+                "caerus: desktop accent {} is not readable on the {} theme; keeping the \
+                 built-in green",
+                unreadable.map(Rgb::hex).unwrap_or_default(),
+                if st.dark { "dark" } else { "light" }
+            );
+        }
+        st.accent_warned = unreadable;
+        let Outcome::Desktop(chosen) = outcome else {
+            if let Some(provider) = st.accent_provider.take() {
+                gtk::style_context_remove_provider_for_display(display, &provider);
+            }
+            st.accent_loaded = None;
+            return;
+        };
+        let sheet = accent::override_css(chosen);
+        if st.accent_loaded.as_deref() == Some(sheet.as_str()) && st.accent_provider.is_some() {
+            return;
+        }
+        let provider = st.accent_provider.get_or_insert_with(|| {
+            let provider = gtk::CssProvider::new();
+            // Just above the theme sheet (USER + 1).
+            gtk::style_context_add_provider_for_display(
+                display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_USER + 2,
+            );
+            provider
+        });
+        provider.load_from_string(&sheet);
+        st.accent_loaded = Some(sheet);
     }
 
     // ---- built-in theme --------------------------------------------------
@@ -695,7 +962,9 @@ mod imp {
                 st.theme_provider = Some(provider);
             }
             set_root_class(true);
+            apply_accent(st, display);
         } else {
+            apply_accent(st, display);
             if let Some(provider) = st.theme_provider.take() {
                 gtk::style_context_remove_provider_for_display(display, &provider);
             }
@@ -722,7 +991,7 @@ mod imp {
 
     /// The libadwaita build only maps the color scheme onto `AdwStyleManager`;
     /// the built-in theme is not offered here.
-    pub fn apply(scheme: ColorScheme, _theme: BuiltinTheme) {
+    pub fn apply(scheme: ColorScheme, _theme: BuiltinTheme, _desktop_accent: bool) {
         adw::StyleManager::default().set_color_scheme(match scheme {
             // `Default` behaves like the `PreferLight` set at startup.
             ColorScheme::System => adw::ColorScheme::Default,
@@ -737,11 +1006,11 @@ mod imp {
     #[cfg(test)]
     pub fn smoke_test_theme_switching() {
         let manager = adw::StyleManager::default();
-        apply(ColorScheme::Dark, BuiltinTheme::Caerus);
+        apply(ColorScheme::Dark, BuiltinTheme::Caerus, true);
         assert!(manager.is_dark());
-        apply(ColorScheme::Light, BuiltinTheme::Caerus);
+        apply(ColorScheme::Light, BuiltinTheme::Caerus, true);
         assert!(!manager.is_dark());
-        apply(ColorScheme::System, BuiltinTheme::System);
+        apply(ColorScheme::System, BuiltinTheme::System, true);
         assert_eq!(manager.color_scheme(), adw::ColorScheme::Default);
     }
 }
