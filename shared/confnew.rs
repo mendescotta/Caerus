@@ -161,18 +161,6 @@ impl Identity {
             ctime_ns: time(ctime)?,
         })
     }
-
-    /// Everything but the change time: what must hold after the helper's own
-    /// backup hard link bumped the base's ctime.
-    pub fn same_except_ctime(&self, other: &Self) -> bool {
-        Self {
-            ctime_ns: 0,
-            ..*self
-        } == Self {
-            ctime_ns: 0,
-            ..*other
-        }
-    }
 }
 
 /// The helper line for accepting: `CONFNEW_ACCEPT <path> <pending> <base|->`.

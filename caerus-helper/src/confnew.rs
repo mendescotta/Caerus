@@ -18,8 +18,8 @@
 //!
 //! Accepting never leaves the active path missing and never touches the
 //! pending file until the end: the old base is preserved as
-//! `<base>.caerus-old` by hard link (or a copy when linking is not possible),
-//! the new content is copied into a private same-directory staging file with
+//! `<base>.caerus-old` by copy (a hard link would bump the base's ctime and
+//! hide an in-place edit), the new content is copied into a private same-directory staging file with
 //! the final owner and mode, fsynced, and published with one `rename` over
 //! the base; only then is the pending file removed. A failure before the
 //! publish leaves the base and the pending file exactly as they were.
@@ -50,8 +50,6 @@ pub struct Environment {
     dir_uid: u32,
     /// Owner required of the pending file.
     file_uid: u32,
-    /// Try `link()` for the backup before copying.
-    allow_hard_links: bool,
     /// Tests only: make the publishing rename fail.
     #[cfg(test)]
     fail_publish: bool,
@@ -64,6 +62,7 @@ pub struct Environment {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
+    AfterBackup,
     AfterStaging,
     BeforePublish,
     BeforeRemove,
@@ -76,7 +75,6 @@ impl Environment {
             root: PathBuf::from("/"),
             dir_uid: 0,
             file_uid: 0,
-            allow_hard_links: true,
             #[cfg(test)]
             fail_publish: false,
             #[cfg(test)]
@@ -287,38 +285,26 @@ struct Backup {
     guard: Temp,
 }
 
-/// Preserves the current base (a hard link, or a copy) without moving it.
-fn back_up_base(
-    env: &Environment,
-    target: &Target,
-    base_meta: &Metadata,
-) -> Result<Backup, String> {
+/// Preserves the current base (by copy, which leaves its ctime alone) without moving it.
+fn back_up_base(target: &Target, base_meta: &Metadata) -> Result<Backup, String> {
     // Renaming over a symlink would replace it, but over a directory it fails.
     regular_file_meta(&old_copy(&target.base))?;
     let temp = sibling(&target.base, "bak");
     let guard = Temp(Some(temp.clone()));
-    let linked = env.allow_hard_links
-        && fs::hard_link(&target.base, &temp).is_ok()
-        && fs::symlink_metadata(&temp)
-            .is_ok_and(|m| m.dev() == base_meta.dev() && m.ino() == base_meta.ino());
-    if !linked {
-        // `link` may have created something else; start from nothing.
-        let _ = fs::remove_file(&temp);
-        let mut source = File::open(&target.base)
-            .map_err(|e| format!("cannot read {}: {e}", target.base.display()))?;
-        let opened = source
-            .metadata()
-            .map_err(|e| format!("{}: {e}", target.base.display()))?;
-        if opened.dev() != base_meta.dev() || opened.ino() != base_meta.ino() {
-            return Err(format!("{} {CHANGED}", target.base.display()));
-        }
-        write_staging(
-            &temp,
-            &mut source,
-            (base_meta.uid(), base_meta.gid()),
-            base_meta.mode(),
-        )?;
+    let mut source = File::open(&target.base)
+        .map_err(|e| format!("cannot read {}: {e}", target.base.display()))?;
+    let opened = source
+        .metadata()
+        .map_err(|e| format!("{}: {e}", target.base.display()))?;
+    if opened.dev() != base_meta.dev() || opened.ino() != base_meta.ino() {
+        return Err(format!("{} {CHANGED}", target.base.display()));
     }
+    write_staging(
+        &temp,
+        &mut source,
+        (base_meta.uid(), base_meta.gid()),
+        base_meta.mode(),
+    )?;
     Ok(Backup { temp, guard })
 }
 
@@ -408,23 +394,16 @@ pub fn accept(
         ));
     }
     let backup = match target.base_meta.clone() {
-        Some(base_meta) => Some(back_up_base(env, &target, &base_meta)?),
+        Some(base_meta) => Some(back_up_base(&target, &base_meta)?),
         None => None,
     };
-    // Hard-linking the backup bumped the base's ctime; take the new value as
-    // the baseline, provided nothing else about the base moved.
-    let baseline = match (reviewed_base, &backup) {
-        (Some(reviewed), Some(_)) => {
-            let now = regular_file_meta(&target.base)?
-                .as_ref()
-                .map(Identity::from_metadata);
-            match now {
-                Some(now) if now.same_except_ctime(reviewed) => Some(now),
-                _ => return Err(format!("{} {CHANGED}", target.base.display())),
-            }
-        }
-        _ => reviewed_base.copied(),
-    };
+    // The copy leaves the base's ctime alone, so the full reviewed identity
+    // must still hold once the backup exists.
+    #[cfg(test)]
+    env.at(Stage::AfterBackup);
+    if backup.is_some() {
+        base_unchanged(&target, reviewed_base)?;
+    }
     let staging = sibling(&target.base, "tmp");
     let mut guard = Temp(Some(staging.clone()));
     write_staging(&staging, &mut target.file, owner, mode)?;
@@ -434,7 +413,7 @@ pub fn accept(
     pending_unchanged(&target, reviewed_pending)?;
     #[cfg(test)]
     env.at(Stage::BeforePublish);
-    base_unchanged(&target, baseline.as_ref())?;
+    base_unchanged(&target, reviewed_base)?;
     publish(env, &staging, &target.base)
         .map_err(|e| format!("cannot install {}: {e}", target.base.display()))?;
     guard.disarm();
@@ -532,7 +511,6 @@ mod tests {
                 root: self.root.clone(),
                 dir_uid: uid,
                 file_uid: uid,
-                allow_hard_links: true,
                 fail_publish: false,
                 hook: None,
             }
@@ -617,22 +595,6 @@ mod tests {
     }
 
     #[test]
-    fn the_backup_falls_back_to_a_copy_when_hard_links_are_unavailable() {
-        let fx = Fixture::new("copy");
-        fx.write("etc/a.conf", "mine\n", 0o600);
-        fx.write("etc/a.conf.new-1_1", "theirs\n", 0o644);
-        let mut env = fx.env();
-        env.allow_hard_links = false;
-        fx.accept(&env, "/etc/a.conf.new-1_1", Some("etc/a.conf"))
-            .unwrap();
-        assert_eq!(fx.read("etc/a.conf"), "theirs\n");
-        assert_eq!(fx.read("etc/a.conf.caerus-old"), "mine\n");
-        assert_eq!(fx.mode("etc/a.conf.caerus-old"), 0o600);
-        assert_eq!(fx.mode("etc/a.conf"), 0o600);
-        assert!(fx.leftovers("etc").is_empty());
-    }
-
-    #[test]
     fn the_active_path_is_never_missing_and_the_backup_is_a_separate_file() {
         let fx = Fixture::new("present");
         fx.write("etc/a.conf", "mine\n", 0o644);
@@ -640,9 +602,10 @@ mod tests {
         let before = fx.id("etc/a.conf");
         fx.accept(&fx.env(), "/etc/a.conf.new-1_1", Some("etc/a.conf"))
             .unwrap();
-        // The backup is the old inode; the base is a new one published by rename.
-        assert_eq!(fx.id("etc/a.conf.caerus-old").ino, before.ino);
+        // The backup is a copy; the base is a new inode published by rename.
+        assert_ne!(fx.id("etc/a.conf.caerus-old").ino, before.ino);
         assert_ne!(fx.id("etc/a.conf").ino, before.ino);
+        assert_eq!(fx.read("etc/a.conf.caerus-old"), "mine\n");
     }
 
     #[test]
@@ -667,10 +630,9 @@ mod tests {
             fx.id("etc/a.conf.new-1_1"),
             fx.id("etc/a.conf.caerus-old"),
         ];
-        for hard_links in [true, false] {
+        {
             let mut env = fx.env();
             env.fail_publish = true;
-            env.allow_hard_links = hard_links;
             let err = fx
                 .accept(&env, "/etc/a.conf.new-1_1", Some("etc/a.conf"))
                 .unwrap_err();
@@ -681,8 +643,8 @@ mod tests {
             // The pending file was never chmod'ed or chown'ed (it is only read).
             assert_eq!(fx.mode("etc/a.conf.new-1_1"), 0o644);
             assert_eq!(fx.mode("etc/a.conf"), 0o600);
-            // The backup hard link may bump the base's ctime, nothing else.
-            assert!(fx.id("etc/a.conf").same_except_ctime(&ids[0]));
+            // The copy leaves the base's identity, ctime included, untouched.
+            assert_eq!(fx.id("etc/a.conf"), ids[0]);
             assert_eq!(fx.id("etc/a.conf.new-1_1"), ids[1]);
             assert_eq!(fx.id("etc/a.conf.caerus-old"), ids[2]);
             // No staging or temporary backup file is left behind.
@@ -781,15 +743,43 @@ mod tests {
     }
 
     #[test]
-    fn an_unchanged_base_passes_despite_the_backup_link_bumping_its_ctime() {
-        for links in [true, false] {
-            let fx = race_fixture("ctime-link");
-            let mut env = fx.env();
-            env.allow_hard_links = links;
-            fx.accept(&env, "/etc/a.conf.new-1_1", Some("etc/a.conf"))
-                .unwrap();
-            assert_eq!(fx.read("etc/a.conf"), "theirs\n");
-        }
+    fn an_unchanged_base_passes_with_its_full_identity_after_the_backup_copy() {
+        let fx = race_fixture("ctime-copy");
+        let before = fx.id("etc/a.conf");
+        let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let mut env = fx.env();
+        let (base, probe) = (fx.path("etc/a.conf"), seen.clone());
+        env.hook = Some(Box::new(move |at| {
+            if at == Stage::AfterBackup {
+                probe.set(Some(Identity::from_metadata(
+                    &fs::symlink_metadata(&base).unwrap(),
+                )));
+            }
+        }));
+        fx.accept(&env, "/etc/a.conf.new-1_1", Some("etc/a.conf"))
+            .unwrap();
+        assert_eq!(seen.get(), Some(before));
+        assert_eq!(fx.read("etc/a.conf"), "theirs\n");
+        assert_eq!(fx.read("etc/a.conf.caerus-old"), "mine\n");
+    }
+
+    #[test]
+    fn a_same_size_same_mtime_edit_during_the_backup_interval_is_refused() {
+        let fx = race_fixture("race-backup");
+        let base = fx.path("etc/a.conf");
+        let mtime = fs::metadata(&base).unwrap().modified().unwrap();
+        let result = accept_with_change(&fx, Stage::AfterBackup, move || {
+            let mut file = OpenOptions::new().write(true).open(&base).unwrap();
+            file.write_all(b"MINE\n").unwrap();
+            file.set_modified(mtime).unwrap();
+        });
+        assert!(result
+            .unwrap_err()
+            .contains("changed since it was reviewed"));
+        assert_eq!(fx.read("etc/a.conf"), "MINE\n");
+        assert_eq!(fx.read("etc/a.conf.new-1_1"), "theirs\n");
+        assert!(!fx.path("etc/a.conf.caerus-old").exists());
+        assert!(fx.leftovers("etc").is_empty());
     }
 
     #[test]

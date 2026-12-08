@@ -1010,6 +1010,12 @@ impl Inner {
                 ));
             }
         }
+        if !device.composite_id.is_empty() {
+            text.push_str(
+                "\n\nThe components listed above come from the repository metadata. fwupd may \
+                 also update other parts of the same device, so this list may be incomplete.",
+            );
+        }
         match props.battery_threshold {
             Some(threshold) if threshold <= 100 => text.push_str(&format!(
                 "\n\nOn battery, the charge must be at least {threshold}%; otherwise connect AC power."
