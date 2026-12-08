@@ -39,6 +39,7 @@ pub mod device_flags {
     pub const LOCKED: u64 = 1 << 4;
     pub const NEEDS_REBOOT: u64 = 1 << 8;
     pub const NEEDS_SHUTDOWN: u64 = 1 << 17;
+    pub const INSTALL_ALL_RELEASES: u64 = 1 << 31;
     pub const UPDATABLE_HIDDEN: u64 = 1 << 37;
     pub const AFFECTS_FDE: u64 = 1 << 45;
 }
@@ -379,9 +380,12 @@ pub fn is_nothing_to_do(remote_error_name: &str) -> bool {
     remote_error_name.ends_with(".NothingToDo")
 }
 
-/// `GetUpgrades` answers "nothing to update" with an error, not an empty list.
+/// `GetUpgrades` and `GetReleases` answer "nothing to update" / "no releases"
+/// with NothingToDo, not an empty list (fu-engine.c). `NotFound` is not
+/// included: it means the device itself is gone (`fu_device_list_get_by_id`),
+/// which must not read as "up to date" or "no sibling releases".
 pub fn is_no_upgrades_error(remote_error_name: &str) -> bool {
-    is_nothing_to_do(remote_error_name) || remote_error_name.ends_with(".NotFound")
+    is_nothing_to_do(remote_error_name)
 }
 
 // ---------------------------------------------------------------------------
@@ -528,6 +532,15 @@ pub fn refresh_outcome(
         )
     };
     match result {
+        // fwupdmgr refreshes remotes one by one: some may have advanced
+        // before another failed. Keep the error visible and no cooldown.
+        Err(message) if !advanced.is_empty() && !message.starts_with("Nothing to do") => (
+            format!(
+                "Only part of the metadata refresh finished (refreshed: {}): {message}",
+                advanced.join(", ")
+            ),
+            RefreshKind::Failed,
+        ),
         _ if !advanced.is_empty() => (
             format!("Firmware metadata refreshed ({}).", advanced.join(", ")),
             RefreshKind::Refreshed,
@@ -563,6 +576,10 @@ fn battery_shortfall(props: DaemonProps) -> Option<(u32, u32)> {
 pub enum InstallBlock {
     NotUpdatable,
     Locked,
+    /// fwupd says this device must install every intermediate release in
+    /// order (`FWUPD_DEVICE_FLAG_INSTALL_ALL_RELEASES`). Caerus reviews and
+    /// installs one release, and cannot show the whole sequence.
+    SequentialReleases,
     NoRelease,
     InvalidId,
     /// The release has no checksum, so the cabinet cannot be pinned.
@@ -580,6 +597,10 @@ impl InstallBlock {
         match self {
             Self::NotUpdatable => "This device cannot be updated right now.".to_string(),
             Self::Locked => "This device is locked and cannot be updated.".to_string(),
+            Self::SequentialReleases => "This device needs every intermediate firmware release \
+                 installed in order. Caerus can only review a single release, so update it \
+                 with fwupdmgr update."
+                .to_string(),
             Self::NoRelease => "No update is available for this device.".to_string(),
             Self::InvalidId => {
                 "This device has an identifier Caerus will not pass to fwupdmgr.".to_string()
@@ -620,6 +641,9 @@ pub fn install_block(
     }
     if device.has(device_flags::LOCKED) {
         return Some(InstallBlock::Locked);
+    }
+    if device.has(device_flags::INSTALL_ALL_RELEASES) {
+        return Some(InstallBlock::SequentialReleases);
     }
     if !has_release {
         return Some(InstallBlock::NoRelease);
@@ -712,12 +736,105 @@ pub enum VersionMatch {
     Unsure,
 }
 
-/// Version equality as `fwupdmgr install <id> <version>` may see it:
-/// an exact string match, or dotted numbers equal after dropping leading
-/// zeros and trailing `.0` parts (`1.2` and `1.2.0`). Anything else that
-/// looks equal once case, `0x` and separators are ignored is `Unsure`.
-pub fn version_match(a: &str, b: &str) -> VersionMatch {
+/// `g_ascii_strtoll(text, &end, 10)`: leading ASCII whitespace, an optional
+/// sign, decimal digits (saturating); returns the value and the unparsed
+/// rest. Without digits the value is 0 and the rest is the whole input.
+fn ascii_strtoll(text: &str) -> (i64, &str) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while bytes
+        .get(i)
+        .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'))
+    {
+        i += 1;
+    }
+    let negative = bytes.get(i) == Some(&b'-');
+    if matches!(bytes.get(i), Some(b'-' | b'+')) {
+        i += 1;
+    }
+    let digits_start = i;
+    let mut value: i128 = 0;
+    while let Some(d) = bytes.get(i).filter(|b| b.is_ascii_digit()) {
+        value = (value * 10 + i128::from(d - b'0')).min(i128::from(i64::MAX) + 1);
+        i += 1;
+    }
+    if i == digits_start {
+        return (0, text);
+    }
+    let value = if negative { -value } else { value };
+    (
+        value.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+        &text[i..],
+    )
+}
+
+/// fwupd's `fu_version_compare_char` / `_chunk` (libfwupdplugin, 2.0.20):
+/// `~` sorts first, other bytes compare as signed chars.
+fn chunk_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let key = |c: Option<&u8>| match c {
+        None => (1, 0),
+        Some(b'~') => (0, 0),
+        Some(c) => (1, i16::from(*c as i8)),
+    };
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    for i in 0..=a.len().min(b.len()) {
+        let order = key(a.get(i)).cmp(&key(b.get(i)));
+        if order != std::cmp::Ordering::Equal {
+            return order;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// Whether fwupd's `fu_version_compare_safe` (what `fwupdmgr install <id>
+/// <version>` uses for every version format except plain, which is an exact
+/// string match) calls the two versions equal: dot-separated segments are
+/// compared as integers (so `1.2`, `1.02` and `1.+2` are equal), then any
+/// trailing text per segment. A missing segment is never equal (`1.2` and
+/// `1.2.0` differ).
+fn fwupd_dotted_equal(a: &str, b: &str) -> bool {
     if a == b {
+        return true;
+    }
+    let (mut left, mut right) = (a.split('.'), b.split('.'));
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) => {
+                let ((vx, tx), (vy, ty)) = (ascii_strtoll(x), ascii_strtoll(y));
+                if vx != vy
+                    || ((!tx.is_empty() || !ty.is_empty())
+                        && chunk_order(tx, ty) != std::cmp::Ordering::Equal)
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// An integer version as the hex format reads it (`0x0102`, `258`): fwupd
+/// turns such a version into a dotted one before comparing.
+fn integer_version(v: &str) -> Option<u64> {
+    if v.contains('.') {
+        return None;
+    }
+    match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => v.parse().ok(),
+    }
+}
+
+/// Version equality as `fwupdmgr install <id> <version>` may see it. The
+/// daemon's device version format is not known here, so `Same` means equal
+/// under fwupd's own dotted comparison (a superset of the plain format's
+/// exact match) or under this stricter reading: dotted numbers equal after
+/// dropping leading zeros and trailing `.0` parts. `Unsure` is anything that
+/// could be equal under another format (hex integers vs. dotted spellings,
+/// or equal once case and separators are ignored): refused by the callers.
+pub fn version_match(a: &str, b: &str) -> VersionMatch {
+    if a == b || fwupd_dotted_equal(a, b) {
         return VersionMatch::Same;
     }
     let numeric = |v: &str| {
@@ -730,26 +847,37 @@ pub fn version_match(a: &str, b: &str) -> VersionMatch {
         let lower = lower.strip_prefix("0x").unwrap_or(&lower);
         let mut parts: Vec<String> = lower
             .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|p| !p.is_empty())
             .map(|p| {
                 let t = p.trim_start_matches('0');
-                if t.is_empty() && !p.is_empty() {
-                    "0"
-                } else {
-                    t
-                }
-                .to_string()
+                if t.is_empty() { "0" } else { t }.to_string()
             })
             .collect();
-        while parts.last().is_some_and(|p| p == "0" || p.is_empty()) {
+        while parts.last().is_some_and(|p| p == "0") {
             parts.pop();
         }
         parts
     };
-    let equal = key(a) == key(b);
-    match (numeric(a) && numeric(b), equal) {
-        (true, true) => VersionMatch::Same,
-        (true, false) | (false, false) => VersionMatch::Different,
-        (false, true) => VersionMatch::Unsure,
+    let loosely_equal = key(a) == key(b);
+    if numeric(a) && numeric(b) {
+        return if loosely_equal {
+            VersionMatch::Same
+        } else {
+            VersionMatch::Different
+        };
+    }
+    // The hex format rewrites a non-dotted integer into a dotted version, so
+    // it may equal a dotted spelling or another spelling of the same number.
+    let may_convert = match (integer_version(a), integer_version(b)) {
+        (Some(x), Some(y)) => x == y,
+        (Some(_), None) => b.contains('.'),
+        (None, Some(_)) => a.contains('.'),
+        (None, None) => false,
+    };
+    if loosely_equal || may_convert {
+        VersionMatch::Unsure
+    } else {
+        VersionMatch::Different
     }
 }
 
@@ -976,6 +1104,17 @@ pub fn refresh_args(force: bool) -> Vec<String> {
 /// version up among the device's releases). The consent dialog has already
 /// asked, including the disk-encryption acknowledgment that `--assume-yes`
 /// would otherwise skip; the reboot prompt is replaced by our own notice.
+///
+/// Known limit: this names the release by version, so `fwupdmgr` resolves
+/// the cabinet again itself (`fu_util_get_release_for_device_version`: the
+/// first `GetReleases` entry whose version compares equal). `revalidate_install`
+/// narrows that to "no other cabinet can match" right before launching, but a
+/// metadata refresh between that check and fwupdmgr's own lookup cannot be
+/// excluded. Closing it needs `fwupdmgr install <file> <device-id>` with a
+/// cabinet Caerus downloaded and checksummed itself, which means rebuilding
+/// libfwupd's download (`fwupd_remote_build_firmware_uri` mirror/base-URI
+/// rules, local and directory remotes, Passim) without libfwupd; that is
+/// deliberately not done here.
 pub fn install_args(device_id: &str, version: &str) -> Option<Vec<String>> {
     (valid_device_id(device_id) && valid_version(version)).then(|| {
         vec![
@@ -1306,7 +1445,8 @@ mod tests {
     #[test]
     fn nothing_to_do_is_not_an_error() {
         assert!(is_no_upgrades_error("org.freedesktop.fwupd.NothingToDo"));
-        assert!(is_no_upgrades_error("org.freedesktop.fwupd.NotFound"));
+        // A vanished device is an error, not an empty answer.
+        assert!(!is_no_upgrades_error("org.freedesktop.fwupd.NotFound"));
         assert!(!is_no_upgrades_error("org.freedesktop.fwupd.Internal"));
     }
 
@@ -1513,6 +1653,16 @@ mod tests {
                 true
             ),
             Some(InstallBlock::Locked)
+        );
+        // A device that must install every intermediate release is not
+        // offered a single-release confirmation.
+        assert_eq!(
+            install_block(
+                &device(device_flags::UPDATABLE | device_flags::INSTALL_ALL_RELEASES),
+                none,
+                true
+            ),
+            Some(InstallBlock::SequentialReleases)
         );
         assert_eq!(
             install_block(&ok, props(10, 30), true),
@@ -1778,6 +1928,37 @@ mod tests {
         assert_eq!(version_match("0x0102", "0x102"), Unsure);
         assert_eq!(version_match("1.2-rc1", "1.2.rc1"), Unsure);
         assert_eq!(version_match("1.2.0", "1.2-rc1"), Different);
+        // fwupd reads each dotted segment as an integer.
+        assert_eq!(version_match("1.2", "1.+2"), Same);
+        assert_eq!(version_match("1.2", "1. 2"), Same);
+        assert_eq!(version_match("1.2", "1.02"), Same);
+        assert_eq!(version_match("1.2a", "1.2b"), Different);
+        assert_eq!(version_match("1.2~rc", "1.2"), Different);
+        // An integer version may be rewritten as a dotted one (hex format).
+        assert_eq!(version_match("0x0102", "0.1.2"), Unsure);
+        assert_eq!(version_match("258", "0x102"), Unsure);
+        assert_eq!(version_match("0x0102", "1.5"), Unsure);
+    }
+
+    #[test]
+    fn dotted_spellings_of_one_version_need_the_same_cabinet() {
+        let device0 = device(device_flags::UPDATABLE);
+        let approved = approve(&device0, "1.2");
+        let offered = [release("1.2")];
+        let check = |all: &[FwRelease]| {
+            revalidate_install(
+                &approved,
+                Some(&device0),
+                &offered,
+                all,
+                &[],
+                DaemonProps::default(),
+            )
+        };
+        assert!(check(&[release_with("1.+2", "other"), release("1.2")])
+            .unwrap_err()
+            .contains("more than one"));
+        assert!(check(&[release("1.2"), release_with("1.+2", "sum-1.2")]).is_ok());
     }
 
     #[test]
@@ -1978,6 +2159,14 @@ mod tests {
         let up = refresh_outcome(&[], false, &nothing);
         assert_eq!(up.1, RefreshKind::UpToDate);
         assert!(up.0.contains("already up to date"));
+        // A failure after some remotes advanced is not a clean refresh.
+        let partial = refresh_outcome(&adv, true, &Err("fwupdmgr failed (exit status 1)".into()));
+        assert_eq!(partial.1, RefreshKind::Failed);
+        assert!(partial.0.contains("lvfs") && partial.0.contains("exit status 1"));
+        assert_eq!(
+            refresh_outcome(&adv, true, &nothing).1,
+            RefreshKind::Refreshed
+        );
         // Other errors stay errors.
         let broken: Result<(), String> = Err("fwupdmgr failed (exit status 1)".into());
         assert_eq!(refresh_outcome(&[], false, &broken).1, RefreshKind::Failed);

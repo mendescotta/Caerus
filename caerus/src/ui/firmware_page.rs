@@ -12,11 +12,12 @@ use crate::backend::firmware::{
 };
 use crate::backend::firmware_cli::{self, CliEvent};
 use crate::backend::firmware_dbus::{self, Change};
-use crate::ui::dialog_util::modal_window;
+use crate::ui::dialog_util::{modal_window, run_async};
 use crate::ui::widgets::{link_or_text, status_pill, EmptyState, PageHeader, PillKind};
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -68,8 +69,20 @@ enum Busy {
     Install,
 }
 
+/// Whether `fwupdmgr` exists, looked up off the GTK thread (a slow `PATH`
+/// entry must not freeze the interface) and cached for the controls.
+#[derive(Clone, Default, PartialEq, Eq)]
+enum Tool {
+    /// Not looked up yet: controls that need it stay disabled.
+    #[default]
+    Unknown,
+    Missing,
+    Found(PathBuf),
+}
+
 #[derive(Default)]
 struct State {
+    tool: Tool,
     generation: u64,
     proxy: Option<gio::DBusProxy>,
     devices: Vec<FwDevice>,
@@ -371,6 +384,7 @@ impl Inner {
             self.stack.set_visible_child_name("loading");
         }
         self.update_busy_ui();
+        self.resolve_tool();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let result = load(&weak, existing).await;
@@ -378,6 +392,34 @@ impl Inner {
                 this.apply_load(generation, result);
             }
         });
+    }
+
+    /// Looks `fwupdmgr` up on a worker and publishes the answer to the
+    /// controls.
+    fn resolve_tool(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        run_async(fwupdmgr_from_env, move |found| {
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            // A worker that could not run leaves the tool unusable, not
+            // unknown forever.
+            this.state.borrow_mut().tool = match found {
+                Ok(Some(path)) => Tool::Found(path),
+                _ => Tool::Missing,
+            };
+            this.update_busy_ui();
+            this.render_detail();
+        });
+    }
+
+    /// Runs a reload for a device change that arrived while an operation
+    /// was busy; nothing happens when none was deferred.
+    fn replay_deferred_change(self: &Rc<Self>) {
+        let deferred = std::mem::take(&mut self.state.borrow_mut().dirty);
+        if deferred {
+            self.schedule_reload();
+        }
     }
 
     fn schedule_reload(self: &Rc<Self>) {
@@ -644,11 +686,10 @@ impl Inner {
         install.add_css_class("suggested-action");
         install.set_halign(gtk::Align::Start);
         install.set_margin_top(8);
-        let mut tool_missing = false;
-        if !releases.is_empty() {
-            tool_missing = fwupdmgr_from_env().is_none();
-        }
-        install.set_sensitive(block.is_none() && busy.is_none() && !tool_missing && !stopped);
+        let tool = self.state.borrow().tool.clone();
+        let tool_missing = !releases.is_empty() && tool == Tool::Missing;
+        let tool_ready = matches!(tool, Tool::Found(_));
+        install.set_sensitive(block.is_none() && busy.is_none() && tool_ready && !stopped);
         if !releases.is_empty() {
             self.detail.append(&install);
         }
@@ -710,7 +751,7 @@ impl Inner {
                 self.stack.visible_child_name().as_deref() == Some("loading"),
             )
         };
-        let tool = fwupdmgr_from_env().is_some();
+        let tool = matches!(self.state.borrow().tool, Tool::Found(_));
         let idle = busy.is_none() && tool && !self.state.borrow().service_stopped;
         let plan = {
             let state = self.state.borrow();
@@ -781,6 +822,7 @@ impl Inner {
                         true,
                     );
                     this.update_busy_ui();
+                    this.replay_deferred_change();
                     return;
                 }
             };
@@ -885,6 +927,9 @@ impl Inner {
                 return;
             };
             this.state.borrow_mut().busy = None;
+            // A device change that arrived during the check is replayed
+            // once, whether or not the dialog is confirmed.
+            this.replay_deferred_change();
             match affected {
                 Ok(affected) => {
                     this.set_status("", false);
@@ -1093,6 +1138,7 @@ impl Inner {
                 this.set_status("This update cannot be started from here.", true);
                 this.update_busy_ui();
                 this.render_detail();
+                this.replay_deferred_change();
                 return;
             };
             let name = approved.device.name.clone();
@@ -1177,6 +1223,9 @@ impl Inner {
         });
     }
 
+    /// Starts `fwupdmgr args` and feeds its output to the log. The caller
+    /// has already reserved `busy`; looking the program up is cached, and
+    /// starting the process (which can block) runs on a worker.
     fn run_cli(
         self: &Rc<Self>,
         args: &[String],
@@ -1185,30 +1234,52 @@ impl Inner {
         working: &str,
         on_done: DoneHandler,
     ) {
-        let started = match fwupdmgr_from_env() {
-            None => {
-                Err("fwupdmgr was not found. Install the fwupd package to use this.".to_string())
-            }
-            Some(program) => firmware_cli::spawn(&program, args, timeout),
+        let program = match &self.state.borrow().tool {
+            Tool::Found(path) => Some(path.clone()),
+            _ => None,
         };
-        let rx = match started {
-            Ok(rx) => rx,
-            Err(message) => {
-                self.state.borrow_mut().busy = None;
-                self.set_status(&message, true);
-                self.update_busy_ui();
-                self.render_detail();
-                return;
-            }
+        let Some(program) = program else {
+            self.state.borrow_mut().busy = None;
+            self.set_status(
+                "fwupdmgr was not found. Install the fwupd package to use this.",
+                true,
+            );
+            self.update_busy_ui();
+            self.render_detail();
+            self.replay_deferred_change();
+            return;
         };
+        self.state.borrow_mut().busy = Some(busy);
+        self.set_status(working, false);
+        self.update_busy_ui();
+        self.render_detail();
+        let args = args.to_vec();
+        let weak = Rc::downgrade(self);
+        run_async(
+            move || firmware_cli::spawn(&program, &args, timeout),
+            move |started| {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                match started.and_then(|result| result) {
+                    Ok(rx) => this.follow_cli(rx, on_done),
+                    Err(message) => {
+                        this.state.borrow_mut().busy = None;
+                        this.set_status(&message, true);
+                        this.update_busy_ui();
+                        this.render_detail();
+                        this.replay_deferred_change();
+                    }
+                }
+            },
+        );
+    }
+
+    fn follow_cli(self: &Rc<Self>, rx: mpsc::Receiver<CliEvent>, on_done: DoneHandler) {
         self.log.set_text("");
         self.state.borrow_mut().output.clear();
         self.log_expander.set_visible(true);
         self.log_expander.set_expanded(true);
-        self.set_status(working, false);
-        self.state.borrow_mut().busy = Some(busy);
-        self.update_busy_ui();
-        self.render_detail();
         let weak = Rc::downgrade(self);
         let mut on_done = Some(on_done);
         glib::timeout_add_local(Duration::from_millis(50), move || {
@@ -1361,9 +1432,11 @@ async fn load(weak: &Weak<Inner>, existing: Option<gio::DBusProxy>) -> Result<Lo
         }
     };
     let devices = firmware_dbus::fetch_devices(&proxy).await?;
+    // A failed lookup is an error with a retry, never an empty list (which
+    // would claim that no download remote is enabled).
     let remotes = firmware_dbus::fetch_remotes(&proxy)
         .await
-        .unwrap_or_default();
+        .map_err(|e| format!("Could not read the firmware remotes: {e}"))?;
     let mut releases = HashMap::new();
     let mut release_errors = HashMap::new();
     for device in devices.iter().filter(|d| d.is_updatable()) {

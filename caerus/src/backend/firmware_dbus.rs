@@ -122,8 +122,9 @@ pub async fn fetch_devices(proxy: &gio::DBusProxy) -> Result<Vec<FwDevice>, Stri
     }
 }
 
-/// Upgrades offered for `device_id`, newest first. "Nothing to update" is
-/// an empty list, not an error.
+/// Upgrades offered for `device_id`, newest first. "Nothing to update"
+/// (NothingToDo) is an empty list, not an error; a vanished device
+/// (NotFound) is one.
 pub async fn fetch_upgrades(
     proxy: &gio::DBusProxy,
     device_id: &str,
@@ -140,8 +141,8 @@ pub async fn fetch_upgrades(
 }
 
 /// Every release `device_id` has in the metadata, upgrades and downgrades
-/// (what `fwupdmgr` itself consults for composite devices). "None" is an
-/// empty list.
+/// (what `fwupdmgr` itself consults for composite devices). "No releases"
+/// (NothingToDo) is an empty list; a vanished device (NotFound) is an error.
 pub async fn fetch_releases(
     proxy: &gio::DBusProxy,
     device_id: &str,
@@ -158,8 +159,17 @@ pub async fn fetch_releases(
 }
 
 /// The other components of `device`'s composite device that `release`
-/// would also flash, as fwupd itself works them out. Any lookup failure
-/// is an error: an incomplete list must not be treated as an empty one.
+/// would also flash, as far as the daemon's release metadata says. Any
+/// lookup failure is an error: an incomplete list must not be treated as an
+/// empty one.
+///
+/// Known limit: `GetReleases` describes repository metadata, not the
+/// components inside the cabinet, and fwupd builds its install tasks from the
+/// cabinet itself. A sibling the cabinet matches but the metadata does not
+/// list is not found here. The only D-Bus call that lists a cabinet's
+/// matching devices without installing is `GetDetails`, and it needs the
+/// cabinet's bytes; Caerus does not download cabinets (see `install_args`).
+/// Composite siblings are therefore a best-effort review, not a guarantee.
 pub async fn fetch_affected(
     proxy: &gio::DBusProxy,
     devices: &[FwDevice],
