@@ -23,7 +23,10 @@ Discover groups applications available from your enabled repositories:
   left next to configuration you modified, see a diff, then use the new version
   (yours is kept as `.caerus-old`) or keep yours
 - Repository and alternatives management; package details show where an installed
-  package came from (XBPS) and every repository copy with its version
+  package came from (XBPS) and every repository copy with its version. On APK you can
+  add repositories (kept in `/etc/apk/repositories.d/caerus.list`, removable from
+  Caerus) with an optional signing key: pick a `.rsa.pub`/`.pem` public key, compare
+  its SHA-256 fingerprint and Caerus installs it into `/etc/apk/keys`
 - Dependency-aware previews before anything is applied; mixed changes are
   reviewed and applied one step at a time
 - The package list and Updates page reload by themselves when the package database

@@ -1,5 +1,11 @@
 #![forbid(unsafe_code)]
 mod apk_guard;
+#[path = "../../shared/apk_key.rs"]
+mod apk_key;
+mod apk_repo;
+#[allow(dead_code)] // the index matching is for the GUI
+#[path = "../../shared/apk_repo.rs"]
+mod apk_repo_line;
 mod confnew;
 #[path = "../../shared/confnew.rs"]
 mod confnew_names;
@@ -440,6 +446,11 @@ fn stage(dest: &std::path::Path, contents: &str, create_new: bool) -> Result<Sta
         file.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o7777))
             .map_err(fail)?;
         std::os::unix::fs::fchown(&file, Some(meta.uid()), Some(meta.gid())).map_err(fail)?;
+    } else {
+        // A restrictive umask must not leave a new list unreadable (0600) for
+        // the GUI and unprivileged tools: set the mode explicitly.
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))
+            .map_err(fail)?;
     }
     file.write_all(contents.as_bytes()).map_err(fail)?;
     file.sync_all().map_err(fail)?;
@@ -796,6 +807,20 @@ fn reply(line: &str) {
     let _ = io::stdout().flush();
 }
 
+/// Like [`respond_result`], first relaying warnings (something was published
+/// but could not be fully flushed) as log lines.
+fn respond_with_warnings(result: Result<Vec<String>, String>) {
+    match result {
+        Ok(warnings) => {
+            for warning in warnings {
+                reply(&format!("LOG warning: {warning}"));
+            }
+            respond_result(Ok(()));
+        }
+        Err(e) => respond_result(Err(e)),
+    }
+}
+
 fn respond_result(result: Result<(), String>) {
     match result {
         Ok(()) => respond_ok_or(true, ""),
@@ -868,13 +893,29 @@ fn handle_alternative(rest: &str) {
 }
 
 fn handle_repo(verb: &str, url: &str) -> bool {
-    if uses_apk() {
-        reply("ERROR repository editing is not supported by the APK backend");
-        return true;
-    }
     let url = url.trim();
     if url.is_empty() {
         reply("ERROR no url specified");
+        return true;
+    }
+    if uses_apk() {
+        match verb {
+            "ADDREPO" | "REMOVEREPO" => match apk_repo_line::parse_line(url) {
+                Some((format, url)) if verb == "ADDREPO" => {
+                    respond_with_warnings(apk_repo::add_repo(format, &url));
+                }
+                Some((format, url)) => {
+                    respond_with_warnings(apk_repo::remove_repo(format, &url));
+                }
+                None => reply("ERROR expected a repository URL, optionally prefixed with v3"),
+            },
+            "ENABLEREPO" | "DISABLEREPO" => {
+                reply(
+                    "ERROR enabling or disabling repositories is not supported by the APK backend",
+                );
+            }
+            _ => return false,
+        }
         return true;
     }
     match verb {
@@ -940,6 +981,10 @@ fn handle_line(line: &str) {
         "VKPURGE" => handle_vkpurge(rest),
         "CONFNEW_ACCEPT" | "CONFNEW_DISCARD" => handle_confnew(verb, rest),
         "ALTERNATIVE" => handle_alternative(rest),
+        "APK_ADDREPO" if uses_apk() => respond_with_warnings(apk_repo::add_repo_command(rest)),
+        "APK_ADDREPO" => reply("ERROR APK_ADDREPO is only supported by the APK backend"),
+        "APK_ADDKEY" if uses_apk() => respond_with_warnings(apk_repo::add_key_command(rest)),
+        "APK_ADDKEY" => reply("ERROR APK_ADDKEY is only supported by the APK backend"),
         "SYNC_TRUST" if uses_apk() => {
             reply("ERROR repository key pinning is not supported by the APK backend");
         }
@@ -987,9 +1032,16 @@ fn main() {
         }
         let (line, expected) = split_expect(line);
         let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
+        // Key content is not a package name: report only the leading words
+        // (format, URL, file name).
+        let names = match verb {
+            "APK_ADDKEY" => split_pkgnames(rest).into_iter().take(1).collect(),
+            "APK_ADDREPO" => split_pkgnames(rest).into_iter().take(3).collect(),
+            _ => split_pkgnames(rest),
+        };
         let event = progress::Event::Command {
             verb: verb.into(),
-            names: split_pkgnames(rest),
+            names,
         }
         .encode();
         debug_assert!(progress::Event::parse(&event).is_some());
