@@ -1650,6 +1650,7 @@ fn wire_up(state: &Rc<WindowState>) {
                 flatpak_scope: state.flatpak_scope.get(),
             }
             .save();
+            state.pkg_list.flush_column_layout();
             state.session.shutdown();
             glib::Propagation::Proceed
         });
