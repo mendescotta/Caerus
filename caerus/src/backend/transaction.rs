@@ -65,6 +65,14 @@ pub struct Transaction {
     inner: Rc<Inner>,
 }
 
+/// Whether any command of a batch can write the package database; the
+/// configuration-file verbs only touch files under `/etc`.
+fn batch_touches_package_database(commands: &[String]) -> bool {
+    commands
+        .iter()
+        .any(|command| !command.starts_with("CONFNEW_"))
+}
+
 impl Transaction {
     pub fn new() -> Self {
         let txn = Self::without_poll();
@@ -174,9 +182,13 @@ impl Transaction {
             on_finished(true);
             return;
         }
-        // Every helper batch is a Caerus-run transaction: the package
-        // database watcher must not mistake its writes for outside changes.
-        let txn = crate::backend::db_watch::TxnGuard::begin();
+        // A helper batch that writes the package database is a Caerus-run
+        // transaction: the watcher must not mistake its writes for outside
+        // changes. Configuration-file batches never touch it, and their
+        // completion does not reload packages, so a pending external change
+        // must survive them.
+        let txn = batch_touches_package_database(&commands)
+            .then(crate::backend::db_watch::TxnGuard::begin);
         let on_finished = move |ok: bool| {
             drop(txn);
             on_finished(ok);
@@ -737,6 +749,25 @@ impl crate::backend::session::Session for Transaction {
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn configuration_file_batches_do_not_suppress_database_events() {
+        let confnew = |v: &str| format!("{v} /etc/a.conf.new-1_1 1:2:3:4:5");
+        assert!(!batch_touches_package_database(&[confnew(
+            "CONFNEW_DISCARD"
+        )]));
+        assert!(!batch_touches_package_database(&[
+            confnew("CONFNEW_ACCEPT"),
+            confnew("CONFNEW_DISCARD")
+        ]));
+        assert!(batch_touches_package_database(&[
+            "INSTALL hello".to_string()
+        ]));
+        assert!(batch_touches_package_database(&[
+            confnew("CONFNEW_ACCEPT"),
+            "REMOVE hello".to_string()
+        ]));
+    }
 
     #[test]
     fn stderr_cannot_complete_or_advance_a_batch() {

@@ -37,6 +37,30 @@ struct Inner {
     reviewed: RefCell<Option<PendingConfig>>,
     /// Bumped by every request so a slow diff cannot overwrite a newer one.
     generation: Cell<u64>,
+    /// Bumped by every scan so a slow one cannot overwrite a newer result.
+    scan_generation: Cell<u64>,
+    /// A failed refresh while the old list stays on screen.
+    scan_error: gtk::Label,
+    /// Shown instead of the empty state when a scan failed and there is no list.
+    error_page: EmptyState,
+}
+
+/// The lines of a diff as shown: split on `\n` only, so a carriage return
+/// (a CRLF-to-LF change) stays visible as a marker instead of vanishing.
+fn preview_lines(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split_terminator('\n')
+        .map(|line| line.replace('\r', "\u{240d}"))
+}
+
+/// Whether the user saw everything that "Use new version" would install:
+/// a complete text diff (or no difference), not a size or binary notice and
+/// not a diff with lines cut off.
+fn fully_reviewed(diff: &Diff) -> bool {
+    match diff {
+        Diff::Identical => true,
+        Diff::Text(text) => text.split_terminator('\n').count() <= MAX_SHOWN_LINES,
+        _ => false,
+    }
 }
 
 fn format_time(time: Option<std::time::SystemTime>) -> Option<String> {
@@ -128,7 +152,8 @@ impl Inner {
             return;
         };
         self.clear_diff();
-        for line in text.lines().take(MAX_SHOWN_LINES) {
+        for line in preview_lines(text).take(MAX_SHOWN_LINES) {
+            let line = line.as_str();
             let label = gtk::Label::new(Some(line));
             label.set_xalign(0.0);
             label.add_css_class("monospace");
@@ -142,7 +167,7 @@ impl Inner {
             });
             self.diff_box.append(&label);
         }
-        let extra = text.lines().count().saturating_sub(MAX_SHOWN_LINES);
+        let extra = preview_lines(text).count().saturating_sub(MAX_SHOWN_LINES);
         if extra > 0 {
             let note = gtk::Label::new(Some(&format!("\u{2026} {extra} more lines not shown")));
             note.set_xalign(0.0);
@@ -164,7 +189,8 @@ fn on_selection_changed(inner: &Rc<Inner>) {
         inner.details.set_text("");
         return;
     };
-    inner.details.set_text(&summary_of(&item));
+    let summary = summary_of(&item);
+    inner.details.set_text(&summary);
     inner.show_notice("Comparing\u{2026}");
     let inner = inner.clone();
     run_async(
@@ -180,9 +206,19 @@ fn on_selection_changed(inner: &Rc<Inner>) {
                 Ok(diff) if reviewable(&diff) => {
                     inner.render(&diff);
                     if item.actionable() {
-                        inner.use_btn.set_sensitive(true);
+                        // Keeping the current file installs nothing, so it
+                        // is always allowed; replacing needs the whole
+                        // content to have been shown.
+                        let complete = fully_reviewed(&diff);
+                        inner.use_btn.set_sensitive(complete);
                         inner.keep_btn.set_sensitive(true);
                         inner.reviewed.replace(Some(item));
+                        if !complete {
+                            inner.details.set_text(&format!(
+                                "{summary}\nCaerus cannot show all of the new version, so it \
+                                 will not install it. Merge it by hand, or keep your file."
+                            ));
+                        }
                     }
                 }
                 Ok(diff) => {
@@ -209,9 +245,36 @@ fn reviewable(diff: &Diff) -> bool {
 }
 
 fn refresh(inner: &Rc<Inner>) {
+    inner.scan_generation.set(inner.scan_generation.get() + 1);
+    let generation = inner.scan_generation.get();
     let inner = inner.clone();
     run_async(scan_system, move |result| {
-        let items = result.unwrap_or_default();
+        if inner.scan_generation.get() != generation {
+            return;
+        }
+        // A scan that did not run (or could not list /etc) says nothing about
+        // what is pending: keep what is shown and tell the user to retry.
+        let items = match result {
+            Ok(Ok(items)) => items,
+            Ok(Err(message)) | Err(message) => {
+                let text = format!(
+                    "Could not look for configuration files: {message}. Try Refresh again."
+                );
+                if inner.items.borrow().is_empty() {
+                    inner.error_page.set(
+                        "dialog-warning-symbolic",
+                        "Could not look for configuration files",
+                        &text,
+                    );
+                    inner.stack.set_visible_child_name("error");
+                } else {
+                    inner.scan_error.set_text(&text);
+                    inner.scan_error.set_visible(true);
+                }
+                return;
+            }
+        };
+        inner.scan_error.set_visible(false);
         while let Some(row) = inner.list.row_at_index(0) {
             inner.list.remove(&row);
         }
@@ -399,6 +462,18 @@ pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
     stack.set_vexpand(true);
     stack.add_named(&paned, Some("list"));
     stack.add_named(empty.widget(), Some("empty"));
+    let error_page = EmptyState::new(
+        "dialog-warning-symbolic",
+        "Could not look for configuration files",
+        "",
+    );
+    stack.add_named(error_page.widget(), Some("error"));
+    let scan_error = gtk::Label::new(None);
+    scan_error.set_xalign(0.0);
+    scan_error.set_wrap(true);
+    scan_error.add_css_class("error");
+    scan_error.set_visible(false);
+    outer.append(&scan_error);
     stack.set_visible_child_name("empty");
     outer.append(&stack);
 
@@ -435,6 +510,9 @@ pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
         keep_btn: keep_btn.clone(),
         reviewed: RefCell::new(None),
         generation: Cell::new(0),
+        scan_generation: Cell::new(0),
+        scan_error,
+        error_page,
     });
 
     {
@@ -476,9 +554,36 @@ pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
         let inner = inner.clone();
         dlg.connect_destroy(move |_| {
             inner.generation.set(inner.generation.get() + 1);
+            inner.scan_generation.set(inner.scan_generation.get() + 1);
         });
     }
 
     refresh(&inner);
     present_focused(&dlg, &close_btn);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_ending_change_stays_visible() {
+        let lines: Vec<String> = preview_lines("-key=value\r\n+key=value\n").collect();
+        assert_eq!(lines, ["-key=value\u{240d}", "+key=value"]);
+        assert_eq!(preview_lines("a\nb\n").count(), 2);
+        assert_eq!(preview_lines("a\n\nb").count(), 3);
+    }
+
+    #[test]
+    fn replacement_needs_the_whole_content_to_have_been_shown() {
+        assert!(fully_reviewed(&Diff::Identical));
+        assert!(fully_reviewed(&Diff::Text("-a\n+b\n".into())));
+        let long = "+x\n".repeat(MAX_SHOWN_LINES + 1);
+        assert!(!fully_reviewed(&Diff::Text(long)));
+        let exact = "+x\n".repeat(MAX_SHOWN_LINES);
+        assert!(fully_reviewed(&Diff::Text(exact)));
+        for diff in [Diff::Binary, Diff::TooLarge, Diff::Changed] {
+            assert!(!fully_reviewed(&diff), "{diff:?}");
+        }
+    }
 }

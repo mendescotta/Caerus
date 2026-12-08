@@ -12,7 +12,7 @@
 //! - the pending file is opened and judged by its descriptor's metadata
 //!   (regular, root-owned, not group/world-writable for accept, one link) and
 //!   must be the very file `lstat` showed;
-//! - the GUI sends the identity (dev, inode, size, mtime) of the pending file
+//! - the GUI sends the identity (dev, inode, size, mtime, ctime) of the pending file
 //!   and of the base it reviewed; anything else is refused, so content that
 //!   changed after the review is never installed or deleted.
 //!
@@ -67,6 +67,7 @@ enum Stage {
     AfterStaging,
     BeforePublish,
     BeforeRemove,
+    AfterPublish,
 }
 
 impl Environment {
@@ -410,6 +411,20 @@ pub fn accept(
         Some(base_meta) => Some(back_up_base(env, &target, &base_meta)?),
         None => None,
     };
+    // Hard-linking the backup bumped the base's ctime; take the new value as
+    // the baseline, provided nothing else about the base moved.
+    let baseline = match (reviewed_base, &backup) {
+        (Some(reviewed), Some(_)) => {
+            let now = regular_file_meta(&target.base)?
+                .as_ref()
+                .map(Identity::from_metadata);
+            match now {
+                Some(now) if now.same_except_ctime(reviewed) => Some(now),
+                _ => return Err(format!("{} {CHANGED}", target.base.display())),
+            }
+        }
+        _ => reviewed_base.copied(),
+    };
     let staging = sibling(&target.base, "tmp");
     let mut guard = Temp(Some(staging.clone()));
     write_staging(&staging, &mut target.file, owner, mode)?;
@@ -419,10 +434,12 @@ pub fn accept(
     pending_unchanged(&target, reviewed_pending)?;
     #[cfg(test)]
     env.at(Stage::BeforePublish);
-    base_unchanged(&target, reviewed_base)?;
+    base_unchanged(&target, baseline.as_ref())?;
     publish(env, &staging, &target.base)
         .map_err(|e| format!("cannot install {}: {e}", target.base.display()))?;
     guard.disarm();
+    #[cfg(test)]
+    env.at(Stage::AfterPublish);
     // The new content is live; finish the bookkeeping and report any problem.
     let mut problems = Vec::new();
     let mut old = None;
@@ -433,7 +450,15 @@ pub fn accept(
                 backup.guard.disarm();
                 old = Some(old_path);
             }
-            Err(e) => problems.push(format!("could not keep the previous file as backup: {e}")),
+            Err(e) => {
+                // The active file is already replaced: this is the only copy
+                // of the previous content, so keep it under its private name.
+                backup.guard.disarm();
+                problems.push(format!(
+                    "could not keep the previous file as backup ({e}); it is saved as {}",
+                    backup.temp.display()
+                ));
+            }
         }
     }
     if let Err(e) = remove_pending(env, &target, reviewed_pending) {
@@ -656,7 +681,8 @@ mod tests {
             // The pending file was never chmod'ed or chown'ed (it is only read).
             assert_eq!(fx.mode("etc/a.conf.new-1_1"), 0o644);
             assert_eq!(fx.mode("etc/a.conf"), 0o600);
-            assert_eq!(fx.id("etc/a.conf"), ids[0]);
+            // The backup hard link may bump the base's ctime, nothing else.
+            assert!(fx.id("etc/a.conf").same_except_ctime(&ids[0]));
             assert_eq!(fx.id("etc/a.conf.new-1_1"), ids[1]);
             assert_eq!(fx.id("etc/a.conf.caerus-old"), ids[2]);
             // No staging or temporary backup file is left behind.
@@ -725,6 +751,61 @@ mod tests {
         assert_eq!(fx.read("etc/a.conf.new-1_1"), "theirs\nunreviewed\n");
         assert!(!fx.path("etc/a.conf.caerus-old").exists());
         assert!(fx.leftovers("etc").is_empty());
+    }
+
+    #[test]
+    fn a_base_rewritten_in_place_with_the_same_size_and_mtime_is_refused() {
+        let fx = race_fixture("same-mtime");
+        let base = fx.path("etc/a.conf");
+        let reviewed = fx.id("etc/a.conf");
+        let mtime = fs::metadata(&base).unwrap().modified().unwrap();
+        let mut file = OpenOptions::new().write(true).open(&base).unwrap();
+        file.write_all(b"MINE\n").unwrap();
+        file.set_modified(mtime).unwrap();
+        drop(file);
+        let current = fx.id("etc/a.conf");
+        assert_eq!(
+            (current.size, current.mtime_ns),
+            (reviewed.size, reviewed.mtime_ns)
+        );
+        let err = accept(
+            &fx.env(),
+            "/etc/a.conf.new-1_1",
+            Flavor::Xbps,
+            &fx.id("etc/a.conf.new-1_1"),
+            Some(&reviewed),
+        )
+        .unwrap_err();
+        assert!(err.contains("changed since it was reviewed"), "{err}");
+        assert_eq!(fx.read("etc/a.conf"), "MINE\n");
+    }
+
+    #[test]
+    fn an_unchanged_base_passes_despite_the_backup_link_bumping_its_ctime() {
+        for links in [true, false] {
+            let fx = race_fixture("ctime-link");
+            let mut env = fx.env();
+            env.allow_hard_links = links;
+            fx.accept(&env, "/etc/a.conf.new-1_1", Some("etc/a.conf"))
+                .unwrap();
+            assert_eq!(fx.read("etc/a.conf"), "theirs\n");
+        }
+    }
+
+    #[test]
+    fn a_failed_backup_rename_keeps_the_saved_base() {
+        let fx = race_fixture("backup-rename");
+        let old = fx.path("etc/a.conf.caerus-old");
+        let err = accept_with_change(&fx, Stage::AfterPublish, move || {
+            fs::create_dir(&old).unwrap();
+        })
+        .unwrap_err();
+        assert!(err.contains("installed"), "{err}");
+        assert!(err.contains("it is saved as"), "{err}");
+        assert_eq!(fx.read("etc/a.conf"), "theirs\n");
+        let kept = fx.leftovers("etc");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(fx.read(&format!("etc/{}", kept[0])), "mine\n");
     }
 
     #[test]

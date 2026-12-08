@@ -31,7 +31,8 @@ const LIB_OVERHEAD: usize = 96;
 /// How far up the parent chain a process is matched to a supervised service.
 const MAX_ANCESTORS: usize = 16;
 const PF_KTHREAD: u64 = 0x0020_0000;
-/// First uid of ordinary (graphical-session) users.
+/// First uid of ordinary (graphical-session) users; only the viewer's own
+/// processes are reported as the session.
 const FIRST_USER_UID: u32 = 1000;
 const MANAGER_RUNIT: &str = "runit";
 /// A service from a runit directory that is not the one runsvdir supervises.
@@ -232,6 +233,18 @@ pub struct Environment {
     pub max_maps_bytes: u64,
     /// Replaces the kernel-modules lookup (tests inject a blocking one).
     pub kernel_probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// The user who started the helper through `pkexec` (`PKEXEC_UID`): the
+    /// only one whose processes count as "your session". `None` when unknown.
+    pub viewer_uid: Option<u32>,
+}
+
+/// Whether the running kernel's module directory exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Modules {
+    Present,
+    Absent,
+    /// A lookup failed for a reason other than "not there".
+    Unknown,
 }
 
 /// A looked-up file identity or why there is none.
@@ -272,16 +285,41 @@ impl Environment {
             self_pid: std::process::id(),
             max_maps_bytes: MAX_MAPS_BYTES,
             kernel_probe: None,
+            viewer_uid: std::env::var("PKEXEC_UID")
+                .ok()
+                .and_then(|v| v.parse().ok()),
         }
     }
 
-    fn kernel_modules_present(&self) -> bool {
+    fn kernel_modules(&self) -> Modules {
         if let Some(probe) = &self.kernel_probe {
-            return probe();
+            return if probe() {
+                Modules::Present
+            } else {
+                Modules::Absent
+            };
         }
-        self.release
-            .as_deref()
-            .is_some_and(|r| self.modules_dirs.iter().any(|d| d.join(r).is_dir()))
+        let Some(release) = self.release.as_deref() else {
+            return Modules::Absent;
+        };
+        let mut unknown = false;
+        for dir in &self.modules_dirs {
+            match std::fs::metadata(dir.join(release)) {
+                Ok(meta) if meta.is_dir() => return Modules::Present,
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(_) => unknown = true,
+            }
+        }
+        if unknown {
+            Modules::Unknown
+        } else {
+            Modules::Absent
+        }
     }
 
     /// At most `max` bytes. A longer file is cut back to its last complete
@@ -302,16 +340,21 @@ impl Environment {
         Some((String::from_utf8_lossy(&bytes).into_owned(), truncated))
     }
 
-    fn pids(&self) -> Vec<u32> {
+    /// The process ids found, and whether the enumeration was complete.
+    fn pids(&self) -> (Vec<u32>, bool) {
         let Ok(dir) = std::fs::read_dir(&self.proc_root) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
-        let mut pids: Vec<u32> = dir
-            .flatten()
-            .filter_map(|e| e.file_name().to_str()?.parse().ok())
-            .collect();
+        let mut complete = true;
+        let mut pids = Vec::new();
+        for entry in dir {
+            match entry {
+                Ok(e) => pids.extend(e.file_name().to_str().and_then(|n| n.parse::<u32>().ok())),
+                Err(_) => complete = false,
+            }
+        }
         pids.sort_unstable();
-        pids
+        (pids, complete)
     }
 
     fn proc_file(&self, pid: u32, name: &str) -> Option<(String, bool)> {
@@ -469,7 +512,9 @@ fn snapshot_until(env: &Environment, deadline: Instant, max_bytes: usize) -> Sna
     let mut cache = LookupCache::new(env);
     let mut bytes = 0usize;
     let mut incomplete = false;
-    for pid in env.pids() {
+    let (pids, enumerated) = env.pids();
+    incomplete |= !enumerated;
+    for pid in pids {
         if pid == env.self_pid {
             continue;
         }
@@ -522,7 +567,7 @@ fn snapshot_until(env: &Environment, deadline: Instant, max_bytes: usize) -> Sna
     }
     Snapshot {
         procs,
-        kernel_modules_present: env.kernel_modules_present(),
+        kernel_modules_present: env.kernel_modules() == Modules::Present,
         incomplete,
     }
 }
@@ -652,7 +697,7 @@ pub struct Report {
     /// directory). Two directories may hold the same name.
     pub services: BTreeMap<(String, String), bool>,
     pub programs: Vec<(String, u32)>,
-    /// Processes of the graphical session (uid >= 1000) outside any service.
+    /// The viewer's own processes (uid >= 1000) outside any service.
     pub session: u32,
     pub reboot: bool,
     /// Some processes could not be examined within the budget.
@@ -708,10 +753,14 @@ pub fn compare(env: &Environment, before: Snapshot, limits: Limits) -> Report {
 
 fn compare_until(env: &Environment, before: &Snapshot, deadline: Instant) -> Report {
     let mut report = Report {
-        reboot: before.kernel_modules_present && !env.kernel_modules_present(),
         incomplete: before.incomplete,
         ..Report::default()
     };
+    match env.kernel_modules() {
+        Modules::Absent => report.reboot = before.kernel_modules_present,
+        Modules::Unknown => report.incomplete = true,
+        Modules::Present => {}
+    }
     let services = service_pids(&env.service_dirs);
     let mut cache = LookupCache::new(env);
     for (&pid, snap) in &before.procs {
@@ -734,10 +783,16 @@ fn compare_until(env: &Environment, before: &Snapshot, deadline: Instant) -> Rep
             report
                 .services
                 .insert((service.dir.clone(), service.name.clone()), service.active);
-        } else if env.uid(pid).is_some_and(|uid| uid >= FIRST_USER_UID) {
+        } else if env
+            .uid(pid)
+            .is_some_and(|uid| uid >= FIRST_USER_UID && Some(uid) == env.viewer_uid)
+        {
             report.session += 1;
         } else if report.programs.len() < MAX_PROGRAMS {
             report.programs.push((sanitize_comm(&stat.comm), pid));
+        } else {
+            // Over the cap: say so rather than listing fewer than exist.
+            report.incomplete = true;
         }
     }
     report
@@ -768,7 +823,7 @@ mod tests {
                 N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
             let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
+            fs::create_dir_all(path.join("proc")).unwrap();
             Self(path)
         }
         fn write(&self, rel: &str, contents: &str) {
@@ -789,6 +844,7 @@ mod tests {
                 self_pid: 1,
                 max_maps_bytes: MAX_MAPS_BYTES,
                 kernel_probe: None,
+                viewer_uid: Some(1000),
             }
         }
         fn process(&self, pid: u32, comm: &str, ppid: u32, uid: u32, libs: &[(&str, u64, bool)]) {
@@ -1432,7 +1488,72 @@ mod tests {
         }
         let before = take_snapshot(&env, limits());
         fs::remove_file(t.disk("/usr/lib/liba.so")).unwrap();
-        assert_eq!(t.run(&env, &before).programs.len(), MAX_PROGRAMS);
+        let report = t.run(&env, &before);
+        assert_eq!(report.programs.len(), MAX_PROGRAMS);
+        assert!(report.incomplete, "omitted programs must be disclosed");
+    }
+
+    #[test]
+    fn exactly_the_cap_of_programs_is_not_incomplete() {
+        let t = Tmp::new();
+        let env = t.env();
+        let a = t.lib_on_disk("/usr/lib/liba.so");
+        for pid in 100..100 + u32::try_from(MAX_PROGRAMS).unwrap() {
+            t.process(pid, "p", 1, 0, &[("/usr/lib/liba.so", a, false)]);
+        }
+        let before = take_snapshot(&env, limits());
+        fs::remove_file(t.disk("/usr/lib/liba.so")).unwrap();
+        let report = t.run(&env, &before);
+        assert_eq!(report.programs.len(), MAX_PROGRAMS);
+        assert!(!report.incomplete);
+    }
+
+    #[test]
+    fn another_users_processes_are_programs_not_your_session() {
+        let t = Tmp::new();
+        let env = t.env(); // the viewer is uid 1000
+        let a = t.lib_on_disk("/usr/lib/liba.so");
+        t.process(40, "mine", 1, 1000, &[("/usr/lib/liba.so", a, false)]);
+        t.process(41, "theirs", 1, 1001, &[("/usr/lib/liba.so", a, false)]);
+        let before = take_snapshot(&env, limits());
+        fs::remove_file(t.disk("/usr/lib/liba.so")).unwrap();
+        let report = t.run(&env, &before);
+        assert_eq!(report.session, 1);
+        assert_eq!(report.programs, vec![("theirs".to_owned(), 41)]);
+        let mut unknown = t.env();
+        unknown.viewer_uid = None;
+        let report = t.run(&unknown, &before);
+        assert_eq!(report.session, 0);
+        assert_eq!(report.programs.len(), 2);
+    }
+
+    #[test]
+    fn an_unreadable_proc_listing_marks_the_snapshot_incomplete() {
+        let t = Tmp::new();
+        fs::remove_dir(t.0.join("proc")).unwrap();
+        let snap = take_snapshot(&t.env(), limits());
+        assert!(snap.incomplete);
+    }
+
+    #[test]
+    fn a_failed_modules_lookup_is_unknown_not_removed() {
+        let t = Tmp::new();
+        let mut env = t.env();
+        fs::create_dir_all(t.0.join("root/usr/lib/modules/6.1.0_1")).unwrap();
+        let before = take_snapshot(&env, limits());
+        assert!(before.kernel_modules_present);
+        // A file in place of the modules directory is simply "not there".
+        fs::remove_dir_all(t.0.join("root/usr/lib/modules")).unwrap();
+        fs::write(t.0.join("root/usr/lib/modules"), "").unwrap();
+        assert_eq!(env.kernel_modules(), Modules::Absent);
+        fs::remove_file(t.0.join("root/usr/lib/modules")).unwrap();
+        fs::create_dir_all(t.0.join("root/usr/lib/modules")).unwrap();
+        // An overlong name fails with something other than "not found".
+        env.release = Some("x".repeat(300));
+        assert_eq!(env.kernel_modules(), Modules::Unknown);
+        let report = t.run(&env, &before);
+        assert!(report.incomplete);
+        assert!(!report.reboot);
     }
 
     #[test]
