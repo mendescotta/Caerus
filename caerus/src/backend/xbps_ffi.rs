@@ -25,7 +25,7 @@
 //!   (`xbps_pkgdb_foreach_cb_multi` runs the callback on one thread per
 //!   core, which would race on that map).
 
-use crate::backend::package::{Package, PackageExtraInfo, PkgMark, PkgState};
+use crate::backend::package::{Package, PackageExtraInfo, PkgMark, PkgState, RepoCopy};
 use crate::backend::package_store::{Cmd, LoadResult};
 use crate::backend::transaction_preview::{
     PreviewOp, TransAction, TransactionError, TransactionPreview, TransactionPreviewItem,
@@ -58,13 +58,13 @@ fn new_xbps_handle() -> xbps_sys::xbps_handle {
 pub(super) fn worker_main(cmd_rx: mpsc::Receiver<Cmd>, result_tx: mpsc::Sender<LoadResult>) {
     let mut xh = new_xbps_handle();
     let mut inited = false;
-    let mut last_candidates = HashMap::new();
+    let mut last = LastInventory::default();
 
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             Cmd::Reload => {
                 crate::startup::trace("XBPS cached metadata load started");
-                let result = do_reload(&mut xh, &mut inited, &mut last_candidates);
+                let result = do_reload(&mut xh, &mut inited, &mut last);
                 crate::startup::trace("XBPS cached metadata load completed");
                 let _ = result_tx.send(result);
             }
@@ -78,7 +78,7 @@ pub(super) fn worker_main(cmd_rx: mpsc::Receiver<Cmd>, result_tx: mpsc::Sender<L
                 let _ = reply.send(get_files(&mut xh, inited, &name));
             }
             Cmd::GetExtraInfo(name, reply) => {
-                let _ = reply.send(get_extra_info(&mut xh, inited, &name));
+                let _ = reply.send(get_extra_info(&mut xh, inited, &name, &last));
             }
             Cmd::GetMissingDeps(name, snapshot, reply) => {
                 let _ = reply.send(get_missing_deps(&mut xh, inited, &name, &snapshot));
@@ -176,10 +176,129 @@ fn extract_version<'a>(pkgver: &'a str, pkgname: &str) -> &'a str {
     pkgver
 }
 
+/// Every repository copy per package name, in configured repository order.
+/// Only names offered by more than one repository have an entry; a single
+/// copy is already described by the candidate itself (see `copies_for`).
+type RepoCopies = HashMap<String, Vec<RepoCopy>>;
+
+/// The previous load's candidates (for the stale fallback) and copies (for
+/// the detail pane).
+#[derive(Default)]
+struct LastInventory {
+    candidates: HashMap<String, Package>,
+    copies: RepoCopies,
+}
+
 #[derive(Default)]
 struct RepoInventory {
     candidates: HashMap<String, Package>,
+    copies: RepoCopies,
     loaded: HashSet<String>,
+    /// libxbps `bestmatching=true`: the highest version across repositories
+    /// is the candidate instead of the first repository's copy.
+    best_match: bool,
+}
+
+/// Records one repository's copy of `name` and says whether it becomes the
+/// displayed candidate. `existing` is the current candidate, if any. Like
+/// libxbps, the first repository in configured order wins, unless
+/// `best_match` is set, in which case a strictly higher version replaces it
+/// (ties keep the earlier repository).
+fn note_repo_copy(
+    copies: &mut RepoCopies,
+    existing: Option<&Package>,
+    name: &str,
+    copy: RepoCopy,
+    best_match: bool,
+) -> bool {
+    let Some(current) = existing else {
+        return true;
+    };
+    let wins = best_match
+        && current
+            .version_available
+            .as_deref()
+            .is_none_or(|cur| compare_versions(&copy.version, cur) == std::cmp::Ordering::Greater);
+    let list = copies.entry(name.to_string()).or_insert_with(|| {
+        vec![RepoCopy {
+            repository: current.repository.clone().unwrap_or_default(),
+            version: current.version_available.clone().unwrap_or_default(),
+        }]
+    });
+    list.push(copy);
+    wins
+}
+
+/// All repository copies of `name`: the recorded list, or the lone candidate.
+fn copies_for(
+    name: &str,
+    candidates: &HashMap<String, Package>,
+    copies: &RepoCopies,
+) -> Vec<RepoCopy> {
+    if let Some(list) = copies.get(name) {
+        return list.clone();
+    }
+    candidates
+        .get(name)
+        .filter(|p| !p.candidate_stale)
+        .and_then(|p| {
+            Some(RepoCopy {
+                repository: p.repository.clone()?,
+                version: p.version_available.clone()?,
+            })
+        })
+        .into_iter()
+        .collect()
+}
+
+/// Re-adds cached candidates whose configured origin failed to load and
+/// that no healthy repository offers any more. Their cached copies are not
+/// restored: they are unverified, so the detail list omits them
+/// (`copies_for` also skips a stale lone candidate).
+fn restore_stale_candidates(
+    candidates: &mut HashMap<String, Package>,
+    last: &LastInventory,
+    failed: &HashSet<&String>,
+) {
+    for (name, old) in &last.candidates {
+        if old
+            .repository
+            .as_ref()
+            .is_some_and(|uri| failed.contains(uri))
+            && !candidates.contains_key(name)
+        {
+            let mut stale = old.clone();
+            stale.candidate_stale = true;
+            candidates.insert(name.clone(), stale);
+        }
+    }
+}
+
+/// libxbps only considers the repository a repolocked package was installed
+/// from, so its candidate and upgrade state come from that repository's copy
+/// even when `bestmatching` would pick a newer copy elsewhere. Held, broken
+/// and stale-candidate packages are left alone; a package whose locked
+/// repository offers no copy keeps what it has.
+fn apply_repolock(p: &mut Package, copies: &[RepoCopy]) {
+    if !p.is_repolocked || p.candidate_stale {
+        return;
+    }
+    let Some(locked) = p.repository.as_deref() else {
+        return;
+    };
+    let Some(copy) = copies.iter().find(|c| c.repository == locked) else {
+        return;
+    };
+    p.version_available = Some(copy.version.clone());
+    if !matches!(p.state, PkgState::Installed | PkgState::Upgradable) {
+        return;
+    }
+    p.state = match &p.version_installed {
+        Some(inst) if compare_versions(inst, &copy.version) == std::cmp::Ordering::Less => {
+            PkgState::Upgradable
+        }
+        _ => PkgState::Installed,
+    };
 }
 
 /// `xbps_rpool_foreach` callback: adds every package each repository
@@ -215,7 +334,6 @@ unsafe extern "C" fn rpool_repo_cb(
     if let Some(uri) = &repo_uri {
         inventory.loaded.insert(uri.clone());
     }
-    let ht = &mut inventory.candidates;
     let n = xbps_sys::xbps_array_count(keys);
 
     for i in 0..n {
@@ -230,7 +348,7 @@ unsafe extern "C" fn rpool_repo_cb(
             continue;
         }
         let pkgname = CStr::from_ptr(pkgname_ptr).to_string_lossy().into_owned();
-        if pkgname.is_empty() || ht.contains_key(&pkgname) {
+        if pkgname.is_empty() {
             continue;
         }
 
@@ -256,7 +374,21 @@ unsafe extern "C" fn rpool_repo_cb(
 
         let version_available = ver.or_else(|| pkgver.clone()).unwrap_or_default();
 
-        ht.insert(
+        let copy = RepoCopy {
+            repository: repo_uri.clone().unwrap_or_default(),
+            version: version_available.clone(),
+        };
+        if !note_repo_copy(
+            &mut inventory.copies,
+            inventory.candidates.get(&pkgname),
+            &pkgname,
+            copy,
+            inventory.best_match,
+        ) {
+            continue;
+        }
+
+        inventory.candidates.insert(
             pkgname.clone(),
             Package {
                 name: pkgname,
@@ -390,7 +522,7 @@ unsafe fn dict_bool(dict: xbps_sys::xbps_dictionary_t, key: &str) -> bool {
 fn do_reload(
     xh: &mut xbps_sys::xbps_handle,
     inited: &mut bool,
-    last_candidates: &mut HashMap<String, Package>,
+    last: &mut LastInventory,
 ) -> LoadResult {
     // SAFETY: `xh` is owned by the worker thread; it is ended before being
     // re-created, and the callbacks get a map that outlives each foreach.
@@ -407,16 +539,13 @@ fn do_reload(
         }
         *inited = true;
 
-        load_inventory(xh, last_candidates)
+        load_inventory(xh, last)
     }
 }
 
 /// # Safety
 /// `xh` must be a live handle owned by this thread.
-unsafe fn load_inventory(
-    xh: &mut xbps_sys::xbps_handle,
-    last_candidates: &mut HashMap<String, Package>,
-) -> LoadResult {
+unsafe fn load_inventory(xh: &mut xbps_sys::xbps_handle, last: &mut LastInventory) -> LoadResult {
     // libxbps can remove inaccessible repositories from the pool during
     // enumeration, so record the configured list before calling it.
     let mut configured = HashSet::new();
@@ -431,7 +560,10 @@ unsafe fn load_inventory(
         }
     }
 
-    let mut inventory = RepoInventory::default();
+    let mut inventory = RepoInventory {
+        best_match: xh.flags & (xbps_sys::XBPS_FLAG_BESTMATCH as i32) != 0,
+        ..RepoInventory::default()
+    };
     let rpool_rc = xbps_sys::xbps_rpool_foreach(
         xh,
         Some(rpool_repo_cb),
@@ -455,19 +587,7 @@ unsafe fn load_inventory(
     // A cached candidate is safe to show as stale only when its configured
     // origin failed. Never restore candidates dropped from a healthy index
     // or belonging to a repository that the user has since disabled.
-    for (name, old) in last_candidates.iter() {
-        if old
-            .repository
-            .as_ref()
-            .is_some_and(|uri| failed.contains(uri))
-        {
-            inventory.candidates.entry(name.clone()).or_insert_with(|| {
-                let mut stale = old.clone();
-                stale.candidate_stale = true;
-                stale
-            });
-        }
-    }
+    restore_stale_candidates(&mut inventory.candidates, last, &failed);
     let mut ht = inventory.candidates.clone();
     crate::startup::trace(format_args!(
         "repositories read: {} package names",
@@ -491,6 +611,12 @@ unsafe fn load_inventory(
         ));
     }
 
+    for (name, list) in &inventory.copies {
+        if let Some(p) = ht.get_mut(name) {
+            apply_repolock(p, list);
+        }
+    }
+
     crate::startup::trace("installed package metadata read");
     let orphans = xbps_sys::xbps_find_pkg_orphans(xh, std::ptr::null_mut());
     if !orphans.is_null() {
@@ -507,7 +633,8 @@ unsafe fn load_inventory(
         xbps_sys::xbps_object_release(orphans.cast());
     }
 
-    *last_candidates = inventory.candidates;
+    last.candidates = inventory.candidates;
+    last.copies = inventory.copies;
     let packages = ht.into_values().collect();
     if let Some(warning) = warning {
         return LoadResult::Partial(packages, warning);
@@ -680,6 +807,7 @@ fn get_extra_info(
     xh: &mut xbps_sys::xbps_handle,
     inited: bool,
     pkgname: &str,
+    last: &LastInventory,
 ) -> Option<PackageExtraInfo> {
     if !inited || pkgname.is_empty() {
         return None;
@@ -723,7 +851,10 @@ fn get_extra_info(
         Some(PackageExtraInfo {
             homepage,
             license,
-            repository,
+            repository: repository.clone(),
+            installed_from: if installed { repository } else { None },
+            installed,
+            repo_copies: copies_for(pkgname, &last.candidates, &last.copies),
             install_date,
             apk_world_root: None,
             automatic_install,
@@ -1076,6 +1207,155 @@ fn preview_enqueue_succeeded(op: &PreviewOp, code: c_int) -> bool {
 mod tests {
     use super::*;
 
+    fn candidate(repo: &str, version: &str) -> Package {
+        Package {
+            name: "foo".into(),
+            repository: Some(repo.into()),
+            version_available: Some(version.into()),
+            ..Package::default()
+        }
+    }
+
+    fn copy(repo: &str, version: &str) -> RepoCopy {
+        RepoCopy {
+            repository: repo.into(),
+            version: version.into(),
+        }
+    }
+
+    /// Feeds `(repo, version)` pairs through the enumeration logic in order.
+    fn enumerate(repos: &[(&str, &str)], best_match: bool) -> (Package, RepoCopies) {
+        let mut copies = RepoCopies::new();
+        let mut current: Option<Package> = None;
+        for (repo, version) in repos {
+            if note_repo_copy(
+                &mut copies,
+                current.as_ref(),
+                "foo",
+                copy(repo, version),
+                best_match,
+            ) {
+                current = Some(candidate(repo, version));
+            }
+        }
+        (current.unwrap(), copies)
+    }
+
+    fn locked(repo: &str, installed: &str, avail: &str, copies: &[RepoCopy]) -> Package {
+        let mut p = Package {
+            version_installed: Some(installed.into()),
+            state: PkgState::Installed,
+            is_repolocked: true,
+            ..candidate(repo, avail)
+        };
+        p.repository = Some(repo.into());
+        apply_repolock(&mut p, copies);
+        p
+    }
+
+    #[test]
+    fn repolock_uses_the_locked_repository_copy_in_either_order() {
+        for repos in [
+            [("local", "1.0_1"), ("mirror", "2.0_1")],
+            [("mirror", "2.0_1"), ("local", "1.0_1")],
+        ] {
+            let (best, copies) = enumerate(&repos, true);
+            assert_eq!(best.version_available.as_deref(), Some("2.0_1"));
+            let mut p = Package {
+                version_available: best.version_available.clone(),
+                state: PkgState::Upgradable,
+                ..locked("local", "1.0_1", "2.0_1", &[])
+            };
+            apply_repolock(&mut p, &copies["foo"]);
+            assert_eq!(p.version_available.as_deref(), Some("1.0_1"));
+            assert_eq!(p.state, PkgState::Installed);
+            // Both copies stay in the detail list.
+            assert_eq!(copies["foo"].len(), 2);
+        }
+    }
+
+    #[test]
+    fn repolock_keeps_upgrade_from_the_locked_repository_and_ignores_unlocked() {
+        let copies = [copy("local", "2.0_1"), copy("mirror", "3.0_1")];
+        let p = locked("local", "1.0_1", "3.0_1", &copies);
+        assert_eq!(p.version_available.as_deref(), Some("2.0_1"));
+        assert_eq!(p.state, PkgState::Upgradable);
+        let mut unlocked = candidate("local", "3.0_1");
+        unlocked.version_installed = Some("1.0_1".into());
+        unlocked.state = PkgState::Upgradable;
+        apply_repolock(&mut unlocked, &copies);
+        assert_eq!(unlocked.version_available.as_deref(), Some("3.0_1"));
+    }
+
+    #[test]
+    fn first_repository_wins_without_best_match() {
+        let (p, copies) = enumerate(&[("local", "1.0_1"), ("mirror", "2.0_1")], false);
+        assert_eq!(p.repository.as_deref(), Some("local"));
+        assert_eq!(p.version_available.as_deref(), Some("1.0_1"));
+        assert_eq!(
+            copies["foo"],
+            [copy("local", "1.0_1"), copy("mirror", "2.0_1")]
+        );
+    }
+
+    #[test]
+    fn best_match_picks_the_highest_version() {
+        let (p, copies) = enumerate(&[("a", "1.0_1"), ("b", "2.0_1"), ("c", "1.5_1")], true);
+        assert_eq!(p.repository.as_deref(), Some("b"));
+        assert_eq!(p.version_available.as_deref(), Some("2.0_1"));
+        assert_eq!(
+            copies["foo"],
+            [copy("a", "1.0_1"), copy("b", "2.0_1"), copy("c", "1.5_1")]
+        );
+    }
+
+    #[test]
+    fn best_match_tie_keeps_the_earlier_repository() {
+        let (p, _) = enumerate(&[("a", "1.0_1"), ("b", "1.0_1")], true);
+        assert_eq!(p.repository.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn single_copy_is_not_stored_but_still_listed() {
+        let (p, copies) = enumerate(&[("only", "1.0_1")], true);
+        assert!(copies.is_empty());
+        let candidates = HashMap::from([("foo".to_string(), p)]);
+        assert_eq!(
+            copies_for("foo", &candidates, &copies),
+            [copy("only", "1.0_1")]
+        );
+        assert!(copies_for("missing", &candidates, &copies).is_empty());
+    }
+
+    #[test]
+    fn stale_candidate_is_restored_only_for_failed_repositories() {
+        let mut old = candidate("down", "1.0_1");
+        old.name = "foo".into();
+        let last = LastInventory {
+            candidates: HashMap::from([
+                ("foo".to_string(), old.clone()),
+                ("bar".to_string(), candidate("up", "1.0_1")),
+                ("baz".to_string(), old),
+            ]),
+            copies: HashMap::from([(
+                "foo".to_string(),
+                vec![copy("down", "1.0_1"), copy("up", "1.1_1")],
+            )]),
+        };
+        let down = "down".to_string();
+        let failed = HashSet::from([&down]);
+        // `baz` is offered by a healthy repository now and must stay as is.
+        let mut candidates = HashMap::from([("baz".to_string(), candidate("up", "2.0_1"))]);
+        restore_stale_candidates(&mut candidates, &last, &failed);
+        assert!(candidates["foo"].candidate_stale);
+        assert!(!candidates.contains_key("bar"));
+        assert!(!candidates["baz"].candidate_stale);
+        assert_eq!(candidates["baz"].repository.as_deref(), Some("up"));
+        // The cached copy is unverified, so it is not listed as available.
+        let none = RepoCopies::new();
+        assert!(copies_for("foo", &candidates, &none).is_empty());
+    }
+
     // Run in a child: a regression must never close the test runner's stdin.
     #[test]
     fn read_only_handles_preserve_stdin_and_inotify() {
@@ -1130,7 +1410,8 @@ mod tests {
     fn installed_metadata_selection_stress() {
         let mut handle = new_xbps_handle();
         let mut inited = false;
-        let LoadResult::Ok(packages) = do_reload(&mut handle, &mut inited, &mut HashMap::new())
+        let LoadResult::Ok(packages) =
+            do_reload(&mut handle, &mut inited, &mut LastInventory::default())
         else {
             panic!("cannot load the installed package inventory");
         };
@@ -1142,7 +1423,10 @@ mod tests {
         assert!(!installed.is_empty());
         for _ in 0..5 {
             for pkg in &installed {
-                assert!(get_extra_info(&mut handle, inited, &pkg.name).is_some());
+                assert!(
+                    get_extra_info(&mut handle, inited, &pkg.name, &LastInventory::default())
+                        .is_some()
+                );
                 let _ = get_deps(&mut handle, inited, &pkg.name);
                 let _ = get_rdeps(&mut handle, inited, &pkg.name);
                 let _ = get_files(&mut handle, inited, &pkg.name);
@@ -1235,14 +1519,14 @@ mod tests {
         add_package(&primary, "caerus-xbps-inventory-test", "2_1");
         add_package(&other, "caerus-healthy-candidate", "1_1");
 
-        let mut last_candidates = HashMap::new();
-        let mut reload = || unsafe {
+        let mut last = LastInventory::default();
+        let reload = |last: &mut LastInventory| unsafe {
             let mut handle = new_xbps_handle();
             copy_path(&mut handle.rootdir, &root);
             copy_path(&mut handle.confdir, &config);
             copy_path(&mut handle.sysconfdir, &config);
             assert_eq!(xbps_sys::xbps_init(&mut handle), 0);
-            let result = load_inventory(&mut handle, &mut last_candidates);
+            let result = load_inventory(&mut handle, last);
             xbps_sys::xbps_rpool_release(&mut handle);
             xbps_sys::xbps_end(&mut handle);
             result
@@ -1270,19 +1554,27 @@ mod tests {
             assert!(!healthy.candidate_stale);
         };
 
-        let LoadResult::Ok(packages) = reload() else {
+        let LoadResult::Ok(packages) = reload(&mut last) else {
             panic!("initial inventory incomplete")
         };
         assert_installed(&packages, false);
+        assert_eq!(
+            copies_for("caerus-xbps-inventory-test", &last.candidates, &last.copies),
+            [copy(primary.to_str().unwrap(), "2_1")]
+        );
         let parked = temp.join("primary-parked");
         fs::rename(&primary, &parked).unwrap();
-        let LoadResult::Partial(packages, warning) = reload() else {
+        let LoadResult::Partial(packages, warning) = reload(&mut last) else {
             panic!("missing repository was not reported");
         };
+        assert!(
+            copies_for("caerus-xbps-inventory-test", &last.candidates, &last.copies).is_empty(),
+            "a cached copy must not be listed as available"
+        );
         assert!(warning.contains(primary.to_str().unwrap()), "{warning}");
         assert_installed(&packages, true);
         fs::rename(&parked, &primary).unwrap();
-        let LoadResult::Ok(packages) = reload() else {
+        let LoadResult::Ok(packages) = reload(&mut last) else {
             panic!("inventory did not recover")
         };
         assert_installed(&packages, false);
