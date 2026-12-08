@@ -26,6 +26,9 @@ Discover groups applications available from your enabled repositories:
   package came from (XBPS) and every repository copy with its version
 - Dependency-aware previews before anything is applied; mixed changes are
   reviewed and applied one step at a time
+- The package list and Updates page reload by themselves when the package database
+  is changed outside Caerus (for example `xbps-install` in a terminal); a pending-changes
+  review is never interrupted
 - Per-package progress, copyable logs and detailed history
 - After a successful install, upgrade or removal, a report-only note lists the
   runit services, programs and session processes still using replaced libraries

@@ -72,6 +72,12 @@ struct WindowState {
     /// A repository SYNC is in flight. Marks stay editable, but nothing may
     /// preview or run a transaction against the index it is about to replace.
     syncing: Cell<bool>,
+    /// Debounce state for package database changes made outside Caerus.
+    db_changes: crate::backend::db_watch::ChangeTracker,
+    /// The Pending Changes review dialog is open; an external reload waits.
+    review_open: Cell<bool>,
+    review_dialog: RefCell<Option<glib::WeakRef<gtk::Window>>>,
+    db_watch: RefCell<Option<crate::backend::db_watch::DbWatch>>,
 }
 
 struct WindowGeometry {
@@ -282,6 +288,7 @@ impl WindowGeometry {
 
 pub fn build_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     let state = build_window_state(app, WindowGeometry::load(), PackageStore::new(), true);
+    start_db_watch(&state);
     let window = state.window.clone();
     let handler = Rc::new(Cell::new(None));
     let connection = handler.clone();
@@ -557,6 +564,10 @@ fn build_window_state(
         flatpak_scope,
         action_busy: Cell::new(false),
         syncing: Cell::new(false),
+        db_changes: crate::backend::db_watch::ChangeTracker::default(),
+        review_open: Cell::new(false),
+        review_dialog: RefCell::new(None),
+        db_watch: RefCell::new(None),
     });
 
     {
@@ -1322,6 +1333,8 @@ fn wire_up(state: &Rc<WindowState>) {
         store.connect_load_finished(move |n| {
             let Some(state) = state.upgrade() else { return };
             set_loading(&state, false);
+            close_review_after_reload(&state);
+            resume_db_check(&state);
             if crate::startup::enabled() {
                 crate::startup::trace(format_args!(
                     "loading completed: {n} packages, {} visible",
@@ -1373,6 +1386,8 @@ fn wire_up(state: &Rc<WindowState>) {
         store.connect_load_error(move |msg| {
             let Some(state) = state.upgrade() else { return };
             set_loading(&state, false);
+            close_review_after_reload(&state);
+            resume_db_check(&state);
             state.workflows.load_error(msg);
             state.pkg_list.set_error(msg);
             show_toast(&state, &format!("Error loading packages: {msg}"));
@@ -1775,6 +1790,9 @@ fn set_action_busy(state: &Rc<WindowState>, busy: bool) {
     state.workflows.stack.set_sensitive(!busy);
     state.filter_row.set_sensitive(!busy);
     state.pending_bar.set_sensitive(!busy);
+    if !busy {
+        resume_db_check(state);
+    }
 }
 
 /// A reload replaces every list item without a selection-changed signal, so
@@ -1787,6 +1805,66 @@ fn refresh_selected_package(state: &Rc<WindowState>) {
     let current = state.store.package(&name);
     state.detail_pane.show_package(current.as_ref());
     *state.selected_pkg.borrow_mut() = current;
+}
+
+/// Watches the installed-package database for changes made outside Caerus
+/// (a terminal `xbps-install`/`apk add`) and reloads after a quiet period.
+fn start_db_watch(state: &Rc<WindowState>) {
+    let weak = Rc::downgrade(state);
+    let watch = crate::backend::db_watch::watch(&crate::backend::db_watch::db_dir(), move || {
+        let Some(state) = weak.upgrade() else { return };
+        let txn = crate::backend::db_watch::txn_activity();
+        if state
+            .db_changes
+            .on_event(crate::backend::db_watch::now_ms(), &txn)
+        {
+            arm_db_timer(&state, crate::backend::db_watch::QUIET_MS);
+        }
+    });
+    *state.db_watch.borrow_mut() = watch;
+}
+
+fn arm_db_timer(state: &Rc<WindowState>, delay_ms: u64) {
+    if !state.db_changes.arm_timer() {
+        return;
+    }
+    let weak = Rc::downgrade(state);
+    glib::timeout_add_local_once(std::time::Duration::from_millis(delay_ms), move || {
+        let Some(state) = weak.upgrade() else { return };
+        state.db_changes.timer_fired();
+        check_external_db_change(&state);
+    });
+}
+
+/// Re-checks a kept external change once whatever deferred it (a reload,
+/// sync, preview, review dialog or a Caerus transaction) has ended.
+fn resume_db_check(state: &Rc<WindowState>) {
+    let weak = Rc::downgrade(state);
+    glib::idle_add_local_once(move || {
+        if let Some(state) = weak.upgrade() {
+            check_external_db_change(&state);
+        }
+    });
+}
+
+fn check_external_db_change(state: &Rc<WindowState>) {
+    use crate::backend::db_watch::{now_ms, txn_activity, Step};
+    let blocked = state.review_open.get() || actions_blocked(state);
+    match state.db_changes.step(now_ms(), &txn_activity(), blocked) {
+        Step::Wait(ms) => arm_db_timer(state, ms),
+        Step::Reload => {
+            let for_toast = state.clone();
+            state.store.load_async_with_result(move |result| {
+                if result.is_ok() {
+                    show_toast(
+                        &for_toast,
+                        "Package database changed outside Caerus \u{2014} reloaded",
+                    );
+                }
+            });
+        }
+        Step::Idle | Step::Defer | Step::Drop => {}
+    }
 }
 
 fn do_reload(state: &Rc<WindowState>) {
@@ -1812,6 +1890,7 @@ fn trigger_update(state: &Rc<WindowState>, sync_first: bool, silent: bool) {
             state.session.run_batch(commands, move |success| {
                 crate::backend::history::record(&commands_for_history, success);
                 state2.syncing.set(false);
+                resume_db_check(&state2);
                 state2.workflows.sync_finished(success);
                 if success {
                     show_toast(&state2, "Repositories synced. Loading package list\u{2026}");
@@ -1829,6 +1908,7 @@ fn trigger_update(state: &Rc<WindowState>, sync_first: bool, silent: bool) {
                 "Syncing Repositories",
                 move |success| {
                     state2.syncing.set(false);
+                    resume_db_check(&state2);
                     state2.workflows.sync_finished(success);
                     if !success {
                         show_toast(
@@ -3043,8 +3123,45 @@ fn update_adaptive_layout(state: &Rc<WindowState>, width: i32) {
     }
 }
 
+/// The Pending Changes dialog is gone: resume any reload it deferred. The
+/// check runs from an idle callback because "Review transaction" destroys the
+/// dialog first and only then marks the window busy for its preview.
+fn review_closed(state: &Rc<WindowState>) {
+    if state.review_open.replace(false) {
+        *state.review_dialog.borrow_mut() = None;
+        resume_db_check(state);
+    }
+}
+
+/// A reload replaced the package list: an open Pending Changes dialog would
+/// show stale marks, so close it and say why.
+fn close_review_after_reload(state: &Rc<WindowState>) {
+    let dialog = state
+        .review_dialog
+        .borrow()
+        .as_ref()
+        .and_then(glib::WeakRef::upgrade);
+    if let Some(dialog) = dialog {
+        dialog.destroy();
+        show_toast(
+            state,
+            "Package list reloaded \u{2014} review pending changes again.",
+        );
+    }
+}
+
 fn show_pending_changes(state: &Rc<WindowState>) {
     use crate::ui::dialog_util::{modal_window, present_focused};
+    // The dialog lists the marks as they are now and "Review transaction"
+    // re-reads them, so nothing may replace the package list underneath it.
+    if actions_blocked(state) {
+        show_toast(state, BLOCKED_MESSAGE);
+        return;
+    }
+    if state.review_open.get() {
+        return;
+    }
+    state.review_open.set(true);
     let (dialog, content) = modal_window(
         "Pending Changes",
         Some(state.window.upcast_ref()),
@@ -3052,6 +3169,7 @@ fn show_pending_changes(state: &Rc<WindowState>) {
         (600, 460),
         12,
     );
+    *state.review_dialog.borrow_mut() = Some(dialog.downgrade());
     let note = gtk::Label::new(Some(if cfg!(feature = "apk") {
         "Review installs first, then upgrades, then removals. Remaining choices stay queued for the next review. The next screen includes dependency and version changes."
     } else {
@@ -3118,16 +3236,47 @@ fn show_pending_changes(state: &Rc<WindowState>) {
     actions.append(&review);
     content.append(&actions);
     {
-        let dialog = dialog.clone();
-        cancel.connect_clicked(move |_| dialog.close());
+        // Weak: the buttons are children of the dialog, so a strong
+        // reference would keep it (and `review_open`) alive forever.
+        let dialog = dialog.downgrade();
+        cancel.connect_clicked(move |_| {
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.close();
+            }
+        });
     }
     {
         let weak = Rc::downgrade(state);
-        let dialog = dialog.clone();
+        let dialog = dialog.downgrade();
         review.connect_clicked(move |_| {
-            dialog.destroy();
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.destroy();
+            }
             if let Some(state) = weak.upgrade() {
                 on_apply_clicked(&state);
+            }
+        });
+    }
+    // Every way the dialog can go away (buttons, Escape, the window close
+    // button, destroy) must release the reload deferral.
+    {
+        let weak = Rc::downgrade(state);
+        dialog.connect_close_request(move |_| {
+            if let Some(state) = weak.upgrade() {
+                review_closed(&state);
+            }
+            glib::Propagation::Proceed
+        });
+        let weak = Rc::downgrade(state);
+        dialog.connect_unmap(move |_| {
+            if let Some(state) = weak.upgrade() {
+                review_closed(&state);
+            }
+        });
+        let weak = Rc::downgrade(state);
+        dialog.connect_destroy(move |_| {
+            if let Some(state) = weak.upgrade() {
+                review_closed(&state);
             }
         });
     }
@@ -3187,6 +3336,121 @@ pub fn smoke_test_partial_inventory() {
     assert!(state.btn_mark_upgrades.is_sensitive());
     assert_eq!(store.count_marked(), 1);
     state.window.close();
+}
+
+/// See `pending_review_lifecycle`; runs inside the single-thread GTK smoke test.
+#[cfg(all(test, feature = "xbps"))]
+pub fn smoke_test_pending_review() {
+    let package = Package {
+        name: "candidate".into(),
+        state: PkgState::Installed,
+        version_installed: Some("1_1".into()),
+        ..Package::default()
+    };
+    let store = PackageStore::repeating_fixture(vec![package]);
+    let app = gtk::Application::new(
+        Some("org.voidlinux.caerus.PendingReviewTest"),
+        gio::ApplicationFlags::NON_UNIQUE,
+    );
+    app.register(gio::Cancellable::NONE).unwrap();
+    let state = build_window_state(&app, WindowGeometry::default(), store.clone(), false);
+    store.load_async();
+    while store.is_loading() {
+        glib::MainContext::default().iteration(true);
+    }
+    store.set_mark("candidate", PkgMark::Remove);
+    pending_review_lifecycle(&state, &store);
+    state.window.close();
+}
+
+/// Pending Changes must release its reload deferral however it goes away, a
+/// change kept meanwhile must reload afterwards, and the dialog cannot open
+/// over a load in flight.
+#[cfg(all(test, feature = "xbps"))]
+fn pending_review_lifecycle(state: &Rc<WindowState>, store: &PackageStore) {
+    let pump = || {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            while context.pending() {
+                context.iteration(false);
+            }
+            if !store.is_loading() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        while context.pending() {
+            context.iteration(false);
+        }
+    };
+    let loads = Rc::new(Cell::new(0u32));
+    {
+        let loads = loads.clone();
+        store.connect_load_started(move || loads.set(loads.get() + 1));
+    }
+    let txn = crate::backend::db_watch::txn_activity();
+    let old_change = || {
+        let long_ago = crate::backend::db_watch::now_ms().saturating_sub(60_000);
+        assert!(state.db_changes.on_event(long_ago, &txn));
+    };
+    let by_button = |name: &'static str| {
+        let dialog = state
+            .review_dialog
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .upgrade()
+            .unwrap();
+        let mut stack = vec![dialog.upcast::<gtk::Widget>()];
+        while let Some(widget) = stack.pop() {
+            if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+                if button.label().as_deref() == Some(name) {
+                    button.emit_clicked();
+                    return;
+                }
+            }
+            let mut child = widget.first_child();
+            while let Some(c) = child {
+                child = c.next_sibling();
+                stack.push(c);
+            }
+        }
+        panic!("no {name} button");
+    };
+    let dialog = || {
+        state
+            .review_dialog
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .upgrade()
+            .unwrap()
+    };
+    for name in ["close", "destroy", "Keep editing"] {
+        let before = loads.get();
+        old_change();
+        show_pending_changes(state);
+        assert!(state.review_open.get(), "{name}: dialog opens");
+        // The kept change must not reload under the open dialog.
+        check_external_db_change(state);
+        pump();
+        assert_eq!(loads.get(), before, "{name}: no reload while reviewing");
+        match name {
+            "close" => dialog().close(),
+            "destroy" => dialog().destroy(),
+            _ => by_button(name),
+        }
+        pump();
+        assert!(!state.review_open.get(), "{name}: deferral released");
+        assert_eq!(loads.get(), before + 1, "{name}: deferred reload runs");
+    }
+    // No dialog over a reload in flight.
+    store.load_async();
+    assert!(store.is_loading());
+    show_pending_changes(state);
+    assert!(!state.review_open.get());
+    pump();
 }
 
 /// Runs inside the existing single-thread GTK smoke test with an unprivileged

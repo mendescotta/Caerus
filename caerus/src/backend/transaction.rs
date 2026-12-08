@@ -163,6 +163,13 @@ impl Transaction {
             on_finished(true);
             return;
         }
+        // Every helper batch is a Caerus-run transaction: the package
+        // database watcher must not mistake its writes for outside changes.
+        let txn = crate::backend::db_watch::TxnGuard::begin();
+        let on_finished = move |ok: bool| {
+            drop(txn);
+            on_finished(ok);
+        };
         self.inner.batches.borrow_mut().push_back(Batch {
             commands: commands.into(),
             on_finished: Some(Box::new(on_finished)),

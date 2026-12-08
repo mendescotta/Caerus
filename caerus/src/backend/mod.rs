@@ -1,4 +1,5 @@
 pub mod custom_filters;
+pub mod db_watch;
 pub mod history;
 pub mod package;
 pub mod pending_configs;
