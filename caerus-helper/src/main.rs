@@ -6,6 +6,7 @@ mod flatpak_args;
 mod proc_ids;
 #[path = "../../shared/progress.rs"]
 mod progress;
+mod restarts;
 mod reviewed;
 
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -316,7 +317,38 @@ fn same_plan(expected: &str, actual_output: &str) -> bool {
     plan_entries(actual_output).is_some_and(|actual| expected == actual)
 }
 
+/// Library/kernel snapshot taken before the running install/remove command.
+static RESTART_SNAPSHOT: std::sync::Mutex<Option<restarts::Snapshot>> = std::sync::Mutex::new(None);
+
+fn take_restart_snapshot(verb: &str) {
+    let snapshot = restarts::is_tracked_verb(verb).then(|| {
+        restarts::take_snapshot(&restarts::Environment::system(), restarts::Limits::DEFAULT)
+    });
+    *RESTART_SNAPSHOT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+}
+
+/// Report-only: names what needs a restart. Never restarts anything.
+fn report_restarts_if_pending(success: bool) {
+    let snapshot = RESTART_SNAPSHOT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let (true, Some(snapshot)) = (success, snapshot) {
+        let report = restarts::compare(
+            &restarts::Environment::system(),
+            snapshot,
+            restarts::Limits::DEFAULT,
+        );
+        for restart in report.events() {
+            reply(&progress::Event::Restart(restart).encode());
+        }
+    }
+}
+
 fn respond_ok_or(success: bool, err_msg: &str) {
+    report_restarts_if_pending(success);
     reply(&progress::Event::Finished(success).encode());
     if success {
         println!("OK");
@@ -925,6 +957,7 @@ fn main() {
         .encode();
         debug_assert!(progress::Event::parse(&event).is_some());
         reply(&event);
+        take_restart_snapshot(verb);
         if let Some(expected) = expected {
             respond_result(reviewed::run(
                 backend(),
@@ -932,9 +965,12 @@ fn main() {
                 &split_pkgnames(rest),
                 expected,
             ));
+            report_restarts_if_pending(false);
             continue;
         }
         handle_line(line);
+        // A command that never reached respond_ok_or leaves nothing pending.
+        report_restarts_if_pending(false);
     }
 }
 

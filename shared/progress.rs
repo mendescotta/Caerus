@@ -1,6 +1,11 @@
 //! Versioned, tab-delimited helper events. Raw tool output always stays LOG data.
 //! Package observations describe a stage; only explicit success text or a
 //! successful command establishes completion.
+//!
+//! Compatibility: the leading `EVENT 1` names the framing, not the kind list.
+//! New kinds may be added under version 1 as long as a reader that does not
+//! know one just ignores it (`parse` returns `None` for unknown kinds). A
+//! change to existing fields needs a new version number.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -15,6 +20,50 @@ pub enum Event {
         stage: String,
     },
     Finished(bool),
+    /// Report-only: something needs a restart after the transaction.
+    Restart(Restart),
+}
+
+/// One thing that needs a restart. Never acted on automatically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Restart {
+    /// A supervised service; `manager` is `runit` (its `sv restart` applies) or
+    /// `runit-inactive` (found in a service directory runsvdir does not use).
+    Service {
+        manager: String,
+        name: String,
+        /// Absolute directory it was found in (`sv` takes `<dir>/<name>`).
+        dir: String,
+    },
+    /// A process outside any known service (`comm`, pid).
+    Program { name: String, pid: u32 },
+    /// This many processes of the graphical session (uid >= 1000).
+    Session(u32),
+    /// The running kernel was replaced.
+    Reboot,
+    /// The check ran out of time or memory; the list may be incomplete.
+    Incomplete,
+}
+
+/// Service names and init-system names reach the GUI as selectable shell
+/// command text, so only plain characters pass.
+pub fn valid_service_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with(['-', '.'])
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | '+' | '-'))
+}
+
+/// The absolute service directory sent with a service event: no control
+/// characters (so no tab or newline), no `..`, bounded. Anything else is
+/// quoted by the GUI before it is shown as a command.
+pub fn valid_service_dir(dir: &str) -> bool {
+    dir.starts_with('/')
+        && dir.len() <= 1024
+        && !dir.chars().any(char::is_control)
+        && !dir.split('/').any(|part| part == "..")
 }
 
 impl Event {
@@ -33,6 +82,26 @@ impl Event {
                 stage.clone(),
             ],
             Self::Finished(ok) => vec!["finished".into(), if *ok { "ok" } else { "error" }.into()],
+            Self::Restart(Restart::Service { manager, name, dir }) => vec![
+                "restart".into(),
+                "service".into(),
+                manager.clone(),
+                name.clone(),
+                dir.clone(),
+            ],
+            Self::Restart(Restart::Program { name, pid }) => {
+                vec![
+                    "restart".into(),
+                    "program".into(),
+                    name.clone(),
+                    pid.to_string(),
+                ]
+            }
+            Self::Restart(Restart::Session(n)) => {
+                vec!["restart".into(), "session".into(), n.to_string()]
+            }
+            Self::Restart(Restart::Reboot) => vec!["restart".into(), "reboot".into()],
+            Self::Restart(Restart::Incomplete) => vec!["restart".into(), "incomplete".into()],
         };
         format!(
             "EVENT 1\t{}",
@@ -62,6 +131,26 @@ impl Event {
             },
             ["finished", "ok"] => Self::Finished(true),
             ["finished", "error"] => Self::Finished(false),
+            ["restart", "service", manager, name, dir]
+                if valid_service_name(manager)
+                    && valid_service_name(name)
+                    && valid_service_dir(dir) =>
+            {
+                Self::Restart(Restart::Service {
+                    manager: (*manager).into(),
+                    name: (*name).into(),
+                    dir: (*dir).into(),
+                })
+            }
+            ["restart", "program", name, pid] if !name.trim().is_empty() => {
+                Self::Restart(Restart::Program {
+                    name: (*name).into(),
+                    pid: pid.parse().ok()?,
+                })
+            }
+            ["restart", "session", n] => Self::Restart(Restart::Session(n.parse().ok()?)),
+            ["restart", "reboot"] => Self::Restart(Restart::Reboot),
+            ["restart", "incomplete"] => Self::Restart(Restart::Incomplete),
             _ => return None,
         })
     }
@@ -150,12 +239,57 @@ mod tests {
                 stage: "Installing".into(),
             },
             Event::Finished(false),
+            Event::Restart(Restart::Service {
+                manager: "runit".into(),
+                name: "dbus".into(),
+                dir: "/run/runit/runsvdir/current".into(),
+            }),
+            Event::Restart(Restart::Program {
+                name: "my prog".into(),
+                pid: 42,
+            }),
+            Event::Restart(Restart::Session(3)),
+            Event::Restart(Restart::Reboot),
+            Event::Restart(Restart::Incomplete),
         ] {
             assert_eq!(Event::parse(&event.encode()), Some(event));
         }
         assert!(Event::parse("LOG EVENT 1\tfinished\tok").is_none());
         assert!(Event::parse("EVENT 1\tfinished\tperhaps").is_none());
         assert!(Event::parse("EVENT 1\tpackage\tfoo\t1\tbad\nvalue").is_none());
+    }
+    #[test]
+    fn restart_events_reject_unsafe_or_malformed_fields() {
+        for line in [
+            "EVENT 1\trestart\tservice\trunit\tbad name\t/var/service",
+            "EVENT 1\trestart\tservice\trunit\t$(reboot)\t/var/service",
+            "EVENT 1\trestart\tservice\trunit\t-x\t/var/service",
+            "EVENT 1\trestart\tservice\trunit\t\t/var/service",
+            "EVENT 1\trestart\tservice\trunit\ta\tb\t/var/service",
+            "EVENT 1\trestart\tservice\trunit\ta",
+            "EVENT 1\trestart\tservice\trunit\ta\trelative/dir",
+            "EVENT 1\trestart\tservice\trunit\ta\t/var/../etc",
+            "EVENT 1\trestart\tservice\trunit\ta\t",
+            "EVENT 1\trestart\tprogram\t\t5",
+            "EVENT 1\trestart\tprogram\tfoo\tx",
+            "EVENT 1\trestart\tsession\t-1",
+            "EVENT 1\trestart\tsession",
+            "EVENT 1\trestart\treboot\tnow",
+            "EVENT 1\trestart\tother",
+        ] {
+            assert!(Event::parse(line).is_none(), "{line:?}");
+        }
+        // Control characters cannot survive encoding, so a name can never add a field.
+        let line = Event::Restart(Restart::Program {
+            name: "a\tb\nEVENT 1".into(),
+            pid: 1,
+        })
+        .encode();
+        assert_eq!(line.matches('\t').count(), 4);
+        assert!(!line.contains('\n'));
+        // Tool output stays LOG data.
+        assert!(Event::parse("LOG EVENT 1\trestart\treboot").is_none());
+        assert!(observe("EVENT 1\trestart\treboot").is_none());
     }
     #[test]
     fn observations_do_not_claim_premature_completion() {
