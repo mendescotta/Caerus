@@ -152,7 +152,15 @@ fn base_state_of(base: &Path) -> (BaseState, Option<Identity>) {
 
 /// Searches `<root>/etc` for pending files (`root` is `/` outside tests).
 /// Symbolic links are neither followed nor reported, unreadable directories
-/// are skipped, and the search is bounded in depth and size.
+/// below `etc` are skipped, and the search is bounded in depth and size. An
+/// `etc` that cannot be listed is an error, not an empty result.
+pub fn try_scan(root: &Path, flavor: Flavor) -> Result<Vec<PendingConfig>, String> {
+    let etc = root.join("etc");
+    fs::read_dir(&etc).map_err(|e| format!("Cannot read {}: {e}", etc.display()))?;
+    Ok(scan(root, flavor))
+}
+
+/// [`try_scan`] without the root check: an unreadable `etc` yields nothing.
 pub fn scan(root: &Path, flavor: Flavor) -> Vec<PendingConfig> {
     let mut found = Vec::new();
     let mut budget = MAX_ENTRIES;
@@ -169,8 +177,8 @@ pub fn scan(root: &Path, flavor: Flavor) -> Vec<PendingConfig> {
     found
 }
 
-pub fn scan_system() -> Vec<PendingConfig> {
-    scan(Path::new("/"), FLAVOR)
+pub fn scan_system() -> Result<Vec<PendingConfig>, String> {
+    try_scan(Path::new("/"), FLAVOR)
 }
 
 fn walk(
@@ -592,6 +600,23 @@ mod tests {
     }
 
     #[test]
+    fn an_etc_that_cannot_be_listed_is_an_error_not_an_empty_result() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = Fixture::new();
+        let _ = fs::remove_dir_all(fx.0.join("etc"));
+        let err = try_scan(&fx.0, Flavor::Xbps).unwrap_err();
+        assert!(err.contains("Cannot read"), "{err}");
+        fx.write("etc/hosts", b"a\n");
+        assert_eq!(try_scan(&fx.0, Flavor::Xbps).unwrap().len(), 0);
+        // Listing denied (not meaningful for root, which ignores modes).
+        fs::set_permissions(fx.0.join("etc"), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(fx.0.join("etc")).is_err() {
+            assert!(try_scan(&fx.0, Flavor::Xbps).is_err());
+        }
+        fs::set_permissions(fx.0.join("etc"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
     fn xbps_scan_reports_pending_files_with_and_without_a_base() {
         let fx = Fixture::new();
         fx.write("etc/hosts", b"a\n");
@@ -902,6 +927,7 @@ mod tests {
                 ino: 1,
                 size: 0,
                 mtime_ns: 0,
+                ctime_ns: 0,
             },
             new_path: "/etc/hosts.new-1_1".into(),
             new_info: FileInfo {

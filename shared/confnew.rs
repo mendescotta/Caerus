@@ -87,8 +87,10 @@ pub fn validate_pending_path(path: &str, flavor: Flavor) -> Result<String, &'sta
     Ok(format!("{dir}/{}", pending.base))
 }
 
-/// What a reviewer saw of a file: device, inode, size and modification time
-/// (ns). The GUI sends it with every accept/discard so the helper can refuse
+/// What a reviewer saw of a file: device, inode, size, modification time and
+/// status-change time (ns). The change time cannot be set by an editor that
+/// preserves the modification time, so an in-place rewrite is still noticed.
+/// The GUI sends it with every accept/discard so the helper can refuse
 /// to act on a file that was replaced after it was reviewed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity {
@@ -96,6 +98,7 @@ pub struct Identity {
     pub ino: u64,
     pub size: u64,
     pub mtime_ns: i128,
+    pub ctime_ns: i128,
 }
 
 impl Identity {
@@ -106,16 +109,20 @@ impl Identity {
             ino: meta.ino(),
             size: meta.size(),
             mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+            ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
         }
     }
 
-    /// `dev:ino:size:mtime_ns`, decimal.
+    /// `dev:ino:size:mtime_ns:ctime_ns`, decimal.
     pub fn encode(&self) -> String {
-        format!("{}:{}:{}:{}", self.dev, self.ino, self.size, self.mtime_ns)
+        format!(
+            "{}:{}:{}:{}:{}",
+            self.dev, self.ino, self.size, self.mtime_ns, self.ctime_ns
+        )
     }
 
-    /// Strict inverse of `encode`: exactly four decimal fields, no signs
-    /// except a leading `-` on the time, no spaces.
+    /// Strict inverse of `encode`: exactly five decimal fields, no signs
+    /// except a leading `-` on the times, no spaces.
     pub fn parse(token: &str) -> Option<Self> {
         fn unsigned(field: &str) -> Option<u64> {
             if field.is_empty() || field.len() > 20 || !field.bytes().all(|b| b.is_ascii_digit()) {
@@ -123,8 +130,21 @@ impl Identity {
             }
             field.parse().ok()
         }
+        fn time(field: &str) -> Option<i128> {
+            let (negative, digits) = match field.strip_prefix('-') {
+                Some(digits) => (true, digits),
+                None => (false, field),
+            };
+            if digits.is_empty() || digits.len() > 30 || !digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let magnitude: i128 = digits.parse().ok()?;
+            Some(if negative { -magnitude } else { magnitude })
+        }
         let mut fields = token.split(':');
-        let (dev, ino, size, time) = (
+        let (dev, ino, size, mtime, ctime) = (
+            fields.next()?,
             fields.next()?,
             fields.next()?,
             fields.next()?,
@@ -133,20 +153,25 @@ impl Identity {
         if fields.next().is_some() {
             return None;
         }
-        let (negative, digits) = match time.strip_prefix('-') {
-            Some(digits) => (true, digits),
-            None => (false, time),
-        };
-        if digits.is_empty() || digits.len() > 30 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let magnitude: i128 = digits.parse().ok()?;
         Some(Self {
             dev: unsigned(dev)?,
             ino: unsigned(ino)?,
             size: unsigned(size)?,
-            mtime_ns: if negative { -magnitude } else { magnitude },
+            mtime_ns: time(mtime)?,
+            ctime_ns: time(ctime)?,
         })
+    }
+
+    /// Everything but the change time: what must hold after the helper's own
+    /// backup hard link bumped the base's ctime.
+    pub fn same_except_ctime(&self, other: &Self) -> bool {
+        Self {
+            ctime_ns: 0,
+            ..*self
+        } == Self {
+            ctime_ns: 0,
+            ..*other
+        }
     }
 }
 
@@ -282,6 +307,7 @@ mod tests {
             ino: 99,
             size: 12,
             mtime_ns: 1_700_000_000_123_456_789,
+            ctime_ns: 1_700_000_001_000_000_001,
         };
         assert_eq!(Identity::parse(&id.encode()), Some(id));
         let negative = Identity { mtime_ns: -5, ..id };
@@ -289,17 +315,18 @@ mod tests {
         for bad in [
             "",
             "1:2:3",
-            "1:2:3:4:5",
-            "1:2:3:",
-            "a:2:3:4",
-            "-1:2:3:4",
-            "+1:2:3:4",
-            "1:2:3:--4",
-            "1:2:3:4 ",
-            " 1:2:3:4",
-            "1::3:4",
-            "1:2:3:1e5",
-            "99999999999999999999999:2:3:4",
+            "1:2:3:4",
+            "1:2:3:4:5:6",
+            "1:2:3:4:",
+            "a:2:3:4:5",
+            "-1:2:3:4:5",
+            "+1:2:3:4:5",
+            "1:2:3:--4:5",
+            "1:2:3:4:5 ",
+            " 1:2:3:4:5",
+            "1::3:4:5",
+            "1:2:3:1e5:5",
+            "99999999999999999999999:2:3:4:5",
         ] {
             assert_eq!(Identity::parse(bad), None, "{bad:?}");
         }
@@ -312,6 +339,7 @@ mod tests {
             ino: 2,
             size: 3,
             mtime_ns: 4,
+            ctime_ns: 5,
         };
         let line = accept_command("/etc/a.new-1_1", &id, Some(&id));
         let rest = line.strip_prefix("CONFNEW_ACCEPT ").unwrap();
@@ -332,12 +360,12 @@ mod tests {
         for bad in [
             "",
             "/etc/a.new-1_1",
-            "/etc/a.new-1_1 1:2:3:4",
-            "/etc/a.new-1_1 1:2:3:4 x",
-            "/etc/a.new-1_1  1:2:3:4 -",
-            "/etc/a.new-1_1 1:2:3:4 - ",
-            "/etc/a.new-1_1 1:2:3:4 - extra",
-            "/etc/a.new-1_1\t 1:2:3:4 -",
+            "/etc/a.new-1_1 1:2:3:4:5",
+            "/etc/a.new-1_1 1:2:3:4:5 x",
+            "/etc/a.new-1_1  1:2:3:4:5 -",
+            "/etc/a.new-1_1 1:2:3:4:5 - ",
+            "/etc/a.new-1_1 1:2:3:4:5 - extra",
+            "/etc/a.new-1_1\t 1:2:3:4:5 -",
         ] {
             // A tab inside the path survives parsing so the validator refuses it.
             if bad.contains('\t') {

@@ -13,7 +13,8 @@ set -eu
 cd "$(dirname "$0")/.."
 flags=${CARGO_FLAGS:---offline}
 
-quick= gtk=
+quick=''
+gtk=''
 for opt in "$@"; do
     case $opt in
         --quick) quick=1 ;;
@@ -38,16 +39,26 @@ for args in "$@"; do
     cargo clippy $flags $args --all-targets -- -D warnings
     echo "== test $args"
     # shellcheck disable=SC2086
-    cargo test $flags $args 2>&1 | grep -E '^test result|FAILED|panicked|^error' || true
+    log=$(mktemp)
     # shellcheck disable=SC2086
-    cargo test $flags $args >/dev/null 2>&1 || { echo "tests failed for: $args" >&2; exit 1; }
+    if ! cargo test $flags $args >"$log" 2>&1; then
+        cat "$log" >&2
+        rm -f "$log"
+        echo "tests failed for: $args" >&2
+        exit 1
+    fi
+    grep -E '^test result|FAILED|panicked' "$log" || true
+    rm -f "$log"
 done
 if [ -n "$gtk" ]; then
     echo "== ignored GTK/fixture tests (throwaway HOME)"
     fake=$(mktemp -d)
     trap 'rm -rf "$fake"' EXIT
+    # Keep the real toolchain while HOME points at the throwaway directory.
+    rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
+    cargo_home=${CARGO_HOME:-$HOME/.cargo}
     # shellcheck disable=SC2086
-    RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup} CARGO_HOME=${CARGO_HOME:-$HOME/.cargo} \
+    RUSTUP_HOME=$rustup_home CARGO_HOME=$cargo_home \
         HOME=$fake XDG_CONFIG_HOME=$fake/config XDG_DATA_HOME=$fake/data \
         XDG_CACHE_HOME=$fake/cache GSK_RENDERER=cairo \
         cargo test $flags -p caerus -- --ignored --test-threads=1 >"$fake/log" 2>&1 \
