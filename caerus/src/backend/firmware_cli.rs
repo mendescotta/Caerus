@@ -332,22 +332,45 @@ mod tests {
 
     #[test]
     fn a_stray_descendant_is_ended_and_nothing_follows_done() {
-        // The child exits at once; a background process holds the pipes and
-        // would print after the drain limit. It is terminated with the
-        // group, so the readers end (channel disconnects) with no line
-        // after Done.
-        let (_dir, tool) = script("stray", "echo early\n( sleep 4; echo late ) &\nexit 0");
+        // The child exits at once; a background `sleep` holds the pipes far
+        // longer than the test waits, so only terminating the group lets
+        // the readers end (channel disconnects) and the process vanish.
+        let dir = PrivateDir::new("fwcli-stray-pid");
+        let pidfile = dir.path().join("pid");
+        let (_dir, tool) = script(
+            "stray",
+            &format!(
+                "echo early\nsleep 30 &\necho $! > '{}'\nexit 0",
+                pidfile.display()
+            ),
+        );
         let rx = start(&tool, &[], None);
         let (lines, result) = collect(&rx);
         assert!(lines.contains(&"early".to_string()));
         assert!(result.is_ok());
-        match rx.recv_timeout(Duration::from_secs(3)) {
+        match rx.recv_timeout(Duration::from_secs(5)) {
             Err(mpsc::RecvTimeoutError::Disconnected) => {}
             other => panic!(
                 "readers still alive or delivered after Done: {:?}",
                 other.is_ok()
             ),
         }
+        let pid = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .to_string();
+        let alive = || {
+            std::process::Command::new("kill")
+                .args(["-0", &pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive(), "stray descendant {pid} survived the group kill");
     }
 
     #[test]

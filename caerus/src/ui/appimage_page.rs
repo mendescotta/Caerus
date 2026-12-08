@@ -785,12 +785,18 @@ fn launch_options_dialog(parent: Option<&gtk::Window>, state: &Rc<State>, app: &
     btn_box.append(&save);
     outer.append(&btn_box);
 
-    let dlg_for_cancel = dlg.clone();
-    cancel_btn.connect_clicked(move |_| dlg_for_cancel.close());
+    // Weak: the window owns these buttons, so a strong capture would keep
+    // the closed editor's widget tree alive.
+    let dlg_for_cancel = dlg.downgrade();
+    cancel_btn.connect_clicked(move |_| {
+        if let Some(dlg) = dlg_for_cancel.upgrade() {
+            dlg.close();
+        }
+    });
 
     let state = Rc::downgrade(state);
     let app = app.clone();
-    let dlg_for_save = dlg.clone();
+    let dlg_for_save = dlg.downgrade();
     save.connect_clicked(move |button| {
         let Some(state) = state.upgrade() else { return };
         let options = match typed_options(&args, &rows).validated() {
@@ -807,7 +813,7 @@ fn launch_options_dialog(parent: Option<&gtk::Window>, state: &Rc<State>, app: &
         let app = app.clone();
         let button = button.clone();
         let error = error.clone();
-        let dlg = dlg_for_save.clone();
+        let dlg = dlg_for_save.upgrade();
         let state = Rc::downgrade(&state);
         run_async(
             move || set_launch_options(&app, &options),
@@ -820,7 +826,9 @@ fn launch_options_dialog(parent: Option<&gtk::Window>, state: &Rc<State>, app: &
                             state.checks.borrow_mut().forget(&id);
                             state.reload();
                         }
-                        dlg.close();
+                        if let Some(dlg) = &dlg {
+                            dlg.close();
+                        }
                     }
                     Err(message) => {
                         error.set_text(&message);

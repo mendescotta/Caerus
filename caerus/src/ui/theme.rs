@@ -250,6 +250,10 @@ mod imp {
         /// Identifies the latest user-CSS scan; a result for an older scan,
         /// or one finishing after the sources were stopped, is dropped.
         css_scan_seq: u32,
+        /// True from the start of a scan until its result lands: files it
+        /// has not listed yet (a fresh `@import`) are not in `css_files`, so
+        /// every change in the directory counts meanwhile.
+        css_scan_pending: bool,
         /// Bumped by every portal `accent-color` notification; a `Read`
         /// reply older than the latest notification is dropped.
         portal_accent_seq: u32,
@@ -283,6 +287,7 @@ mod imp {
             css_files: Vec::new(),
             accent_sources: false,
             css_scan_seq: 0,
+            css_scan_pending: false,
             portal_accent_seq: 0,
         }) };
         /// Bumped on every user-CSS change; a debounce timer acts only if no
@@ -738,13 +743,18 @@ mod imp {
             st.css_files = scan.files;
             return;
         }
+        st.css_scan_pending = true;
         crate::ui::dialog_util::run_async(
             || accent::scan_user_css(&user_gtk_dir()),
             move |result| {
-                let Ok(scan) = result else { return };
                 let applied = STATE.with(|s| {
                     let mut st = s.borrow_mut();
-                    if !st.accent_sources || st.css_scan_seq != seq {
+                    if st.css_scan_seq != seq {
+                        return false;
+                    }
+                    st.css_scan_pending = false;
+                    let Ok(scan) = result else { return false };
+                    if !st.accent_sources {
                         return false;
                     }
                     st.css_accent = scan.accent;
@@ -778,6 +788,9 @@ mod imp {
     fn stop_accent_sources(st: &mut State) {
         st.accent_sources = false;
         st.css_scan_seq = st.css_scan_seq.wrapping_add(1);
+        st.css_scan_pending = false;
+        // Reads still in flight belong to the session that just ended.
+        st.portal_accent_seq = st.portal_accent_seq.wrapping_add(1);
         st.accent_monitor = None;
         st.css_accent = None;
         st.css_files.clear();
@@ -844,10 +857,13 @@ mod imp {
                         .and_then(|n| n.to_str().map(str::to_owned))
                 };
                 let relevant = STATE.with(|s| match s.try_borrow() {
-                    Ok(st) => [name(Some(file)), name(other)]
-                        .iter()
-                        .flatten()
-                        .any(|n| accent::change_is_relevant(n, &st.css_files, GTK_DIR_NAME)),
+                    Ok(st) => {
+                        st.css_scan_pending
+                            || [name(Some(file)), name(other)]
+                                .iter()
+                                .flatten()
+                                .any(|n| accent::change_is_relevant(n, &st.css_files, GTK_DIR_NAME))
+                    }
                     Err(_) => true,
                 });
                 if relevant {

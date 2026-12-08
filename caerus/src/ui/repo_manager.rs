@@ -658,6 +658,9 @@ struct ApkAddForm {
     /// Bumped by every pick and every reset, so a read that finishes after
     /// either is discarded.
     read_seq: Rc<std::cell::Cell<u32>>,
+    /// True while a picked key is still being read; Add waits for it so the
+    /// repository is never added without the key the user just chose.
+    reading: Rc<std::cell::Cell<bool>>,
 }
 
 #[cfg(feature = "apk")]
@@ -691,6 +694,7 @@ impl ApkAddForm {
             clear,
             row,
             read_seq: Rc::default(),
+            reading: Rc::default(),
         };
         {
             let form = form.clone();
@@ -722,7 +726,9 @@ impl ApkAddForm {
                     let seq = form.read_seq.get().wrapping_add(1);
                     form.read_seq.set(seq);
                     form.picked.borrow_mut().take();
-                    form.clear.set_sensitive(false);
+                    form.reading.set(true);
+                    // Clearing stays possible: it abandons the pending read.
+                    form.clear.set_sensitive(true);
                     form.status.set_text("Reading key\u{2026}");
                     form.status.remove_css_class("error");
                     form.status.add_css_class("dim-label");
@@ -733,6 +739,7 @@ impl ApkAddForm {
                             if form.read_seq.get() != seq {
                                 return;
                             }
+                            form.reading.set(false);
                             match result {
                                 Ok(Ok(key)) => form.show_key(key),
                                 Ok(Err(e)) | Err(e) => form.show_key_error(&e),
@@ -765,6 +772,7 @@ impl ApkAddForm {
     /// Forgets the key: the stored selection, the label and the button together.
     fn reset_key(&self) {
         self.read_seq.set(self.read_seq.get().wrapping_add(1));
+        self.reading.set(false);
         self.picked.borrow_mut().take();
         self.status.set_text("None");
         self.status.remove_css_class("error");
@@ -796,6 +804,14 @@ fn apk_add(inner: &Rc<Inner>, entry: &gtk::Entry, form: &ApkAddForm) {
         gtk::AlertDialog::builder()
             .message("Invalid repository URL")
             .detail(reason)
+            .build()
+            .show(Some(&inner.dlg));
+        return;
+    }
+    if form.reading.get() {
+        gtk::AlertDialog::builder()
+            .message("Signing key still loading")
+            .detail("Wait for the key to finish loading, or clear it, then add the repository.")
             .build()
             .show(Some(&inner.dlg));
         return;
