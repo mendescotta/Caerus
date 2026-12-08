@@ -94,11 +94,26 @@ pub struct Package {
     pub candidate_stale: bool,
 }
 
+/// One repository's copy of a package: where it is offered and at which version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoCopy {
+    pub repository: String,
+    pub version: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PackageExtraInfo {
     pub homepage: Option<String>,
     pub license: Option<String>,
     pub repository: Option<String>,
+    /// Repository the installed copy came from, when the backend records it
+    /// (XBPS pkgdb `repository`; APK does not keep this).
+    pub installed_from: Option<String>,
+    /// Whether the package is installed (the pkgdb/world entry exists).
+    pub installed: bool,
+    /// Every repository copy in configured order. Empty when the backend
+    /// cannot tell.
+    pub repo_copies: Vec<RepoCopy>,
     pub install_date: Option<String>,
     pub apk_world_root: Option<bool>,
     pub automatic_install: bool,
@@ -109,6 +124,33 @@ pub struct PackageExtraInfo {
     pub replaces: Vec<String>,
     pub shlib_requires: Vec<String>,
     pub shlib_provides: Vec<String>,
+}
+
+/// Source rows for the detail pane, as `(label, text)`: "Installed from" for
+/// an installed package (else "Repository"), then "Available from" with one
+/// `repo (version)` line per copy when there are several copies, or when the
+/// package is installed and at least one copy exists. `display` maps a
+/// repository URI to its display name.
+pub fn source_rows(
+    extra: &PackageExtraInfo,
+    display: impl Fn(&str) -> String,
+) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    let installed_from = extra.installed_from.as_deref().filter(|r| !r.is_empty());
+    if let Some(repo) = installed_from {
+        rows.push(("Installed from", display(repo)));
+    } else if let Some(repo) = extra.repository.as_deref().filter(|r| !r.is_empty()) {
+        rows.push(("Repository", display(repo)));
+    }
+    if extra.repo_copies.len() > 1 || (extra.installed && !extra.repo_copies.is_empty()) {
+        let lines: Vec<String> = extra
+            .repo_copies
+            .iter()
+            .map(|c| format!("{} ({})", display(&c.repository), c.version))
+            .collect();
+        rows.push(("Available from", lines.join("\n")));
+    }
+    rows
 }
 
 pub const fn pkg_state_icon(state: PkgState, mark: PkgMark) -> Option<&'static str> {
@@ -209,6 +251,66 @@ mod tests {
             version_available: available.map(str::to_owned),
             ..Package::default()
         }
+    }
+
+    fn copy(repo: &str, version: &str) -> RepoCopy {
+        RepoCopy {
+            repository: repo.into(),
+            version: version.into(),
+        }
+    }
+
+    fn rows(extra: &PackageExtraInfo) -> Vec<(&'static str, String)> {
+        source_rows(extra, |r| format!("<{r}>"))
+    }
+
+    #[test]
+    fn source_rows_single_copy_not_installed_is_just_repository() {
+        let extra = PackageExtraInfo {
+            repository: Some("a".into()),
+            repo_copies: vec![copy("a", "1_1")],
+            ..PackageExtraInfo::default()
+        };
+        assert_eq!(rows(&extra), [("Repository", "<a>".to_string())]);
+    }
+
+    #[test]
+    fn source_rows_lists_every_copy_when_there_are_several() {
+        let extra = PackageExtraInfo {
+            repository: Some("a".into()),
+            repo_copies: vec![copy("a", "1_1"), copy("b", "2_1")],
+            ..PackageExtraInfo::default()
+        };
+        assert_eq!(
+            rows(&extra),
+            [
+                ("Repository", "<a>".to_string()),
+                ("Available from", "<a> (1_1)\n<b> (2_1)".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn source_rows_installed_shows_origin_and_single_copy() {
+        let extra = PackageExtraInfo {
+            repository: Some("old".into()),
+            installed_from: Some("old".into()),
+            installed: true,
+            repo_copies: vec![copy("new", "3_1")],
+            ..PackageExtraInfo::default()
+        };
+        assert_eq!(
+            rows(&extra),
+            [
+                ("Installed from", "<old>".to_string()),
+                ("Available from", "<new> (3_1)".to_string())
+            ]
+        );
+        let none = PackageExtraInfo {
+            installed: true,
+            ..PackageExtraInfo::default()
+        };
+        assert!(rows(&none).is_empty());
     }
 
     #[test]

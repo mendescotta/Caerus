@@ -18,7 +18,8 @@ Discover groups applications available from your enabled repositories:
 - Filter by state, repository or custom exclude patterns
 - Install, upgrade, remove, purge, force remove, hold and repo-lock
 - Full system upgrade, orphan removal, cache cleanup, kernel purge
-- Repository and alternatives management
+- Repository and alternatives management; package details show where an installed
+  package came from (XBPS) and every repository copy with its version
 - Dependency-aware previews before anything is applied; mixed changes are
   reviewed and applied one step at a time
 - Per-package progress, copyable logs and detailed history

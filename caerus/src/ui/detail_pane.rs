@@ -1,5 +1,6 @@
 use crate::backend::package::{
-    pkg_format_size, pkg_state_icon, Package, PackageExtraInfo, PackageObject, PkgMark, PkgState,
+    pkg_format_size, pkg_state_icon, source_rows, Package, PackageExtraInfo, PackageObject,
+    PkgMark, PkgState,
 };
 use crate::backend::package_store::PackageStore;
 use crate::ui::deps_confirm;
@@ -189,6 +190,7 @@ fn build_kv_row(key: &str, value: KvValue) -> gtk::Box {
     let key_label = gtk::Label::new(Some(key));
     key_label.set_width_chars(12);
     key_label.set_xalign(0.0);
+    key_label.set_yalign(0.0);
     key_label.add_css_class("dim-label");
     row.append(&key_label);
     match value {
@@ -270,16 +272,17 @@ fn rebuild_size_install(inner: &Inner, extra: Option<&PackageExtraInfo>) {
 fn rebuild_source(inner: &Inner, extra: Option<&PackageExtraInfo>) {
     let mut rows = Vec::new();
 
-    if let Some(url) = extra
-        .and_then(|e| e.repository.as_deref())
-        .filter(|r| !r.is_empty())
-    {
+    if let Some(extra) = extra {
         let repo_names = crate::backend::repo_names::RepoNames::load();
-        let display = repo_names.get(url).map_or_else(
-            || crate::backend::repo_names::display_repo(url).to_string(),
-            str::to_string,
-        );
-        rows.push(("Repository", KvValue::Text(display)));
+        let display = |url: &str| {
+            repo_names.get(url).map_or_else(
+                || crate::backend::repo_names::display_repo(url).to_string(),
+                str::to_string,
+            )
+        };
+        for (label, text) in source_rows(extra, display) {
+            rows.push((label, KvValue::Text(text)));
+        }
     }
 
     if let Some(license) = extra

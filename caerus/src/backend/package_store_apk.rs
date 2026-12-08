@@ -1,4 +1,6 @@
-use crate::backend::package::{Package, PackageExtraInfo, PackageObject, PkgMark, PkgState};
+use crate::backend::package::{
+    Package, PackageExtraInfo, PackageObject, PkgMark, PkgState, RepoCopy,
+};
 use crate::backend::transaction_preview::{PreviewOp, TransactionError, TransactionPreview};
 use gio::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -747,6 +749,31 @@ fn repository_url(repositories: &[String]) -> Option<String> {
         .find(|repo| repo.as_str() != "lib/apk/db/installed")
         .cloned()
 }
+/// Repository copies of one `apk query` record. apk reports, per
+/// name+version record, every repository index that carries exactly that
+/// version; `extra` passes `--all-matches` so every version yields a record
+/// (without it apk returns only the best match). Assumes apk-tools v3 query
+/// semantics (not verifiable on the dev machine, which has no apk). apk does not
+/// record which repository an installed package came from (only the
+/// `lib/apk/db/installed` marker), so `installed_from` stays unset.
+fn repo_copies(version: &str, repositories: &[String]) -> Vec<RepoCopy> {
+    repositories
+        .iter()
+        .filter(|repo| repo.as_str() != "lib/apk/db/installed")
+        .map(|repo| RepoCopy {
+            repository: repo.clone(),
+            version: version.to_string(),
+        })
+        .collect()
+}
+/// Copies across every record `apk query --all-matches` returned for `name`
+/// (one record per distinct version), in the order apk reported them.
+fn repo_copies_all(name: &str, rows: &[ApkRecord]) -> Vec<RepoCopy> {
+    rows.iter()
+        .filter(|r| r.name == name)
+        .flat_map(|r| repo_copies(&r.version, &r.repositories))
+        .collect()
+}
 fn safe(n: &str) -> bool {
     !n.is_empty()
         && !n.starts_with('-')
@@ -1023,6 +1050,7 @@ fn extra(n: &str) -> Option<PackageExtraInfo> {
     let mut x = PackageExtraInfo::default();
     let query = run(&[
         "query",
+        "--all-matches",
         "--fields",
         "name,version,url,license,file-size,repositories",
         "--format",
@@ -1030,7 +1058,16 @@ fn extra(n: &str) -> Option<PackageExtraInfo> {
         n,
     ])
     .ok()?;
-    let record = records(&query).ok()?.into_iter().next()?;
+    let all = records(&query).ok()?;
+    x.repo_copies = repo_copies_all(n, &all);
+    // The detail fields describe the newest version when several match.
+    let record = all.into_iter().filter(|r| r.name == n).reduce(|best, r| {
+        if compare_versions(&r.version, &best.version) == std::cmp::Ordering::Greater {
+            r
+        } else {
+            best
+        }
+    })?;
     x.homepage = Some(record.url);
     x.license = Some(record.license);
     x.repository = record
@@ -1050,6 +1087,7 @@ fn extra(n: &str) -> Option<PackageExtraInfo> {
     .ok()
     .and_then(|json| records(&json).ok())
     .is_some_and(|rows| rows.iter().any(|row| row.name == n));
+    x.installed = installed;
     if installed {
         if let Ok(world) = std::fs::read_to_string("/etc/apk/world") {
             x.apk_world_root = Some(world_names(&world).contains(n));
@@ -1430,6 +1468,34 @@ mod tests {
             repository_url(&r[0].repositories).as_deref(),
             Some("https://repo.example")
         );
+    }
+    #[test]
+    fn repo_copies_skip_the_installed_db_marker() {
+        let r = records(r#"[{"name":"foo","version":"2-r0","repositories":["lib/apk/db/installed","https://a.example/main","https://b.example/main"]}]"#).unwrap();
+        let copies = repo_copies(&r[0].version, &r[0].repositories);
+        assert_eq!(
+            copies,
+            vec![
+                RepoCopy {
+                    repository: "https://a.example/main".into(),
+                    version: "2-r0".into()
+                },
+                RepoCopy {
+                    repository: "https://b.example/main".into(),
+                    version: "2-r0".into()
+                }
+            ]
+        );
+        assert!(repo_copies("1", &["lib/apk/db/installed".into()]).is_empty());
+    }
+    #[test]
+    fn repo_copies_all_collects_distinct_versions_across_records() {
+        let r = records(r#"[{"name":"foo","version":"1-r0","repositories":["https://a.example/main"]},{"name":"foo","version":"2-r0","repositories":["https://b.example/main"]},{"name":"foobar","version":"9-r0","repositories":["https://c.example"]}]"#).unwrap();
+        let copies = repo_copies_all("foo", &r);
+        assert_eq!(copies.len(), 2);
+        assert_eq!(copies[0].version, "1-r0");
+        assert_eq!(copies[1].repository, "https://b.example/main");
+        assert_eq!(copies[1].version, "2-r0");
     }
     #[test]
     fn package_name_allowlist_rejects_switches() {
