@@ -33,8 +33,8 @@ struct Inner {
 fn refresh_filters(inner: &Rc<Inner>) {
     let previously_selected = inner.selected.borrow().clone();
 
-    while let Some(child) = inner.filter_lb.first_child() {
-        inner.filter_lb.remove(&child);
+    while let Some(row) = inner.filter_lb.row_at_index(0) {
+        inner.filter_lb.remove(&row);
     }
 
     let names: Vec<String> = inner

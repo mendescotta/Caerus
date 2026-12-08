@@ -12,7 +12,7 @@ use crate::ui::updates_page::UpgradeRequest;
 use gio::prelude::*;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 struct WindowState {
@@ -2340,6 +2340,7 @@ fn on_full_upgrade_clicked(state: &Rc<WindowState>) {
         "Syncing Repositories",
         String::new(),
         move |success| {
+            state_after_sync.workflows.sync_finished(success);
             if !success {
                 set_action_busy(&state_after_sync, false);
                 show_toast(
@@ -2368,13 +2369,18 @@ fn on_full_upgrade_clicked(state: &Rc<WindowState>) {
 
 /// A subset from the Updates page. Selection maps onto package marks, so the
 /// pending-changes review and the dependency-aware preview apply unchanged:
-/// the upgrade marks become exactly the chosen packages (other marks stay).
+/// replace the upgrade selection while preserving other queued actions.
 fn on_upgrade_selected(state: &Rc<WindowState>, names: &[String]) {
     if actions_blocked(state) || names.is_empty() || !state.store.allows_mark(PkgMark::Upgrade) {
         return;
     }
-    let chosen: std::collections::HashSet<String> = names.iter().cloned().collect();
-    let stale: std::collections::HashSet<String> = state
+    let chosen = selected_upgrade_names(names, &state.store.state_and_mark_snapshot());
+    // Nothing left to upgrade (e.g. every selected package is queued for
+    // another action): keep the existing Upgrade marks rather than drop them.
+    if chosen.is_empty() {
+        return;
+    }
+    let stale: HashSet<String> = state
         .store
         .marked_names(PkgMark::Upgrade)
         .into_iter()
@@ -2385,6 +2391,21 @@ fn on_upgrade_selected(state: &Rc<WindowState>, names: &[String]) {
     state.detail_pane.refresh_actions();
     update_status_bar(state);
     show_pending_changes(state);
+}
+
+fn selected_upgrade_names(
+    names: &[String],
+    snapshot: &HashMap<String, (PkgState, PkgMark)>,
+) -> HashSet<String> {
+    names
+        .iter()
+        .filter(|name| {
+            snapshot.get(*name).is_some_and(|(state, mark)| {
+                *state == PkgState::Upgradable && matches!(mark, PkgMark::None | PkgMark::Upgrade)
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 fn preview_full_upgrade(state: &Rc<WindowState>) {
@@ -3911,6 +3932,32 @@ pub fn smoke_test_compact_layout() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_upgrades_preserve_other_marks_and_ignore_old_rows() {
+        let snapshot = HashMap::from([
+            ("new".into(), (PkgState::Upgradable, PkgMark::None)),
+            ("already".into(), (PkgState::Upgradable, PkgMark::Upgrade)),
+            ("remove".into(), (PkgState::Upgradable, PkgMark::Remove)),
+            ("purge".into(), (PkgState::Upgradable, PkgMark::Purge)),
+            ("install".into(), (PkgState::Upgradable, PkgMark::Install)),
+            ("installed".into(), (PkgState::Installed, PkgMark::None)),
+        ]);
+        let names = [
+            "new",
+            "already",
+            "remove",
+            "purge",
+            "install",
+            "installed",
+            "gone",
+        ]
+        .map(str::to_string);
+        assert_eq!(
+            selected_upgrade_names(&names, &snapshot),
+            HashSet::from(["new".into(), "already".into()])
+        );
+    }
 
     fn three_step_flow() -> ApplyFlow {
         ApplyFlow {

@@ -49,6 +49,31 @@ struct FileIdentity {
     changed: (i64, i64),
 }
 
+impl AppImageApp {
+    pub(crate) fn has_binary(&self) -> bool {
+        self.identity.binary.is_some()
+    }
+
+    pub(crate) fn launch_entry(&self) -> Result<String, String> {
+        let (contents, metadata) = read_launcher(&self.desktop_path)
+            .ok_or_else(|| format!("{}'s launcher could not be read", self.name))?;
+        if self.identity.desktop.as_ref() != Some(&FileIdentity::new(&metadata)) {
+            return Err(format!("{}'s launcher changed on disk", self.name));
+        }
+        Ok(contents)
+    }
+}
+
+#[cfg(test)]
+impl InstallIdentity {
+    pub(crate) fn for_fixture(binary: &Path) -> Self {
+        Self {
+            desktop: None,
+            binary: FileIdentity::at(binary),
+        }
+    }
+}
+
 impl FileIdentity {
     fn new(metadata: &std::fs::Metadata) -> Self {
         Self {
@@ -121,13 +146,16 @@ fn scratch_base_dir() -> PathBuf {
 /// `/tmp` — is never silently reused; a name collision retries with a
 /// fresh one instead.
 pub(crate) fn unique_scratch_dir(prefix: &str) -> std::io::Result<PathBuf> {
+    unique_scratch_dir_at(&scratch_base_dir(), prefix)
+}
+
+fn unique_scratch_dir_at(base: &Path, prefix: &str) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let base = scratch_base_dir();
     let mut builder = std::fs::DirBuilder::new();
     builder.mode(0o700);
     if base != std::env::temp_dir() {
-        builder.recursive(true).create(&base)?;
+        builder.recursive(true).create(base)?;
         builder.recursive(false);
     }
     for _ in 0..16 {
@@ -1410,9 +1438,7 @@ impl AppImageAppObject {
     }
 }
 
-/// A synchronous view over `list_integrated()` — reloading is a directory
-/// scan, not a subprocess call, so no background worker thread is needed
-/// (unlike `FlatpakStore`, which queries a CLI tool).
+/// GTK model for snapshots collected by `list_integrated()`.
 #[derive(Clone)]
 pub struct AppImageStore {
     list: gio::ListStore,
@@ -1420,29 +1446,24 @@ pub struct AppImageStore {
 
 impl AppImageStore {
     pub fn new() -> Self {
-        let store = Self {
+        Self {
             list: gio::ListStore::new::<AppImageAppObject>(),
-        };
-        store.reload();
-        store
+        }
     }
 
     pub fn list(&self) -> gio::ListStore {
         self.list.clone()
     }
 
-    pub fn reload(&self) {
-        let objects: Vec<_> = list_integrated()
-            .into_iter()
-            .map(AppImageAppObject::new)
-            .collect();
+    pub fn replace_list(&self, apps: Vec<AppImageApp>) {
+        let objects: Vec<_> = apps.into_iter().map(AppImageAppObject::new).collect();
         self.list.splice(0, self.list.n_items(), &objects);
     }
 
     #[cfg(test)]
     pub fn integrate_and_reload(&self, path: &Path) -> Result<(), String> {
         integrate(path)?;
-        self.reload();
+        self.replace_list(list_integrated());
         Ok(())
     }
 
@@ -1452,7 +1473,7 @@ impl AppImageStore {
     #[cfg(test)]
     pub fn remove_and_reload(&self, app: &AppImageApp) -> Result<(), String> {
         let result = remove(app);
-        self.reload();
+        self.replace_list(list_integrated());
         result
     }
 }
@@ -1526,8 +1547,9 @@ mod tests {
 
     #[test]
     fn scratch_dir_is_unique_exclusive_and_private() {
-        let first = unique_scratch_dir("caerus-appimage-test-scratch").unwrap();
-        let second = unique_scratch_dir("caerus-appimage-test-scratch").unwrap();
+        let base = std::env::temp_dir();
+        let first = unique_scratch_dir_at(&base, "caerus-appimage-test-scratch").unwrap();
+        let second = unique_scratch_dir_at(&base, "caerus-appimage-test-scratch").unwrap();
         assert_ne!(first, second, "two allocations must never collide");
         for dir in [&first, &second] {
             let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
@@ -1538,6 +1560,31 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&first);
         let _ = std::fs::remove_dir_all(&second);
+    }
+
+    #[test]
+    fn launch_entry_refuses_a_replaced_launcher() {
+        let scratch = ScratchGuard(
+            unique_scratch_dir_at(&std::env::temp_dir(), "caerus-appimage-test-launch").unwrap(),
+        );
+        let desktop_path = scratch.0.join("app.desktop");
+        let entry = "[Desktop Entry]\nType=Application\nName=Sample\nExec=/bin/true\n";
+        std::fs::write(&desktop_path, entry).unwrap();
+        let app = AppImageApp {
+            identity: InstallIdentity {
+                desktop: FileIdentity::at(&desktop_path),
+                binary: None,
+            },
+            desktop_path,
+            name: "Sample".into(),
+            ..Default::default()
+        };
+        assert_eq!(app.launch_entry().unwrap(), entry);
+
+        let replacement = scratch.0.join("replacement.desktop");
+        std::fs::write(&replacement, entry).unwrap();
+        std::fs::rename(replacement, &app.desktop_path).unwrap();
+        assert!(app.launch_entry().unwrap_err().contains("changed on disk"));
     }
 
     #[test]
