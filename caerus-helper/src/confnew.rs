@@ -30,6 +30,14 @@
 //! SELinux labels are not preserved either (Void, Alpine and Chimera do not
 //! use SELinux by default).
 //!
+//! Two races are closed after the last check: right before the publish the
+//! base is hard-linked to a private name (this bumps its ctime, so ctime is
+//! left out of that compare), and after the rename the pinned inode is compared
+//! with the reviewed one; if it was edited meanwhile it is kept as
+//! `<base>.caerus-displaced` and reported. The pending file is likewise
+//! renamed to a private name and verified before it is deleted; a mismatch
+//! is never deleted.
+//!
 //! The reviewed identities are re-checked after the copy, right before the
 //! publish and right before the pending file is deleted, and the previous
 //! `.caerus-old` is only replaced once the publish has succeeded.
@@ -65,7 +73,13 @@ enum Stage {
     AfterBackup,
     AfterStaging,
     BeforePublish,
+    /// After the last base check, right before the base is captured and replaced.
+    AfterFinalCheck,
     BeforeRemove,
+    /// After the pending identity check, right before it is renamed away.
+    BeforeCapture,
+    /// After the pending entry was renamed to its private name.
+    AfterCapture,
     AfterPublish,
 }
 
@@ -334,8 +348,16 @@ fn base_unchanged(target: &Target, reviewed: Option<&Identity>) -> Result<(), St
     Ok(())
 }
 
-/// Deletes the pending file if the path still has the reviewed identity;
-/// otherwise it is left in place.
+/// Same file and content as reviewed, ignoring the ctime that our own
+/// rename or hard link just bumped.
+fn same_file_and_content(a: &Identity, b: &Identity) -> bool {
+    (a.dev, a.ino, a.size, a.mtime_ns) == (b.dev, b.ino, b.size, b.mtime_ns)
+}
+
+/// Deletes the pending file if it still has the reviewed identity. The entry
+/// is first renamed to a private name so that what gets deleted is the file
+/// that was inspected, not whatever replaced it after the path check; a
+/// mismatch is never deleted (it is put back if the name is still free).
 fn remove_pending(env: &Environment, target: &Target, reviewed: &Identity) -> Result<(), String> {
     #[cfg(test)]
     env.at(Stage::BeforeRemove);
@@ -349,8 +371,60 @@ fn remove_pending(env: &Environment, target: &Target, reviewed: &Identity) -> Re
             target.pending.display()
         ));
     }
-    fs::remove_file(&target.pending)
-        .map_err(|e| format!("cannot remove {}: {e}", target.pending.display()))
+    #[cfg(test)]
+    env.at(Stage::BeforeCapture);
+    let captured = sibling(&target.pending, "del");
+    fs::rename(&target.pending, &captured)
+        .map_err(|e| format!("cannot remove {}: {e}", target.pending.display()))?;
+    #[cfg(test)]
+    env.at(Stage::AfterCapture);
+    // The rename changes the ctime, so it is not compared here.
+    let genuine = fs::symlink_metadata(&captured).is_ok_and(|m| {
+        m.file_type().is_file() && same_file_and_content(&Identity::from_metadata(&m), reviewed)
+    });
+    if genuine {
+        return fs::remove_file(&captured)
+            .map_err(|e| format!("cannot remove {}: {e}", captured.display()));
+    }
+    // Put it back only if the original name is still free; hard_link never
+    // replaces an existing entry and the temporary name is then dropped.
+    let restored =
+        fs::hard_link(&captured, &target.pending).is_ok() && fs::remove_file(&captured).is_ok();
+    if restored {
+        Err(format!(
+            "{} {CHANGED}; it was not removed and left in place",
+            target.pending.display()
+        ))
+    } else {
+        Err(format!(
+            "{} {CHANGED}; it was not removed and is kept as {} for recovery",
+            target.pending.display(),
+            captured.display()
+        ))
+    }
+}
+
+/// Gives the displaced base a free `<base>.caerus-displaced[.N]` name (a hard
+/// link never replaces an existing entry) and drops the private name.
+fn keep_displaced(private: &Path, base: &Path) -> io::Result<PathBuf> {
+    let mut last = io::Error::other("no free name");
+    for n in 0..100 {
+        let mut name = base.as_os_str().to_owned();
+        name.push(".caerus-displaced");
+        if n > 0 {
+            name.push(format!(".{n}"));
+        }
+        let candidate = PathBuf::from(name);
+        match fs::hard_link(private, &candidate) {
+            Ok(()) => {
+                fs::remove_file(private)?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
 }
 
 fn publish(env: &Environment, from: &Path, to: &Path) -> io::Result<()> {
@@ -414,6 +488,21 @@ pub fn accept(
     #[cfg(test)]
     env.at(Stage::BeforePublish);
     base_unchanged(&target, reviewed_base)?;
+    #[cfg(test)]
+    env.at(Stage::AfterFinalCheck);
+    // Pin the inode about to be displaced under a private name (a hard link
+    // bumps its ctime, which is why that is left out of the later compare).
+    let mut notes = Vec::new();
+    let mut pinned = None;
+    if backup.is_some() {
+        let link = sibling(&target.base, "old");
+        match fs::hard_link(&target.base, &link) {
+            Ok(()) => pinned = Some(Temp(Some(link))),
+            Err(e) => notes.push(format!(
+                "could not pin the previous file ({e}); an edit made during the install could not be detected"
+            )),
+        }
+    }
     publish(env, &staging, &target.base)
         .map_err(|e| format!("cannot install {}: {e}", target.base.display()))?;
     guard.disarm();
@@ -421,6 +510,33 @@ pub fn accept(
     env.at(Stage::AfterPublish);
     // The new content is live; finish the bookkeeping and report any problem.
     let mut problems = Vec::new();
+    if let (Some(mut pin), Some(reviewed)) = (pinned, reviewed_base) {
+        let link = pin.0.clone().unwrap_or_default();
+        let untouched = fs::symlink_metadata(&link).is_ok_and(|m| {
+            m.file_type().is_file() && same_file_and_content(&Identity::from_metadata(&m), reviewed)
+        });
+        if !untouched {
+            // The base was edited after the final check: keep what was displaced.
+            match keep_displaced(&link, &target.base) {
+                Ok(kept) => {
+                    pin.disarm();
+                    problems.push(format!(
+                        "{} was changed while it was being replaced; the version that was replaced is saved as {}",
+                        target.base.display(),
+                        kept.display()
+                    ));
+                }
+                Err(e) => {
+                    pin.disarm();
+                    problems.push(format!(
+                        "{} was changed while it was being replaced; the replaced version is kept as {} ({e})",
+                        target.base.display(),
+                        link.display()
+                    ));
+                }
+            }
+        }
+    }
     let mut old = None;
     if let Some(mut backup) = backup {
         let old_path = old_copy(&target.base);
@@ -450,7 +566,7 @@ pub fn accept(
             problems.join("; ")
         ));
     }
-    Ok(match old {
+    let mut line = match old {
         Some(old) => format!(
             "installed {} as {}; previous file kept as {}",
             target.pending.display(),
@@ -462,7 +578,12 @@ pub fn accept(
             target.pending.display(),
             target.base.display()
         ),
-    })
+    };
+    for note in notes {
+        line.push_str("; note: ");
+        line.push_str(&note);
+    }
+    Ok(line)
 }
 
 /// Deletes the pending file, leaving the current one untouched.
@@ -643,8 +764,9 @@ mod tests {
             // The pending file was never chmod'ed or chown'ed (it is only read).
             assert_eq!(fx.mode("etc/a.conf.new-1_1"), 0o644);
             assert_eq!(fx.mode("etc/a.conf"), 0o600);
-            // The copy leaves the base's identity, ctime included, untouched.
-            assert_eq!(fx.id("etc/a.conf"), ids[0]);
+            // The base is the same file; only its ctime moved (the pin link
+            // made just before the failed rename), so a retry needs a re-review.
+            assert!(same_file_and_content(&fx.id("etc/a.conf"), &ids[0]));
             assert_eq!(fx.id("etc/a.conf.new-1_1"), ids[1]);
             assert_eq!(fx.id("etc/a.conf.caerus-old"), ids[2]);
             // No staging or temporary backup file is left behind.
@@ -810,6 +932,105 @@ mod tests {
         assert_eq!(fx.read("etc/a.conf.new-1_1"), "theirs\n");
         assert!(!fx.path("etc/a.conf.caerus-old").exists());
         assert!(fx.leftovers("etc").is_empty());
+    }
+
+    #[test]
+    fn a_base_edited_between_the_final_check_and_the_rename_is_kept() {
+        let fx = race_fixture("race-displaced");
+        let base = fx.path("etc/a.conf");
+        let result = accept_with_change(&fx, Stage::AfterFinalCheck, move || {
+            fs::write(&base, "edited in the gap, longer\n").unwrap();
+        });
+        let err = result.unwrap_err();
+        assert!(err.contains("caerus-displaced"), "{err}");
+        assert_eq!(fx.read("etc/a.conf"), "theirs\n");
+        assert_eq!(
+            fx.read("etc/a.conf.caerus-displaced"),
+            "edited in the gap, longer\n"
+        );
+        assert_eq!(fx.read("etc/a.conf.caerus-old"), "mine\n");
+        assert!(fx.leftovers("etc").is_empty());
+    }
+
+    #[test]
+    fn an_unchanged_base_leaves_no_displaced_copy() {
+        let fx = race_fixture("no-displaced");
+        fx.accept(&fx.env(), "/etc/a.conf.new-1_1", Some("etc/a.conf"))
+            .unwrap();
+        assert!(!fx.path("etc/a.conf.caerus-displaced").exists());
+        assert!(fx.leftovers("etc").is_empty());
+    }
+
+    #[test]
+    fn a_pending_file_replaced_after_the_check_is_never_deleted() {
+        let fx = race_fixture("race-capture");
+        let pending = fx.path("etc/a.conf.new-1_1");
+        let result = accept_with_change(&fx, Stage::BeforeCapture, move || {
+            fs::remove_file(&pending).unwrap();
+            fs::write(&pending, "a newer update\n").unwrap();
+            fs::set_permissions(&pending, fs::Permissions::from_mode(0o644)).unwrap();
+        });
+        let err = result.unwrap_err();
+        assert!(err.contains("left in place"), "{err}");
+        assert_eq!(fx.read("etc/a.conf.new-1_1"), "a newer update\n");
+        assert!(fx.leftovers("etc").is_empty());
+    }
+
+    #[test]
+    fn a_replacement_that_cannot_be_put_back_is_kept_under_a_named_path() {
+        let fx = race_fixture("race-capture-busy");
+        let pending = fx.path("etc/a.conf.new-1_1");
+        let result = accept_with_change(&fx, Stage::BeforeCapture, {
+            let pending = pending.clone();
+            move || {
+                fs::remove_file(&pending).unwrap();
+                fs::write(&pending, "a newer update\n").unwrap();
+                fs::set_permissions(&pending, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        });
+        assert!(result.is_err());
+        // Same again, but the name is taken right after the capture.
+        let fx = race_fixture("race-capture-busy2");
+        let pending = fx.path("etc/a.conf.new-1_1");
+        let mut env = fx.env();
+        env.hook = Some(Box::new(move |at| match at {
+            Stage::BeforeCapture => {
+                fs::remove_file(&pending).unwrap();
+                fs::write(&pending, "a newer update\n").unwrap();
+                fs::set_permissions(&pending, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            Stage::AfterCapture => fs::write(&pending, "squatter\n").unwrap(),
+            _ => {}
+        }));
+        let err = fx
+            .accept(&env, "/etc/a.conf.new-1_1", Some("etc/a.conf"))
+            .unwrap_err();
+        assert!(
+            err.contains("kept as") && err.contains("for recovery"),
+            "{err}"
+        );
+        assert_eq!(fx.read("etc/a.conf.new-1_1"), "squatter\n");
+        let kept = fx.leftovers("etc");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(fx.read(&format!("etc/{}", kept[0])), "a newer update\n");
+    }
+
+    #[test]
+    fn discarding_a_pending_file_replaced_after_the_check_is_never_deleted() {
+        let fx = race_fixture("race-discard-capture");
+        let pending = fx.path("etc/a.conf.new-1_1");
+        let mut env = fx.env();
+        env.hook = Some(Box::new(move |at| {
+            if at == Stage::BeforeCapture {
+                fs::remove_file(&pending).unwrap();
+                fs::write(&pending, "a newer update\n").unwrap();
+                fs::set_permissions(&pending, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }));
+        let id = fx.id("etc/a.conf.new-1_1");
+        let err = discard(&env, "/etc/a.conf.new-1_1", Flavor::Xbps, &id).unwrap_err();
+        assert!(err.contains("left in place"), "{err}");
+        assert_eq!(fx.read("etc/a.conf.new-1_1"), "a newer update\n");
     }
 
     #[test]

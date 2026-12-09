@@ -1818,8 +1818,7 @@ fn update_results(inner: &Inner) {
 #[cfg(test)]
 mod layout_flush_tests {
     use super::*;
-    use crate::backend::table_columns::{self, TEST_WRITE_DELAY_MS};
-    use std::sync::atomic::Ordering;
+    use crate::backend::table_columns;
 
     fn pump(duration: std::time::Duration) {
         let context = glib::MainContext::default();
@@ -1832,12 +1831,12 @@ mod layout_flush_tests {
         }
     }
 
-    /// Restores the writer's delay and the scratch directory, even on panic.
+    /// Restores the scratch directory, even on panic. Declared before the
+    /// gate's release sender so that sender drops (and frees the writer) first.
     struct Scratch(std::path::PathBuf);
 
     impl Drop for Scratch {
         fn drop(&mut self) {
-            TEST_WRITE_DELAY_MS.store(0, Ordering::SeqCst);
             table_columns::flush();
             table_columns::set_test_dir(None);
             let _ = std::fs::remove_dir_all(&self.0);
@@ -1875,20 +1874,31 @@ mod layout_flush_tests {
                 .unwrap();
             let wanted = !sizes.is_visible();
 
-            TEST_WRITE_DELAY_MS.store(500, Ordering::SeqCst);
+            let (reached, release) = table_columns::arm_write_gate();
             sizes.set_visible(wanted);
-            // The debounce fires and hands the layout to the delayed writer.
-            pump(std::time::Duration::from_millis(550));
+            // The debounce fires and hands the layout to the writer, which
+            // stops at the gate before writing.
+            let mut waited = 0;
+            while list.inner.column_save.borrow().is_some() && waited < 100 {
+                pump(std::time::Duration::from_millis(50));
+                waited += 1;
+            }
             assert!(
                 list.inner.column_save.borrow().is_none(),
                 "the debounce should have fired"
             );
-            assert!(
-                !file.exists(),
-                "the delayed writer must not have finished yet"
-            );
+            reached
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the writer should reach the gate");
+            assert!(!file.exists(), "the held writer must not have written yet");
 
+            // Release shortly after flush starts waiting for the writer.
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let _ = release.send(());
+            });
             list.flush_column_layout();
+            releaser.join().unwrap();
             assert!(file.exists(), "window close must wait for the queued write");
             let saved = table_columns::load(COLUMNS_TABLE);
             let column = saved
