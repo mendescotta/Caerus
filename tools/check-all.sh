@@ -3,7 +3,7 @@
 # combination CI checks (XBPS, XBPS+adwaita, APK+flatpak+appimage+adwaita):
 # rustfmt, clippy -D warnings and the unit tests.
 #
-# Usage: scripts/check-all.sh [--quick] [--gtk]
+# Usage: tools/check-all.sh [--quick] [--gtk]
 #   --quick  only the default (XBPS) feature set
 #   --gtk    also run the ignored GTK/fixture tests (needs a display) under a
 #            throwaway HOME/XDG dirs so they cannot touch the real config

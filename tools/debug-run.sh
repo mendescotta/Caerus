@@ -3,7 +3,7 @@
 # output to a timestamped file, and captures core dumps to the same directory.
 #
 # Usage:
-#   ./scripts/debug-run.sh [--fatal-criticals] [--no-build]
+#   ./tools/debug-run.sh [--fatal-criticals] [--no-build]
 #
 #   --fatal-criticals  abort on the first GLib/GTK g_critical() instead of
 #                      letting the process limp to a later null-deref; gives a

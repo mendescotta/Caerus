@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build and exercise Caerus's APK backend inside Chimera and Alpine containers.
 #
-# Usage: scripts/test-apk-distros.sh [IMAGE | ssh:HOST ...]
+# Usage: tools/test-apk-distros.sh [IMAGE | ssh:HOST ...]
 #   default images: chimeralinux/chimera:latest alpine:latest alpine:edge
 #   ssh:HOST  run on a disposable machine over SSH as root instead (e.g. a VM);
 #             the source goes to a private scratch directory there and packages ARE changed on it
@@ -40,7 +40,7 @@ for img in "$@"; do
             tar -C "$here" --exclude=./target --exclude=./.git --exclude=./temp --exclude=./.claude --exclude=./reports -cf - . |
                 ssh "$host" "mkdir -p '$remote/src' '$remote/out' && tar -xf - -C '$remote/src'" || rc=1
             if [ $rc -eq 0 ]; then
-                ssh "$host" "GUI=$gui sh '$remote/src/scripts/test-apk-distro-worker.sh' '$remote/src' '$remote/work' '$remote/out'" >"$out/$tag.log" 2>&1 || rc=$?
+                ssh "$host" "GUI=$gui sh '$remote/src/tools/test-apk-distro-worker.sh' '$remote/src' '$remote/work' '$remote/out'" >"$out/$tag.log" 2>&1 || rc=$?
                 scp -q "$host:$remote/out/*.png" "$out/" 2>/dev/null || true
             fi
             ssh "$host" "rm -rf '$remote'" || true
@@ -49,7 +49,7 @@ for img in "$@"; do
             podman run --rm --net=host -e GUI="$gui" \
                 -v "$here:/src:ro" -v "$out:/out" \
                 -v "caerus-cargo-$tag:/root/.cargo" \
-                "$img" sh /src/scripts/test-apk-distro-worker.sh /src /work /out >"$out/$tag.log" 2>&1 || rc=$?
+                "$img" sh /src/tools/test-apk-distro-worker.sh /src /work /out >"$out/$tag.log" 2>&1 || rc=$?
             ;;
     esac
     grep -E '^(PASS|FAIL|SUMMARY)' "$out/$tag.log" || true

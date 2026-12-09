@@ -1,8 +1,3 @@
-/target
-/.claude
-audit-report.json
-/temp
-/docs/superpowers/
-DEVNOTES.md
+/target/
 __pycache__/
-/.worktrees/
+/audit-report.json

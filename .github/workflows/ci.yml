@@ -102,7 +102,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: scripts/test-apk-reviewed.sh docker "${{ matrix.image }}"
+      - run: tools/test-apk-reviewed.sh docker "${{ matrix.image }}"
 
   scripts:
     runs-on: ubuntu-latest
@@ -111,21 +111,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-
       - name: ShellCheck
-        run: shellcheck -S warning -x install.sh get-caerus.sh scripts/*.sh
+        run: shellcheck -S warning -x install.sh get-caerus.sh tools/*.sh
 
       - name: Script tests
         run: |
-          for test in scripts/test-check-discover-void.py scripts/test-install-prefix.py \
-                      scripts/test-release-lookup.py scripts/test-user-install.py; do
+          for test in tools/test-check-discover-void.py tools/test-install-prefix.py \
+                      tools/test-release-lookup.py tools/test-user-install.py; do
             echo "::group::$test"
             python3 "$test"
             echo "::endgroup::"
           done
-
-      - name: CodeRabbit configuration
-        run: |
-          uv run scripts/test-check-coderabbit.py
-          uv run scripts/check-coderabbit.py

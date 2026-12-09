@@ -58,9 +58,9 @@ unavailable.
 
 ## Repeatable discovery workflow
 
-The reusable tool is [scripts/check-discover-void.py](../check-discover-void.py).
+The reusable tool is [tools/check-discover-void.py](../check-discover-void.py).
 Its reviewed keyword rules live in
-[scripts/discover-rules.json](../discover-rules.json).
+[tools/discover-rules.json](../discover-rules.json).
 Before the 2026-10-30 pass a scan of 14,898 packages produced 462 uncatalogued
 suggestions; this is a backlog of keyword matches, not verified applications.
 
@@ -68,7 +68,7 @@ suggestions; this is a backlog of keyword matches, not verified applications.
    useful application groups:
 
    ```sh
-   python3 scripts/check-discover-void.py --discover --nonfree --output /tmp/discover-candidates.json
+   python3 tools/check-discover-void.py --discover --nonfree --output /tmp/discover-candidates.json
    ```
 
    This excludes existing catalog aliases, common development/debug/data
@@ -83,7 +83,7 @@ suggestions; this is a backlog of keyword matches, not verified applications.
    launchers:
 
    ```sh
-   python3 scripts/check-discover-void.py --nonfree --desktop-files --output /tmp/selected-apps.json cutter restic timeshift
+   python3 tools/check-discover-void.py --nonfree --desktop-files --output /tmp/selected-apps.json cutter restic timeshift
    ```
 
    File-list requests can download additional binary package metadata; discovery
@@ -98,8 +98,8 @@ suggestions; this is a backlog of keyword matches, not verified applications.
    verified tools warrants it. Then audit the full catalog:
 
    ```sh
-   python3 scripts/check-discover-void.py --catalog --nonfree --output /tmp/catalog-audit.json
-   python3 scripts/test-check-discover-void.py
+   python3 tools/check-discover-void.py --catalog --nonfree --output /tmp/catalog-audit.json
+   python3 tools/test-check-discover-void.py
    cargo test -p caerus ui::catalog::tests
    ```
 

@@ -5,7 +5,7 @@
 # about caching only; ownership must be confirmed in the libxbps source). Run after a libxbps upgrade and
 # compare with the invariants listed at the top of xbps_ffi.rs.
 #
-# Usage: scripts/probe-libxbps.sh      (needs libxbps-devel and a C compiler;
+# Usage: tools/probe-libxbps.sh      (needs libxbps-devel and a C compiler;
 #                                       reads the local pkgdb, changes nothing)
 # Exits 2 if a check could not run (a walk failed or found nothing, a lookup
 # returned no object), so a broken probe never reads as a clean result.

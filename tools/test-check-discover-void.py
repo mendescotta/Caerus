@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline regression checks: python3 scripts/test-check-discover-void.py."""
+"""Offline regression checks: python3 tools/test-check-discover-void.py."""
 import contextlib
 import importlib.util
 import io

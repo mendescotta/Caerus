@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install and remove the packaged release on a disposable Void glibc system.
-# Usage: scripts/test-release-archive.sh DIST_DIRECTORY [docker|podman]
+# Usage: tools/test-release-archive.sh DIST_DIRECTORY [docker|podman]
 # CONTAINER_NETWORK=host is supported for rootless Podman.
 set -eu
 dist=$(cd "${1:?Specify the directory containing the archive and SHA256SUMS}" && pwd)

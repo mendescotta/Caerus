@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """Check package names against Void's official binary repository, without installing.
 
-Usage: python3 scripts/check-discover-void.py pika-backup gnucash openscad
-       python3 scripts/check-discover-void.py --desktop-files pika-backup gnucash
-       python3 scripts/check-discover-void.py --discover --nonfree --output candidates.json
-       python3 scripts/check-discover-void.py --catalog --nonfree
-       python3 scripts/check-discover-void.py --output /tmp/void-apps.json PACKAGE...
+Usage: python3 tools/check-discover-void.py pika-backup gnucash openscad
+       python3 tools/check-discover-void.py --desktop-files pika-backup gnucash
+       python3 tools/check-discover-void.py --discover --nonfree --output candidates.json
+       python3 tools/check-discover-void.py --catalog --nonfree
+       python3 tools/check-discover-void.py --output /tmp/void-apps.json PACKAGE...
 
 Requires xbps-query and network access; xbps-uhelper determines the architecture
 unless XBPS_ARCH is set. Repository metadata is fetched in memory; configured
 third-party repositories are ignored. Results describe the host XBPS architecture
 only, not other architectures or installability. --desktop-files also queries
 each matching binary package's file list (additional downloads). Discovery uses
-scripts/discover-rules.json to suggest uncatalogued names for human review; a
+tools/discover-rules.json to suggest uncatalogued names for human review; a
 keyword match is not evidence of a GUI, category suitability, or installability.
 Exit 0 means every requested name was found; 1 means missing names; 2 is an error.
 """
@@ -131,7 +131,7 @@ def main():
     mode.add_argument("--discover", action="store_true",
                       help="suggest uncatalogued packages using reviewed search rules")
     mode.add_argument("--catalog", action="store_true", help="check all catalog package aliases")
-    parser.add_argument("--rules", type=Path, default=ROOT / "scripts/discover-rules.json")
+    parser.add_argument("--rules", type=Path, default=ROOT / "tools/discover-rules.json")
     parser.add_argument("--catalog-path", type=Path, default=ROOT / "caerus/src/ui/catalog.rs")
     parser.add_argument("--nonfree", action="store_true",
                         help="also check the official nonfree repository")

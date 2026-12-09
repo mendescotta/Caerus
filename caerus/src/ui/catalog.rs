@@ -1,5 +1,5 @@
 //! A curated application index; names resolve only against the active backend.
-//! Void candidates and desktop IDs can be checked with scripts/check-discover-void.py.
+//! Void candidates and desktop IDs can be checked with tools/check-discover-void.py.
 use crate::backend::package::Package;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -972,7 +972,7 @@ pub const CATALOG: &[CatalogApp] = &[
     app!("Files & storage", "KFind", "org.kde.kfind.desktop", "kfind"),
     app!("Files & storage", "Brasero", "brasero.desktop", "brasero"),
     app!("Files & storage", "Xfburn", "xfburn.desktop", "xfburn"),
-    // Added from the official binary repository audit; see scripts/discover/README.md.
+    // Added from the official binary repository audit; see tools/discover/README.md.
     app!("Backup & recovery", "BorgBackup", "", "borg"),
     app!("Backup & recovery", "borgmatic", "", "borgmatic"),
     app!("Backup & recovery", "Restic", "", "restic"),
