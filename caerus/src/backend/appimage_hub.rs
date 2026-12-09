@@ -5,6 +5,9 @@
 #![allow(dead_code)]
 
 use crate::backend::appimage_update::valid_github_name;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
 
 /// Shown results per search; the rest are only counted.
 pub const RESULT_LIMIT: usize = 100;
@@ -167,6 +170,179 @@ pub fn search<'a>(apps: &'a [HubApp], query: &str, limit: usize) -> (Vec<&'a Hub
     )
 }
 
+/// The feed's location.
+pub const FEED_URL: &str = "https://appimage.github.io/feed.json";
+/// A cached feed younger than this is used without fetching it again.
+pub const FEED_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+const FEED_FILE: &str = "appimagehub-feed.json";
+const ICON_DIR: &str = "appimagehub-icons";
+/// Larger icons are refused rather than cached.
+const ICON_MAX_BYTES: &str = "2000000";
+
+/// `$XDG_CACHE_HOME/caerus` (or `~/.cache/caerus`). Unlike the scratch
+/// directories there is no temporary-directory fallback: a cache in a
+/// shared `/tmp` could be planted by another user.
+fn cache_dir() -> Option<PathBuf> {
+    crate::backend::user_dirs::xdg_home("XDG_CACHE_HOME", ".cache").map(|dir| dir.join("caerus"))
+}
+
+/// What the cache holds.
+#[derive(Debug)]
+pub enum Cached {
+    Fresh(Vec<HubApp>),
+    /// Older than `FEED_MAX_AGE`: shown while a newer one is fetched.
+    Stale(Vec<HubApp>),
+    Missing,
+}
+
+pub fn load_cached() -> Cached {
+    match cache_dir() {
+        Some(dir) => load_cached_in(&dir, SystemTime::now()),
+        None => Cached::Missing,
+    }
+}
+
+fn load_cached_in(dir: &Path, now: SystemTime) -> Cached {
+    let path = dir.join(FEED_FILE);
+    let (Ok(bytes), Ok(meta)) = (std::fs::read(&path), std::fs::metadata(&path)) else {
+        return Cached::Missing;
+    };
+    let Ok(apps) = parse_feed(&bytes) else {
+        return Cached::Missing;
+    };
+    let age = meta
+        .modified()
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .unwrap_or_default();
+    if age < FEED_MAX_AGE {
+        Cached::Fresh(apps)
+    } else {
+        Cached::Stale(apps)
+    }
+}
+
+/// `curl` for the hub: HTTPS only, bounded in time.
+fn curl() -> Command {
+    let mut command = Command::new("curl");
+    command
+        .args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "120",
+        ])
+        .stdin(Stdio::null());
+    command
+}
+
+/// Downloads `url` to `dest` through a temporary file beside it, which
+/// `accept` must approve before it replaces `dest`.
+fn download_replacing(
+    url: &str,
+    dest: &Path,
+    extra_args: &[&str],
+    accept: impl FnOnce(&[u8]) -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
+    let dir = dest.parent().ok_or("the cache path has no directory")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    let tmp = dir.join(format!(
+        ".{}.part-{}",
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download"),
+        std::process::id()
+    ));
+    let status = curl()
+        .args(extra_args)
+        .arg("-o")
+        .arg(&tmp)
+        .arg("--")
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("could not run curl: {e}"))?;
+    let result = (|| {
+        if !status.success() {
+            return Err(format!("could not download {url}"));
+        }
+        let bytes = std::fs::read(&tmp).map_err(|e| format!("could not read the download: {e}"))?;
+        accept(&bytes)?;
+        std::fs::rename(&tmp, dest)
+            .map_err(|e| format!("could not save {}: {e}", dest.display()))?;
+        Ok(bytes)
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
+/// Downloads the catalogue and, when it parses, replaces the cache with it.
+/// A download that does not parse leaves the cache as it was.
+pub fn fetch_feed() -> Result<Vec<HubApp>, String> {
+    match cache_dir() {
+        Some(dir) => {
+            let bytes = download_replacing(FEED_URL, &dir.join(FEED_FILE), &[], |bytes| {
+                parse_feed(bytes).map(drop)
+            })?;
+            parse_feed(&bytes)
+        }
+        None => {
+            let output = curl()
+                .arg("--")
+                .arg(FEED_URL)
+                .output()
+                .map_err(|e| format!("could not run curl: {e}"))?;
+            if !output.status.success() {
+                return Err(format!("could not download {FEED_URL}"));
+            }
+            parse_feed(&output.stdout)
+        }
+    }
+}
+
+/// The cache file name for the icon at `path`: the path's SHA-256, plus its
+/// extension when that is one GTK should load by name.
+fn icon_file_name(path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(path.as_bytes());
+    let mut name: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let extension = path
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .filter(|ext| matches!(ext.as_str(), "png" | "svg" | "xpm"));
+    if let Some(extension) = extension {
+        name.push('.');
+        name.push_str(&extension);
+    }
+    name
+}
+
+/// `app`'s icon file, downloaded into the cache first when missing.
+pub fn cached_icon(app: &HubApp) -> Result<PathBuf, String> {
+    let url = icon_url(app).ok_or("this app has no usable icon")?;
+    let dir = cache_dir()
+        .ok_or("there is no cache directory")?
+        .join(ICON_DIR);
+    let path = dir.join(icon_file_name(app.icon.as_deref().unwrap_or_default()));
+    if path.is_file() {
+        return Ok(path);
+    }
+    download_replacing(&url, &path, &["--max-filesize", ICON_MAX_BYTES], |bytes| {
+        if bytes.is_empty() {
+            Err("the icon is empty".to_string())
+        } else {
+            Ok(())
+        }
+    })?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,5 +436,82 @@ mod tests {
 
         assert_eq!(search(&apps, "  ", 100).1, 0);
         assert!(search(&apps, "", 100).0.is_empty());
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "caerus-appimage-hub-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const ONE_APP_FEED: &[u8] = br#"{"items":[{"name":"App"}]}"#;
+
+    #[test]
+    fn cache_younger_than_a_day_is_fresh() {
+        let dir = temp_dir("fresh");
+        std::fs::write(dir.join(FEED_FILE), ONE_APP_FEED).unwrap();
+        let now = std::time::SystemTime::now() + Duration::from_secs(3600);
+        match load_cached_in(&dir, now) {
+            Cached::Fresh(apps) => assert_eq!(apps[0].name, "App"),
+            other => panic!("expected Fresh, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_older_than_a_day_is_stale_but_still_used() {
+        let dir = temp_dir("stale");
+        std::fs::write(dir.join(FEED_FILE), ONE_APP_FEED).unwrap();
+        let now = std::time::SystemTime::now() + FEED_MAX_AGE + Duration::from_secs(60);
+        match load_cached_in(&dir, now) {
+            Cached::Stale(apps) => assert_eq!(apps[0].name, "App"),
+            other => panic!("expected Stale, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_or_corrupt_cache_is_missing() {
+        let dir = temp_dir("missing");
+        let now = std::time::SystemTime::now();
+        assert!(matches!(load_cached_in(&dir, now), Cached::Missing));
+        std::fs::write(dir.join(FEED_FILE), b"{broken").unwrap();
+        assert!(matches!(load_cached_in(&dir, now), Cached::Missing));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icon_cache_names_are_hashes_with_safe_extensions() {
+        let png = icon_file_name("App/icons/a.png");
+        assert!(png.ends_with(".png"));
+        assert_eq!(png.len(), 64 + 4);
+        assert!(png[..64]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_eq!(icon_file_name("App/a.exe").len(), 64);
+        assert!(icon_file_name("App/a.SVG").ends_with(".svg"));
+        assert_ne!(icon_file_name("A/a.png"), icon_file_name("B/a.png"));
+    }
+
+    #[test]
+    #[ignore = "downloads the real catalogue; mutates XDG_CACHE_HOME"]
+    fn real_feed_loads() {
+        let dir = temp_dir("real");
+        let saved = std::env::var_os("XDG_CACHE_HOME");
+        std::env::set_var("XDG_CACHE_HOME", &dir);
+        let apps = fetch_feed();
+        match saved {
+            Some(value) => std::env::set_var("XDG_CACHE_HOME", value),
+            None => std::env::remove_var("XDG_CACHE_HOME"),
+        }
+        let apps = apps.unwrap();
+        assert!(apps.len() > 1000, "{}", apps.len());
+        assert!(dir.join("caerus").join(FEED_FILE).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
