@@ -44,7 +44,7 @@ pub fn display_escape(text: &str) -> String {
     out
 }
 
-#[cfg(any(feature = "flatpak", feature = "firmware"))]
+#[cfg(any(feature = "flatpak", feature = "firmware", feature = "appimage"))]
 /// A wrapping, selectable, non-clickable label for text that is not a link.
 pub fn plain_url_label(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(&display_escape(text)));
@@ -58,7 +58,7 @@ pub fn plain_url_label(text: &str) -> gtk::Label {
 
 /// A link button for a validated URL, or a selectable plain label for one
 /// that fails `web_url`.
-#[cfg(any(feature = "flatpak", feature = "firmware"))]
+#[cfg(any(feature = "flatpak", feature = "firmware", feature = "appimage"))]
 pub fn link_or_text(url: &str, label: &str) -> gtk::Widget {
     if let Some(url) = web_url(url) {
         gtk::LinkButton::with_label(url, label).upcast()
