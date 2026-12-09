@@ -523,17 +523,23 @@ pub fn fallback_pattern(asset_name: &str, tag: &str) -> String {
 /// `release_assets` are the names of every asset of the release: a pattern
 /// that would also match another of them could never pick exactly one
 /// asset when checking for updates, so the exact name is kept instead.
+/// Siblings an update check on `arch` would drop anyway (other
+/// architectures, when the pattern names none) do not count.
 pub fn fallback_source(
     owner: &str,
     repo: &str,
     asset_name: &str,
     tag: &str,
     release_assets: &[&str],
+    arch: &str,
 ) -> String {
     let pattern = fallback_pattern(asset_name, tag);
-    let ambiguous = release_assets
-        .iter()
-        .any(|other| *other != asset_name && glob_matches(&pattern, other));
+    let unmarked = !names_an_arch(&pattern);
+    let ambiguous = release_assets.iter().any(|other| {
+        *other != asset_name
+            && !(unmarked && names_other_arch(other, arch))
+            && glob_matches(&pattern, other)
+    });
     format_update_source(&UpdateSource::GitHub {
         owner: owner.to_owned(),
         repo: repo.to_owned(),
@@ -707,7 +713,14 @@ pub fn prepare_install(
     let scratch = ScratchGuard(scratch);
     let path = scratch.0.join(download_name(asset)?);
     download_verified(&asset.release, &path, progress)?;
-    let source = fallback_source(owner, repo, &asset.name, &asset.release.tag, release_assets);
+    let source = fallback_source(
+        owner,
+        repo,
+        &asset.name,
+        &asset.release.tag,
+        release_assets,
+        std::env::consts::ARCH,
+    );
     if extraction_runs_the_appimage(&path) {
         progress(UpdateProgress::AwaitingRuntimeConsent);
         return Ok(PreparedInstall::NeedsRuntimeConsent(StagedInstall {
@@ -1113,17 +1126,14 @@ printf '%s' '{"items":[{"name":"One","links":[{"type":"GitHub","url":"me/one"}]}
 
     #[test]
     fn fallback_source_keeps_the_exact_name_when_the_pattern_matches_a_sibling() {
-        // electron-builder: x64 has no arch word, arm64 does.
+        // A sibling for the same machine makes the pattern ambiguous.
         let source = fallback_source(
             "me",
             "app",
             "App-1.2.3.AppImage",
             "v1.2.3",
-            &[
-                "App-1.2.3.AppImage",
-                "App-1.2.3-arm64.AppImage",
-                "App-1.2.3.tar.gz",
-            ],
+            &["App-1.2.3.AppImage", "App-1.2.3-debug.AppImage"],
+            "x86_64",
         );
         assert_eq!(source, "github:me/app@latest:App-1.2.3.AppImage");
         let source = fallback_source(
@@ -1132,8 +1142,39 @@ printf '%s' '{"items":[{"name":"One","links":[{"type":"GitHub","url":"me/one"}]}
             "App-1.2.3-x86_64.AppImage",
             "v1.2.3",
             &["App-1.2.3-x86_64.AppImage", "App-1.2.3-aarch64.AppImage"],
+            "x86_64",
         );
         assert_eq!(source, "github:me/app@latest:App-*-x86_64.AppImage");
+    }
+
+    #[test]
+    fn other_arch_siblings_do_not_make_an_unmarked_pattern_ambiguous() {
+        // electron-builder: x64 has no arch word, arm64 does. Update checks
+        // drop the arm64 asset on x86_64, so the wildcard stays usable.
+        let assets = [
+            "App-1.2.3.AppImage",
+            "App-1.2.3-arm64.AppImage",
+            "App-1.2.3.tar.gz",
+        ];
+        let source = fallback_source(
+            "me",
+            "app",
+            "App-1.2.3.AppImage",
+            "v1.2.3",
+            &assets,
+            "x86_64",
+        );
+        assert_eq!(source, "github:me/app@latest:App-*.AppImage");
+        // On arm64 the unmarked asset is not dropped: keep the exact name.
+        let source = fallback_source(
+            "me",
+            "app",
+            "App-1.2.3-arm64.AppImage",
+            "v1.2.3",
+            &assets,
+            "aarch64",
+        );
+        assert_eq!(source, "github:me/app@latest:App-*-arm64.AppImage");
     }
 
     #[test]
@@ -1145,7 +1186,8 @@ printf '%s' '{"items":[{"name":"One","links":[{"type":"GitHub","url":"me/one"}]}
                 "app",
                 "App-1.0.AppImage",
                 "1.0",
-                &["App-1.0.AppImage"]
+                &["App-1.0.AppImage"],
+                "x86_64",
             )),
             UpdateSource::GitHub {
                 owner: "me".into(),
