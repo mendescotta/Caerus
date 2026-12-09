@@ -17,6 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// What a result row's main button does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,9 +77,16 @@ fn reconcile_installed(jobs: &mut HashMap<String, Job>, integrated: &[AppImageAp
 }
 
 /// Whether showing the view should (re)load the catalogue: on first use,
-/// and again after a load that left no apps or a refresh that failed.
-fn should_load(loading: bool, attempted: bool, have_apps: bool, refresh_failed: bool) -> bool {
-    !loading && (!attempted || !have_apps || refresh_failed)
+/// again after a load that left no apps or a refresh that failed, and once
+/// the catalogue shown has outlived `FEED_MAX_AGE`.
+fn should_load(
+    loading: bool,
+    attempted: bool,
+    have_apps: bool,
+    refresh_failed: bool,
+    expired: bool,
+) -> bool {
+    !loading && (!attempted || !have_apps || refresh_failed || expired)
 }
 
 /// Whether to ask before installing an asset whose download cannot be
@@ -189,6 +197,9 @@ struct Inner {
     attempted: Cell<bool>,
     loading: Cell<bool>,
     refresh_error: RefCell<Option<String>>,
+    /// When the catalogue shown stops being fresh; `None` until a fresh
+    /// one is loaded.
+    fresh_until: Cell<Option<Instant>>,
     jobs: RefCell<HashMap<String, Job>>,
     /// Bumped whenever the app page starts following an install, so only
     /// the newest of its progress timers keeps running.
@@ -472,6 +483,7 @@ impl HubView {
             attempted: Cell::new(false),
             loading: Cell::new(false),
             refresh_error: RefCell::default(),
+            fresh_until: Cell::new(None),
             jobs: RefCell::default(),
             follow_generation: Cell::new(0),
             icons: RefCell::new(IconQueue::new(ICON_FETCHES)),
@@ -520,11 +532,16 @@ impl HubView {
         let inner = &self.inner;
         let have_apps = !inner.apps.borrow().is_empty();
         let refresh_failed = inner.refresh_error.borrow().is_some();
+        let expired = inner
+            .fresh_until
+            .get()
+            .is_none_or(|until| Instant::now() >= until);
         if !should_load(
             inner.loading.get(),
             inner.attempted.get(),
             have_apps,
             refresh_failed,
+            expired,
         ) {
             return;
         }
@@ -536,8 +553,9 @@ impl HubView {
         run_async(load_cached, move |cached| {
             let Some(inner) = weak.upgrade() else { return };
             let stale = match cached {
-                Ok(Cached::Fresh(apps)) => {
+                Ok(Cached::Fresh(apps, left)) => {
                     inner.apps.replace(Rc::new(apps));
+                    inner.fresh_until.set(Instant::now().checked_add(left));
                     false
                 }
                 Ok(Cached::Stale(apps)) => {
@@ -560,6 +578,9 @@ impl HubView {
                     Ok(apps) => {
                         inner.apps.replace(Rc::new(apps));
                         inner.refresh_error.replace(None);
+                        inner
+                            .fresh_until
+                            .set(Instant::now().checked_add(appimage_hub::FEED_MAX_AGE));
                     }
                     Err(e) => {
                         inner.refresh_error.replace(Some(e));
@@ -1291,14 +1312,20 @@ mod tests {
 
     #[test]
     fn the_catalogue_is_loaded_again_until_it_succeeds() {
-        // (loading, attempted, have apps, last refresh failed)
-        assert!(should_load(false, false, false, false));
-        assert!(!should_load(true, false, false, false));
-        assert!(!should_load(true, true, false, true));
-        assert!(!should_load(false, true, true, false));
-        assert!(should_load(false, true, false, true));
-        assert!(should_load(false, true, true, true));
-        assert!(should_load(false, true, false, false));
+        // (loading, attempted, have apps, last refresh failed, expired)
+        assert!(should_load(false, false, false, false, false));
+        assert!(!should_load(true, false, false, false, false));
+        assert!(!should_load(true, true, false, true, false));
+        assert!(!should_load(false, true, true, false, false));
+        assert!(should_load(false, true, false, true, false));
+        assert!(should_load(false, true, true, true, false));
+        assert!(should_load(false, true, false, false, false));
+    }
+
+    #[test]
+    fn an_expired_catalogue_is_checked_again_unless_a_load_runs() {
+        assert!(should_load(false, true, true, false, true));
+        assert!(!should_load(true, true, true, false, true));
     }
 
     fn integrated(desktop: &str) -> AppImageApp {
@@ -1437,7 +1464,7 @@ mod tests {
         let Some(dir) = std::env::var_os("CAERUS_SCREENSHOT_DIR") else {
             return;
         };
-        let (Cached::Fresh(apps) | Cached::Stale(apps)) = load_cached() else {
+        let (Cached::Fresh(apps, _) | Cached::Stale(apps)) = load_cached() else {
             return;
         };
         crate::ui::run_on_gtk_thread(move || {

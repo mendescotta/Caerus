@@ -268,7 +268,8 @@ fn cache_dir() -> Option<PathBuf> {
 /// What the cache holds.
 #[derive(Debug)]
 pub enum Cached {
-    Fresh(Vec<HubApp>),
+    /// Younger than `FEED_MAX_AGE`, which it reaches after the duration.
+    Fresh(Vec<HubApp>, Duration),
     /// Older than `FEED_MAX_AGE`: shown while a newer one is fetched.
     Stale(Vec<HubApp>),
     Missing,
@@ -295,7 +296,7 @@ fn load_cached_in(dir: &Path, now: SystemTime) -> Cached {
         .and_then(|modified| now.duration_since(modified).ok())
         .unwrap_or_default();
     if age < FEED_MAX_AGE {
-        Cached::Fresh(apps)
+        Cached::Fresh(apps, FEED_MAX_AGE - age)
     } else {
         Cached::Stale(apps)
     }
@@ -830,7 +831,11 @@ mod tests {
         std::fs::write(dir.join(FEED_FILE), ONE_APP_FEED).unwrap();
         let now = std::time::SystemTime::now() + Duration::from_secs(3600);
         match load_cached_in(&dir, now) {
-            Cached::Fresh(apps) => assert_eq!(apps[0].name, "App"),
+            Cached::Fresh(apps, left) => {
+                assert_eq!(apps[0].name, "App");
+                assert!(left <= FEED_MAX_AGE - Duration::from_secs(3600));
+                assert!(left > FEED_MAX_AGE - Duration::from_secs(3700));
+            }
             other => panic!("expected Fresh, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -912,7 +917,7 @@ printf '%s' '{"items":[{"name":"One","links":[{"type":"GitHub","url":"me/one"}]}
         let apps = apps.unwrap();
         assert_eq!(apps.len(), 2);
         assert_eq!(apps[0].github, Some(("me".into(), "one".into())));
-        assert!(matches!(cached, Cached::Fresh(ref saved) if *saved == apps));
+        assert!(matches!(cached, Cached::Fresh(ref saved, _) if *saved == apps));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
