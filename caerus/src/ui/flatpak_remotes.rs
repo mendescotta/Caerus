@@ -379,6 +379,14 @@ pub fn show(
     add_row.append(&url_entry);
     add_row.append(&add_btn);
     outer.append(&add_row);
+    let name_error = gtk::Label::new(Some(
+        "Start the remote name with a letter or digit and use only letters, digits, '.', '_' or '-'.",
+    ));
+    name_error.add_css_class("error");
+    name_error.set_xalign(0.0);
+    name_error.set_wrap(true);
+    name_error.set_visible(false);
+    outer.append(&name_error);
 
     close_button(&outer, &dlg, 4);
     dlg.set_default_widget(Some(&add_btn));
@@ -395,16 +403,19 @@ pub fn show(
             let add_btn = add_btn.downgrade();
             let name_entry = name_entry.downgrade();
             let url_entry = url_entry.downgrade();
+            let name_error = name_error.downgrade();
             move || {
                 let (Some(add_btn), Some(name_entry), Some(url_entry)) =
                     (add_btn.upgrade(), name_entry.upgrade(), url_entry.upgrade())
                 else {
                     return;
                 };
-                add_btn.set_sensitive(valid_new_remote(
-                    name_entry.text().trim(),
-                    url_entry.text().trim(),
-                ));
+                let name = name_entry.text();
+                let name = name.trim();
+                add_btn.set_sensitive(valid_new_remote(name, url_entry.text().trim()));
+                if let Some(name_error) = name_error.upgrade() {
+                    name_error.set_visible(!name.is_empty() && !valid_remote_name(name));
+                }
             }
         };
         let update_for_url = update_add.clone();
@@ -465,9 +476,19 @@ pub fn show(
             let inner2 = inner.clone();
             let add_flathub2 = add_flathub_for_refresh.clone();
             let commands = vec![format!("FLATPAK_REMOTE_ADD {name} {url}")];
-            name_entry.set_text("");
-            url_entry.set_text("");
-            run_in_scope(&inner, &dlg, &commands, "Adding Remote", move |_success| {
+            let name_entry = name_entry.downgrade();
+            let url_entry = url_entry.downgrade();
+            run_in_scope(&inner, &dlg, &commands, "Adding Remote", move |success| {
+                if success {
+                    if let (Some(name_entry), Some(url_entry)) =
+                        (name_entry.upgrade(), url_entry.upgrade())
+                    {
+                        if name_entry.text().trim() == name && url_entry.text().trim() == url {
+                            name_entry.set_text("");
+                            url_entry.set_text("");
+                        }
+                    }
+                }
                 refresh(&inner2, &add_flathub2);
                 (inner2.on_changed)();
             });

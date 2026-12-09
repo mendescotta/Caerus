@@ -1,3 +1,4 @@
+pub mod accent;
 pub mod alternatives_dialog;
 #[cfg(feature = "appimage")]
 pub mod appimage_page;
@@ -6,12 +7,18 @@ pub mod appimage_page;
 pub mod appimage_page;
 pub mod apply_confirm;
 pub mod apply_dialog;
+pub mod config_files_dialog;
 pub mod custom_filters_dialog;
 pub mod deps_confirm;
 pub mod detail_pane;
 pub mod dialog_util;
 pub mod file_owner_dialog;
 pub mod filter_sidebar;
+#[cfg(feature = "firmware")]
+pub mod firmware_page;
+#[cfg(not(feature = "firmware"))]
+#[path = "firmware_page_stub.rs"]
+pub mod firmware_page;
 #[cfg(feature = "flatpak")]
 pub mod flatpak_page;
 #[cfg(not(feature = "flatpak"))]
@@ -25,6 +32,7 @@ pub mod history_dialog;
 pub mod package_list;
 pub mod remove_confirm;
 pub mod repo_manager;
+pub mod restart_card;
 pub mod theme;
 #[cfg(not(feature = "adwaita"))]
 pub mod toast;

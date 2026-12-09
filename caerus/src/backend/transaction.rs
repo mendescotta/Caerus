@@ -44,6 +44,8 @@ pub enum DisconnectReason {
 }
 
 struct Inner {
+    #[cfg(test)]
+    fixture_paths: RefCell<Option<(PathBuf, PathBuf)>>,
     stdin: RefCell<Option<ChildStdin>>,
     line_rx: RefCell<Option<mpsc::Receiver<String>>>,
     batches: RefCell<VecDeque<Batch>>,
@@ -61,6 +63,16 @@ struct Inner {
 #[derive(Clone)]
 pub struct Transaction {
     inner: Rc<Inner>,
+}
+
+/// Whether any command of a batch can write the native package database. The
+/// configuration-file verbs only touch files under `/etc` and the Flatpak
+/// verbs only touch Flatpak installations, so neither takes the guard.
+fn batch_touches_package_database(commands: &[String]) -> bool {
+    commands.iter().any(|command| {
+        let verb = command.split(' ').next().unwrap_or_default();
+        !verb.starts_with("CONFNEW_") && !verb.starts_with("FLATPAK_")
+    })
 }
 
 impl Transaction {
@@ -82,6 +94,8 @@ impl Transaction {
 
     fn without_poll() -> Self {
         let inner = Rc::new(Inner {
+            #[cfg(test)]
+            fixture_paths: RefCell::new(None),
             stdin: RefCell::new(None),
             line_rx: RefCell::new(None),
             batches: RefCell::new(VecDeque::new()),
@@ -96,6 +110,13 @@ impl Transaction {
         });
 
         Self { inner }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_fixture(launcher: PathBuf, helper: PathBuf) -> Self {
+        let txn = Self::new();
+        *txn.inner.fixture_paths.borrow_mut() = Some((launcher, helper));
+        txn
     }
 
     fn next_id(&self) -> u64 {
@@ -163,6 +184,16 @@ impl Transaction {
             on_finished(true);
             return;
         }
+        // A helper batch that writes the native package database is a
+        // Caerus-run transaction: the watcher must not mistake its writes for
+        // outside changes. Configuration-file and Flatpak-only batches never
+        // touch it, so a pending external change must survive them.
+        let txn = batch_touches_package_database(&commands)
+            .then(crate::backend::db_watch::TxnGuard::begin);
+        let on_finished = move |ok: bool| {
+            drop(txn);
+            on_finished(ok);
+        };
         self.inner.batches.borrow_mut().push_back(Batch {
             commands: commands.into(),
             on_finished: Some(Box::new(on_finished)),
@@ -257,17 +288,25 @@ impl Transaction {
         (is_executable(&fixed) && helper_is_trusted(&fixed, false)).then_some(fixed)
     }
 
-    fn spawn_helper(&self) -> bool {
-        let Some(helper_path) = Self::find_helper_path() else {
-            self.emit_log("ERROR caerus-helper not found");
-            return false;
-        };
-        // Hand pkexec the path that was checked, not a symlink that could be
-        // repointed between the check and the launch.
+    fn launch_paths(&self) -> Result<(PathBuf, PathBuf), &'static str> {
+        #[cfg(test)]
+        if let Some(paths) = self.inner.fixture_paths.borrow().as_ref() {
+            return Ok(paths.clone());
+        }
+        let helper_path = Self::find_helper_path().ok_or("ERROR caerus-helper not found")?;
+        // Hand pkexec the resolved path that was checked.
         let helper_path = std::fs::canonicalize(&helper_path).unwrap_or(helper_path);
-        let Some(pkexec_path) = Self::find_pkexec_path() else {
-            self.emit_log("ERROR pkexec not found");
-            return false;
+        let launcher = Self::find_pkexec_path().ok_or("ERROR pkexec not found")?;
+        Ok((launcher, helper_path))
+    }
+
+    fn spawn_helper(&self) -> bool {
+        let (pkexec_path, helper_path) = match self.launch_paths() {
+            Ok(paths) => paths,
+            Err(message) => {
+                self.emit_log(message);
+                return false;
+            }
         };
 
         let mut cmd = Command::new(&pkexec_path);
@@ -331,6 +370,7 @@ impl Transaction {
                 // Same ordering as above: the helper exits on stdin EOF,
                 // not on a signal this unprivileged process can send it.
                 drop(stdin);
+                drop(line_rx);
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = out_handle.join();
@@ -643,12 +683,24 @@ fn owner_is_trusted(owner: u32, current_user: u32, allow_user_owned: bool) -> bo
 }
 
 fn helper_is_trusted(path: &Path, allow_user_owned: bool) -> bool {
-    use std::os::unix::fs::MetadataExt;
     // Unreadable IDs trust only root-owned helpers.
     let current_user = crate::backend::proc_ids::uids().map_or(0, |(_, effective)| effective);
+    helper_is_trusted_under(path, Path::new("/"), current_user, allow_user_owned)
+}
+
+fn helper_is_trusted_under(
+    path: &Path,
+    root: &Path,
+    current_user: u32,
+    allow_user_owned: bool,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
     let Ok(resolved) = std::fs::canonicalize(path) else {
         return false;
     };
+    if !resolved.starts_with(root) {
+        return false;
+    }
     let trusted_owner =
         |m: &std::fs::Metadata| owner_is_trusted(m.uid(), current_user, allow_user_owned);
     let Ok(file) = std::fs::metadata(&resolved) else {
@@ -657,10 +709,15 @@ fn helper_is_trusted(path: &Path, allow_user_owned: bool) -> bool {
     if !file.is_file() || !trusted_owner(&file) || file.mode() & 0o022 != 0 {
         return false;
     }
-    resolved.ancestors().skip(1).all(|dir| {
-        std::fs::metadata(dir)
-            .is_ok_and(|m| trusted_owner(&m) && (m.mode() & 0o022 == 0 || m.mode() & 0o1000 != 0))
-    })
+    resolved
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(root))
+        .all(|dir| {
+            std::fs::metadata(dir).is_ok_and(|m| {
+                trusted_owner(&m) && (m.mode() & 0o022 == 0 || m.mode() & 0o1000 != 0)
+            })
+        })
 }
 
 fn command_is_safe(command: &str) -> bool {
@@ -693,6 +750,54 @@ impl crate::backend::session::Session for Transaction {
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn configuration_file_batches_do_not_suppress_database_events() {
+        let confnew = |v: &str| format!("{v} /etc/a.conf.new-1_1 1:2:3:4:5");
+        assert!(!batch_touches_package_database(&[confnew(
+            "CONFNEW_DISCARD"
+        )]));
+        assert!(!batch_touches_package_database(&[
+            confnew("CONFNEW_ACCEPT"),
+            confnew("CONFNEW_DISCARD")
+        ]));
+        assert!(batch_touches_package_database(&[
+            "INSTALL hello".to_string()
+        ]));
+        assert!(batch_touches_package_database(&[
+            confnew("CONFNEW_ACCEPT"),
+            "REMOVE hello".to_string()
+        ]));
+    }
+
+    #[test]
+    fn flatpak_only_batches_leave_pending_database_events_intact() {
+        use crate::backend::db_watch::{txn_activity, ChangeTracker, Step};
+        let flatpak = |v: &str| format!("{v} flathub org.example.App");
+        assert!(!batch_touches_package_database(&[flatpak(
+            "FLATPAK_INSTALL"
+        )]));
+        assert!(!batch_touches_package_database(&[
+            flatpak("FLATPAK_UPDATE"),
+            flatpak("FLATPAK_REMOVE"),
+            "FLATPAK_REMOTE_ADD flathub https://example.org/f.flatpakrepo".to_string(),
+        ]));
+        assert!(batch_touches_package_database(&[
+            flatpak("FLATPAK_UPDATE"),
+            "UPDATE hello".to_string()
+        ]));
+
+        let tracker = ChangeTracker::default();
+        let activity = txn_activity();
+        assert!(tracker.on_event(0, &activity));
+        let txn = Transaction::without_poll();
+        // Busy: the batch is queued without spawning a helper.
+        txn.inner.state.set(TxnState::Busy);
+        txn.run_batch(vec![flatpak("FLATPAK_UPDATE")], |_| {});
+        assert!(!activity.running());
+        assert_eq!(activity.last_end(), None);
+        assert_eq!(tracker.step(60_000, &activity, false), Step::Reload);
+    }
 
     #[test]
     fn stderr_cannot_complete_or_advance_a_batch() {
@@ -835,6 +940,12 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    fn fixture_helper_is_trusted(root: &Path, path: &Path, allow_user_owned: bool) -> bool {
+        let root = root.canonicalize().unwrap();
+        let (_, effective) = crate::backend::proc_ids::uids().unwrap();
+        helper_is_trusted_under(path, &root, effective, allow_user_owned)
+    }
+
     #[test]
     fn world_writable_helper_is_not_trusted() {
         let scratch = Scratch::new("helper-trust");
@@ -843,10 +954,10 @@ mod tests {
         let helper = dir.join("caerus-helper");
         std::fs::write(&helper, "").unwrap();
         chmod(&helper, 0o755);
-        assert!(helper_is_trusted(&helper, true));
+        assert!(fixture_helper_is_trusted(dir, &helper, true));
         chmod(&helper, 0o757);
-        assert!(!helper_is_trusted(&helper, true));
-        assert!(!helper_is_trusted(&dir.join("missing"), true));
+        assert!(!fixture_helper_is_trusted(dir, &helper, true));
+        assert!(!fixture_helper_is_trusted(dir, &dir.join("missing"), true));
     }
 
     #[test]
@@ -856,9 +967,12 @@ mod tests {
         chmod(&scratch.0, 0o755);
         std::fs::write(&helper, "").unwrap();
         chmod(&helper, 0o755);
-        assert!(helper_is_trusted(&helper, true));
+        assert!(fixture_helper_is_trusted(&scratch.0, &helper, true));
         let owner = std::fs::metadata(&helper).unwrap().uid();
-        assert_eq!(helper_is_trusted(&helper, false), owner == 0);
+        assert_eq!(
+            fixture_helper_is_trusted(&scratch.0, &helper, false),
+            owner == 0
+        );
     }
 
     #[test]
@@ -878,9 +992,9 @@ mod tests {
         std::fs::write(&helper, "").unwrap();
         chmod(&helper, 0o755);
         chmod(&scratch.0, 0o755);
-        assert!(helper_is_trusted(&helper, true));
+        assert!(fixture_helper_is_trusted(&scratch.0, &helper, true));
         chmod(&scratch.0, 0o777);
-        assert!(!helper_is_trusted(&helper, true));
+        assert!(!fixture_helper_is_trusted(&scratch.0, &helper, true));
     }
 
     #[test]

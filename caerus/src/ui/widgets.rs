@@ -4,6 +4,71 @@
 
 use gtk::prelude::*;
 
+/// `url` if it is safe to turn into a clickable link: http or https with a
+/// non-empty host, a valid port, valid escapes and no whitespace or control
+/// bytes. Anything else (other schemes such as `file:` or `javascript:`, no
+/// host, unparsable) is `None` and should be shown as plain text. Use it for
+/// every URL that comes from package or AppStream metadata.
+pub fn web_url(url: &str) -> Option<&str> {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let uri = gtk::glib::Uri::parse(url, gtk::glib::UriFlags::NONE).ok()?;
+    let scheme = uri.scheme();
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let host = uri.host()?;
+    if host.is_empty() {
+        return None;
+    }
+    if host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err() {
+        return None;
+    }
+    let port = uri.port();
+    (port == -1 || (1..=65535).contains(&port)).then_some(url)
+}
+
+/// Text of a rejected URL made safe to show in a label: control characters
+/// (including NUL, which GTK would truncate at or panic on) become visible
+/// `\u{..}` escapes.
+pub fn display_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(any(feature = "flatpak", feature = "firmware"))]
+/// A wrapping, selectable, non-clickable label for text that is not a link.
+pub fn plain_url_label(text: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(&display_escape(text)));
+    label.set_selectable(true);
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    label.set_max_width_chars(48);
+    label
+}
+
+/// A link button for a validated URL, or a selectable plain label for one
+/// that fails `web_url`.
+#[cfg(any(feature = "flatpak", feature = "firmware"))]
+pub fn link_or_text(url: &str, label: &str) -> gtk::Widget {
+    if let Some(url) = web_url(url) {
+        gtk::LinkButton::with_label(url, label).upcast()
+    } else {
+        let text = plain_url_label(&format!("{label}: {url}"));
+        text.add_css_class("dim-label");
+        text.upcast()
+    }
+}
+
 /// Page heading with a subtitle line underneath.
 #[derive(Clone)]
 pub struct PageHeader {
@@ -178,4 +243,63 @@ pub fn set_pill(pill: &gtk::Label, text: &str, kind: PillKind) {
         pill.add_css_class(kind.class());
     }
     pill.set_text(text);
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::{display_escape, web_url};
+
+    #[test]
+    fn accepts_http_and_https() {
+        for u in [
+            "https://example.org",
+            "http://example.org/",
+            "HTTPS://Example.org/a?b=c#d",
+            "https://example.org:8080/x",
+            "https://user@example.org/",
+            "http://127.0.0.1:3000",
+            "http://[::1]:80/",
+            "https://example.org/%41?q=%20",
+        ] {
+            assert_eq!(web_url(u), Some(u), "{u}");
+        }
+    }
+
+    #[test]
+    fn rejects_everything_else() {
+        for u in [
+            "",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,hi",
+            "ftp://example.org/",
+            "example.org",
+            "https://",
+            "https:///path",
+            "http://:80/",
+            "http://user@/x",
+            "http://[]/",
+            "https://exa mple.org",
+            " https://example.org",
+            "https://example.org/\n",
+            "https://example.org/\x07",
+            "https://example.org/\x7f",
+            "https://example.org/a b",
+            "https://example.org:abc/",
+            "https://example.org:0/",
+            "https://example.org:70000/",
+            "https://[not-ip]/",
+            "https://[1.2.3.4]/",
+            "https://example.org/%zz",
+        ] {
+            assert_eq!(web_url(u), None, "{u:?}");
+        }
+    }
+
+    #[test]
+    fn display_escape_keeps_text_after_nul() {
+        let shown = display_escape("https://a/\0tail\n");
+        assert_eq!(shown, "https://a/\\u{0}tail\\u{a}");
+        assert!(!shown.contains('\0'));
+    }
 }

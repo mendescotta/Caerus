@@ -2,6 +2,7 @@
 use super::appimage_page::AppImagePage;
 use super::catalog::CATALOG;
 use super::discover::Discover;
+use super::firmware_page::FirmwarePage;
 use super::flatpak_page::FlatpakPage;
 use super::updates_page::{UpdatesPage, UpgradeRequest};
 use crate::backend::appimage::AppImageStore;
@@ -29,6 +30,9 @@ pub struct Workflows {
     // Never read: held so the page lives as long as the window.
     #[allow(dead_code)]
     pub appimage_page: AppImagePage,
+    // Never read: held so the page lives as long as the window.
+    #[allow(dead_code)]
+    pub firmware_page: FirmwarePage,
     open_package: PackageCallback,
 }
 
@@ -58,6 +62,7 @@ impl Workflows {
         let flatpak_page =
             flatpak.map(|store| FlatpakPage::new(store, flatpak_system_session, flatpak_scope));
         let appimage_page = AppImagePage::new(appimage);
+        let firmware_page = FirmwarePage::new();
         let mut entries = vec![
             ("packages", "Packages"),
             ("updates", "Updates"),
@@ -69,6 +74,8 @@ impl Workflows {
         if crate::backend::appimage::appimage_available() {
             entries.push(("appimage", "AppImages"));
         }
+        // Added hidden: the page shows its button once fwupd is found.
+        entries.push(("firmware", "Firmware"));
         for (name, label) in entries {
             let button = match name {
                 "updates" => updates_button.clone(),
@@ -97,8 +104,17 @@ impl Workflows {
                     }
                 }
             });
+            if name == "firmware" {
+                // Hidden until the probe finds fwupd.
+                button.set_visible(false);
+                firmware_page.connect_available({
+                    let button = button.clone();
+                    move || button.set_visible(true)
+                });
+            }
             navigation.append(&button);
         }
+        firmware_page.start_probe();
         stack.connect_visible_child_name_notify(|stack| {
             let weak = stack.downgrade();
             glib::idle_add_local_once(move || {
@@ -122,6 +138,7 @@ impl Workflows {
             stack.add_named(page.widget(), Some("flatpak"));
         }
         stack.add_named(appimage_page.widget(), Some("appimage"));
+        stack.add_named(firmware_page.widget(), Some("firmware"));
         Self {
             stack,
             navigation,
@@ -133,6 +150,7 @@ impl Workflows {
             discovery,
             flatpak_page,
             appimage_page,
+            firmware_page,
             open_package,
         }
     }
@@ -459,7 +477,10 @@ mod tests {
             crate::ui::detail_pane::smoke_test_metadata_replies();
             crate::ui::window::smoke_test_compact_layout();
             #[cfg(feature = "xbps")]
-            crate::ui::window::smoke_test_partial_inventory();
+            {
+                crate::ui::window::smoke_test_partial_inventory();
+                crate::ui::window::smoke_test_pending_review();
+            }
             crate::ui::apply_confirm::smoke_test_incomplete_previews();
             crate::ui::apply_dialog::smoke_test_transaction_history();
         });

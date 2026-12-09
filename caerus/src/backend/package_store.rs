@@ -241,6 +241,18 @@ impl PackageStore {
         })
     }
 
+    /// A store whose worker answers every reload with `packages`.
+    #[cfg(all(test, feature = "xbps"))]
+    pub(crate) fn repeating_fixture(packages: Vec<Package>) -> Self {
+        Self::with_worker(move |commands, results| {
+            while let Ok(Cmd::Reload) = commands.recv() {
+                if results.send(LoadResult::Ok(packages.clone())).is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
     pub fn list(&self) -> gio::ListStore {
         self.inner.list.clone()
     }
