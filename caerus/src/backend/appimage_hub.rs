@@ -109,17 +109,25 @@ fn parse_app(item: &serde_json::Value) -> Option<HubApp> {
 fn plain_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
+    // Once no `>` follows, none follows any later `<` either: searching
+    // again at each one would be quadratic in a malformed description.
+    let mut closing_left = true;
     while let Some(c) = rest.chars().next() {
-        if c == '<' {
+        if c == '<' && closing_left {
             let after = &rest[1..];
             let starts_tag = after
                 .chars()
                 .next()
                 .is_some_and(|n| n == '/' || n.is_ascii_alphabetic());
-            if let (true, Some(end)) = (starts_tag, after.find('>')) {
-                out.push(' ');
-                rest = &after[end + 1..];
-                continue;
+            if starts_tag {
+                match after.find('>') {
+                    Some(end) => {
+                        out.push(' ');
+                        rest = &after[end + 1..];
+                        continue;
+                    }
+                    None => closing_left = false,
+                }
             }
         } else if c == '&' {
             if let Some((decoded, len)) = entity(rest) {
@@ -708,6 +716,17 @@ mod tests {
         let apps =
             parse_feed(br#"{"items":[{"name":"A","description":"<p>Hi &amp; bye</p>"}]}"#).unwrap();
         assert_eq!(apps[0].description, "Hi & bye");
+    }
+
+    #[test]
+    fn unterminated_tags_stay_literal_text() {
+        assert_eq!(plain_text("a <b c &amp; <i d"), "a <b c & <i d");
+        assert_eq!(plain_text("<p>x</p> <b y"), "x <b y");
+        // Many openings without a `>`: linear, not one scan per opening.
+        let long = "<a ".repeat(200_000);
+        let start = std::time::Instant::now();
+        assert_eq!(plain_text(&long), long.trim_end());
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
