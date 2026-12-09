@@ -35,13 +35,22 @@ pub struct HubApp {
     pub project_url: Option<String>,
 }
 
+/// A feed string without NUL characters: JSON allows `\u0000`, but GTK
+/// takes C strings, and glib's conversion panics on (or truncates at) an
+/// interior NUL. Empty or blank strings are dropped.
+fn clean(s: &str) -> Option<String> {
+    let s = s.trim();
+    let s = if s.contains('\0') {
+        s.replace('\0', "")
+    } else {
+        s.to_owned()
+    };
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_owned())
+}
+
 fn text(value: &serde_json::Value, key: &str) -> Option<String> {
-    value
-        .get(key)?
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    clean(value.get(key)?.as_str()?)
 }
 
 /// `"owner/repo"`, both valid GitHub names.
@@ -76,9 +85,7 @@ fn parse_app(item: &serde_json::Value) -> Option<HubApp> {
                 values
                     .iter()
                     .filter_map(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
+                    .filter_map(clean)
                     .collect()
             })
             .unwrap_or_default()
@@ -701,6 +708,27 @@ mod tests {
         let apps =
             parse_feed(br#"{"items":[{"name":"A","description":"<p>Hi &amp; bye</p>"}]}"#).unwrap();
         assert_eq!(apps[0].description, "Hi & bye");
+    }
+
+    #[test]
+    fn feed_strings_lose_interior_nuls() {
+        let apps = parse_feed(
+            br#"{"items":[
+                {"name":"Ap\u0000p","description":"<p>D\u0000esc &#0;</p>",
+                 "categories":["Util\u0000ity","\u0000"],
+                 "links":[{"type":"Download","url":"https://e\u0000xample.com/dl"}]},
+                {"name":"\u0000"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].name, "App");
+        assert_eq!(apps[0].description, "Desc &#0;");
+        assert_eq!(apps[0].categories, ["Utility"]);
+        assert_eq!(
+            apps[0].project_url.as_deref(),
+            Some("https://example.com/dl")
+        );
     }
 
     #[test]
