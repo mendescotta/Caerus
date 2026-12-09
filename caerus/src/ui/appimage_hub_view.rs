@@ -3,8 +3,8 @@
 
 use crate::backend::appimage::AppImageApp;
 use crate::backend::appimage_hub::{
-    self, cached_icon, candidate_assets, installed_app, load_cached, prepare_install, search,
-    Cached, HubApp, PreparedInstall, RESULT_LIMIT,
+    self, cached_icon, candidate_assets, installed_app, load_cached, prepare_install,
+    product_assets, search, Cached, HubApp, PreparedInstall, RESULT_LIMIT,
 };
 use crate::backend::appimage_update::{fetch_release, ReleaseAsset, UpdateProgress};
 use crate::ui::dialog_util::run_async;
@@ -38,7 +38,7 @@ fn row_action(app: &HubApp, installed: bool) -> RowAction {
 
 type Progress = Arc<Mutex<Option<UpdateProgress>>>;
 
-/// An install's state, kept by repository so it survives re-rendering.
+/// An install's state, kept by `repo_key` so it survives re-rendering.
 enum Job {
     Running(Progress),
     Failed(String),
@@ -52,7 +52,7 @@ enum Job {
     },
 }
 
-/// The app installed from the repository `key` in this session, if any.
+/// The app installed for the job `key` in this session, if any.
 fn installed_job<'a>(jobs: &'a HashMap<String, Job>, key: &str) -> Option<&'a AppImageApp> {
     match jobs.get(key) {
         Some(Job::Installed { app, .. }) => Some(app),
@@ -173,10 +173,32 @@ impl<W> IconQueue<W> {
     }
 }
 
+/// An install job's key: the repository and the feed entry, since one
+/// repository can publish several of the feed's products.
 fn repo_key(app: &HubApp) -> Option<String> {
-    app.github
-        .as_ref()
-        .map(|(owner, repo)| format!("{}/{}", owner.to_lowercase(), repo.to_lowercase()))
+    app.github.as_ref().map(|(owner, repo)| {
+        format!(
+            "{}/{}#{}",
+            owner.to_lowercase(),
+            repo.to_lowercase(),
+            app.name
+        )
+    })
+}
+
+/// The names of the feed entries sharing `app`'s repository, `app`'s own
+/// included.
+fn products(inner: &Inner, app: &HubApp) -> Vec<String> {
+    let apps = inner.apps.borrow();
+    let mut names: Vec<String> = apps
+        .iter()
+        .filter(|other| appimage_hub::same_repo(other, app))
+        .map(|other| other.name.clone())
+        .collect();
+    if !names.contains(&app.name) {
+        names.push(app.name.clone());
+    }
+    names
 }
 
 struct Inner {
@@ -682,7 +704,9 @@ fn refresh(inner: &Rc<Inner>) {
 /// The integrated app a result stands for: one updating from its
 /// repository, or one installed from it in this session.
 fn installed_for(inner: &Inner, app: &HubApp) -> Option<AppImageApp> {
-    if let Some(found) = installed_app(app, &inner.integrated.borrow()) {
+    let products = products(inner, app);
+    let products: Vec<&str> = products.iter().map(String::as_str).collect();
+    if let Some(found) = installed_app(app, &products, &inner.integrated.borrow()) {
         return Some(found.clone());
     }
     let key = repo_key(app)?;
@@ -1028,6 +1052,7 @@ fn start_install(inner: &Rc<Inner>, app: &HubApp, parts: &RowParts) {
     if matches!(inner.jobs.borrow().get(&key), Some(Job::Running(_))) {
         return;
     }
+    let products = products(inner, app);
     let progress: Progress = Arc::default();
     inner
         .jobs
@@ -1048,10 +1073,12 @@ fn start_install(inner: &Rc<Inner>, app: &HubApp, parts: &RowParts) {
             };
             let names: Vec<String> = assets.iter().map(|a| a.name.clone()).collect();
             let arch = std::env::consts::ARCH;
-            let candidates: Vec<ReleaseAsset> = candidate_assets(&assets, arch)
-                .into_iter()
-                .cloned()
-                .collect();
+            let products: Vec<&str> = products.iter().map(String::as_str).collect();
+            let candidates: Vec<ReleaseAsset> =
+                product_assets(&candidate_assets(&assets, arch), &app.name, &products)
+                    .into_iter()
+                    .cloned()
+                    .collect();
             let (owner, repo) = app.github.clone().unwrap_or_default();
             let job = Install {
                 weak,

@@ -546,14 +546,94 @@ pub fn fallback_source(
     })
 }
 
-/// The integrated app that updates from `app`'s repository, if any.
-pub fn installed_app<'a>(app: &HubApp, integrated: &'a [AppImageApp]) -> Option<&'a AppImageApp> {
+/// Whether `a` and `b` name the same GitHub repository.
+pub fn same_repo(a: &HubApp, b: &HubApp) -> bool {
+    match (&a.github, &b.github) {
+        (Some((ao, ar)), Some((bo, br))) => {
+            ao.eq_ignore_ascii_case(bo) && ar.eq_ignore_ascii_case(br)
+        }
+        _ => false,
+    }
+}
+
+/// A product name as it shows up in file names: lowercase letters and
+/// digits only (`Player432Hz-3.0` → `player432hz30`).
+fn product_word(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// A feed entry's name as a product word, without a trailing version
+/// (`Player432Hz-3.0` is the hub's entry for version 3 of `Player432Hz`,
+/// whose files are `Player432Hz-3.1-…`).
+fn name_word(name: &str) -> String {
+    let trimmed = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let name = match trimmed.strip_suffix(['-', '_', ' ']) {
+        Some(base) if trimmed.len() < name.len() && !base.is_empty() => base,
+        _ => name,
+    };
+    product_word(name)
+}
+
+/// Whether the release file (or pattern) `file` belongs to the product
+/// `name`, one of the feed entries `products` that share its repository
+/// (`name` included). Some repositories publish several products
+/// (`Converter432Hz` and `Player432Hz-3.0`; `Firefox` and `Firefox_ESR`):
+/// a file belongs to the products with the longest name it contains. A file
+/// naming none of them, or a repository with one product, belongs to all.
+pub fn belongs_to(file: &str, name: &str, products: &[&str]) -> bool {
+    let file = product_word(file);
+    let longest = |names: &mut dyn Iterator<Item = &str>| {
+        names
+            .map(name_word)
+            .filter(|word| !word.is_empty() && file.contains(word.as_str()))
+            .map(|word| word.len())
+            .max()
+    };
+    match longest(&mut products.iter().copied()) {
+        None => true,
+        Some(best) => longest(&mut std::iter::once(name)) == Some(best),
+    }
+}
+
+/// The candidates that belong to `name` among `products` (see
+/// `belongs_to`); all of them when none does, so a product whose files
+/// carry another name can still be installed.
+pub fn product_assets<'a>(
+    candidates: &[&'a ReleaseAsset],
+    name: &str,
+    products: &[&str],
+) -> Vec<&'a ReleaseAsset> {
+    let own: Vec<_> = candidates
+        .iter()
+        .copied()
+        .filter(|asset| belongs_to(&asset.name, name, products))
+        .collect();
+    if own.is_empty() {
+        candidates.to_vec()
+    } else {
+        own
+    }
+}
+
+/// The integrated app that updates from `app`'s repository, if any. When
+/// the repository publishes several of the feed's `products`, only an app
+/// whose recorded asset pattern belongs to `app` counts.
+pub fn installed_app<'a>(
+    app: &HubApp,
+    products: &[&str],
+    integrated: &'a [AppImageApp],
+) -> Option<&'a AppImageApp> {
     let (owner, repo) = app.github.as_ref()?;
     integrated.iter().find(|installed| {
         matches!(
             parse_update_source(&installed.update_source),
-            UpdateSource::GitHub { owner: o, repo: r, .. }
-                if o.eq_ignore_ascii_case(owner) && r.eq_ignore_ascii_case(repo)
+            UpdateSource::GitHub { owner: o, repo: r, asset_glob, .. }
+                if o.eq_ignore_ascii_case(owner)
+                    && r.eq_ignore_ascii_case(repo)
+                    && belongs_to(&asset_glob, &app.name, products)
         )
     })
 }
@@ -1086,13 +1166,75 @@ printf '%s' '{"items":[{"name":"One","links":[{"type":"GitHub","url":"me/one"}]}
             github: Some(("me".into(), "app".into())),
             ..app("App", "", &[])
         };
-        assert!(installed_app(&hub, &integrated).is_some());
-        assert!(installed_app(&app("App", "", &[]), &integrated).is_none());
+        assert!(installed_app(&hub, &["App"], &integrated).is_some());
+        assert!(installed_app(&app("App", "", &[]), &["App"], &integrated).is_none());
         let other = HubApp {
             github: Some(("me".into(), "other".into())),
             ..app("Other", "", &[])
         };
-        assert!(installed_app(&other, &integrated).is_none());
+        assert!(installed_app(&other, &["Other"], &integrated).is_none());
+    }
+
+    #[test]
+    fn products_sharing_a_repository_keep_their_own_files() {
+        let products = ["Converter432Hz", "Player432Hz-3.0", "YangDownloader"];
+        let file = "Converter432Hz-3.1-x64.AppImage";
+        assert!(belongs_to(file, "Converter432Hz", &products));
+        assert!(!belongs_to(file, "Player432Hz-3.0", &products));
+        // The longest name wins: Firefox ESR's file is not Firefox's.
+        let firefox = ["Firefox", "Firefox_ESR"];
+        assert!(belongs_to(
+            "firefox-esr-115.AppImage",
+            "Firefox_ESR",
+            &firefox
+        ));
+        assert!(!belongs_to("firefox-esr-115.AppImage", "Firefox", &firefox));
+        assert!(belongs_to("firefox-120.AppImage", "Firefox", &firefox));
+        // Naming no product, or one product per repository: everyone's.
+        assert!(belongs_to("app-x86_64.AppImage", "Firefox", &firefox));
+        assert!(belongs_to("Other-1.AppImage", "App", &["App"]));
+        // The same product listed twice under different spellings.
+        assert!(belongs_to("cric-1.AppImage", "CRIC", &["CRIC", "cric"]));
+
+        let assets: Vec<ReleaseAsset> = [
+            "Converter432Hz-3.1-x64.AppImage",
+            "Player432Hz-3.1-x64.AppImage",
+        ]
+        .into_iter()
+        .map(asset)
+        .collect();
+        let all: Vec<&ReleaseAsset> = assets.iter().collect();
+        assert_eq!(
+            names(&product_assets(&all, "Player432Hz-3.0", &products)),
+            ["Player432Hz-3.1-x64.AppImage"]
+        );
+        // The hub's versioned entry names its files without the version.
+        assert!(belongs_to(
+            "Player432Hz-3.1-x64.AppImage",
+            "Player432Hz-3.0",
+            &products
+        ));
+        assert!(!belongs_to(
+            "Player432Hz-*-x64.AppImage",
+            "Converter432Hz",
+            &products
+        ));
+        assert_eq!(name_word("python3"), "python3");
+        assert_eq!(name_word("Player432Hz-3.0"), "player432hz");
+        assert_eq!(name_word("-3.0"), "30");
+        // A product none of whose files carry its name sees them all.
+        assert_eq!(product_assets(&all, "YangDownloader", &products).len(), 2);
+
+        let integrated = vec![AppImageApp {
+            update_source: "github:me/apps@latest:Converter432Hz-*-x64.AppImage".into(),
+            ..Default::default()
+        }];
+        let hub = |name: &str| HubApp {
+            github: Some(("me".into(), "apps".into())),
+            ..app(name, "", &[])
+        };
+        assert!(installed_app(&hub("Converter432Hz"), &products, &integrated).is_some());
+        assert!(installed_app(&hub("Player432Hz-3.0"), &products, &integrated).is_none());
     }
 
     #[test]
