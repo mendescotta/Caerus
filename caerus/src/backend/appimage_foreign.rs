@@ -137,8 +137,10 @@ impl Places {
     }
 }
 
-/// The AppImages Caerus does not manage, by name.
-pub fn scan_user() -> Vec<ForeignAppImage> {
+/// The AppImages Caerus does not manage, by name. Fails when a folder it
+/// looks in exists but cannot be read: a partial list could leave
+/// launchers and links behind when one is taken over.
+pub fn scan_user() -> Result<Vec<ForeignAppImage>, String> {
     let managed: Vec<PathBuf> = list_integrated()
         .iter()
         .filter_map(|app| app.appimage_path.canonicalize().ok())
@@ -147,8 +149,9 @@ pub fn scan_user() -> Vec<ForeignAppImage> {
 }
 
 /// The AppImages under `places` that are not in `managed` (resolved paths
-/// of the AppImages Caerus manages), by name.
-pub fn scan(places: &Places, managed: &[PathBuf]) -> Vec<ForeignAppImage> {
+/// of the AppImages Caerus manages), by name. A missing folder counts as
+/// empty; one that cannot be read is an error.
+pub fn scan(places: &Places, managed: &[PathBuf]) -> Result<Vec<ForeignAppImage>, String> {
     let mut found: BTreeMap<PathBuf, ForeignAppImage> = BTreeMap::new();
     let destination = places.destination.canonicalize().ok();
     let icon_themes: Vec<PathBuf> = places
@@ -180,7 +183,7 @@ pub fn scan(places: &Places, managed: &[PathBuf]) -> Vec<ForeignAppImage> {
         )
     };
     let mut launcher_entries = Vec::new();
-    for launcher in sorted_entries(&places.applications) {
+    for launcher in sorted_entries(&places.applications)? {
         if launcher.extension().and_then(|e| e.to_str()) != Some("desktop")
             || !launcher.symlink_metadata().is_ok_and(|m| m.is_file())
         {
@@ -199,7 +202,7 @@ pub fn scan(places: &Places, managed: &[PathBuf]) -> Vec<ForeignAppImage> {
         launcher_entries.push((real, launcher, contents));
     }
     for folder in &places.folders {
-        for path in sorted_entries(folder) {
+        for path in sorted_entries(folder)? {
             let is_link = path
                 .symlink_metadata()
                 .is_ok_and(|m| m.file_type().is_symlink());
@@ -267,7 +270,7 @@ pub fn scan(places: &Places, managed: &[PathBuf]) -> Vec<ForeignAppImage> {
         })
         .collect();
     apps.sort_by_cached_key(|app| app.name.to_lowercase());
-    apps
+    Ok(apps)
 }
 
 /// The absolute program a launcher starts (from `Exec=`, else `TryExec=`).
@@ -394,7 +397,7 @@ pub struct Adopted {
 /// user confirmed. `allow_runtime` is consent to run the AppImage to read
 /// its launcher, when nothing else can.
 pub fn adopt(found: &ForeignAppImage, allow_runtime: bool) -> Result<Adopted, String> {
-    let current = scan_user()
+    let current = scan_user()?
         .into_iter()
         .find(|app| app.path == found.path)
         .ok_or_else(|| format!("{} is no longer there", found.path.display()))?;
@@ -472,12 +475,20 @@ fn repoint_link(link: &Path, old: &Path, new: &Path) -> Result<(), String> {
         })
 }
 
-fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map(|entries| entries.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
+/// The entries of `dir`, sorted; none when it does not exist.
+fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let failed = |e: std::io::Error| format!("could not read {}: {e}", dir.display());
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(failed(e)),
+    };
+    let mut paths = entries
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(failed)?;
     paths.sort();
-    paths
+    Ok(paths)
 }
 
 /// A key's raw value in the `[Desktop Entry]` group (not localized).
@@ -760,7 +771,7 @@ mod tests {
             icon_themes: vec![root.join("share/icons"), root.join(".icons")],
         };
         let managed = vec![managed.canonicalize().unwrap()];
-        let found = scan(&places, &managed);
+        let found = scan(&places, &managed).unwrap();
         let names: Vec<&str> = found.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(
             names,
@@ -833,7 +844,7 @@ mod tests {
         let link = home.join(".local/bin/fixture");
         std::os::unix::fs::symlink(&app, &link).unwrap();
 
-        let found = scan_user();
+        let found = scan_user().unwrap();
         assert_eq!(found.len(), 1, "{found:?}");
         let adopted = adopt(&found[0], true).unwrap();
         assert!(adopted.warnings.is_empty(), "{:?}", adopted.warnings);
@@ -847,7 +858,7 @@ mod tests {
         assert_eq!(std::fs::read_link(&link).unwrap(), new);
         let handler_text = std::fs::read_to_string(&handler).unwrap();
         assert!(handler_text.contains(&new.display().to_string()));
-        assert!(scan_user().is_empty(), "nothing is left unmanaged");
+        assert!(scan_user().unwrap().is_empty(), "nothing is left unmanaged");
         assert_eq!(list_integrated().len(), 1);
     }
 
@@ -900,6 +911,27 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_cannot_be_read_fails_the_scan() {
+        let root = temp_dir("unreadable");
+        let places = |applications: PathBuf| Places {
+            destination: root.join("Applications"),
+            applications,
+            folders: vec![root.join("missing")],
+            mimeapps: Vec::new(),
+            icon_themes: Vec::new(),
+        };
+        // Missing folders are empty.
+        assert_eq!(scan(&places(root.join("nothing")), &[]), Ok(Vec::new()));
+        // One that exists but cannot be listed (here a file, so this
+        // holds as root too) is an error, not an empty list.
+        let not_a_dir = root.join("applications");
+        std::fs::write(&not_a_dir, "").unwrap();
+        let err = scan(&places(not_a_dir), &[]).unwrap_err();
+        assert!(err.contains("could not read"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_link_is_repointed_only_while_it_still_points_at_the_old_file() {
         let root = temp_dir("repoint");
         let old = root.join("old.AppImage");
@@ -927,7 +959,7 @@ mod live {
         let real = |app: &super::ForeignAppImage| {
             std::fs::read(&app.path).is_ok_and(|b| b.starts_with(b"\x7fELF"))
         };
-        for app in super::scan_user().into_iter().filter(real) {
+        for app in super::scan_user().unwrap().into_iter().filter(real) {
             println!("{} — {}", app.name, app.path.display());
             for line in app.plan() {
                 println!("    {line}");

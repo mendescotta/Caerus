@@ -240,6 +240,13 @@ impl State {
                 }
                 match result {
                     Ok((apps, foreign)) => {
+                        // The managed apps still show when the scan fails.
+                        let foreign = foreign.unwrap_or_else(|message| {
+                            state.show_error(&format!(
+                                "Could not look for AppImages set up elsewhere: {message}"
+                            ));
+                            Vec::new()
+                        });
                         state.foreign.replace(foreign);
                         render_foreign(&state);
                         state.cards.borrow_mut().clear();
