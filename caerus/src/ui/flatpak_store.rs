@@ -3,7 +3,8 @@
 //! grids for a category or a search, and a page per app. Built from the
 //! same pieces as Discover, so the two read as one design.
 use super::discover::{
-    back_button, clamped_page, clear_flow, grid, heading, symbolic_or_fallback, tile, AppCard,
+    back_button, clamped_page, clear_flow, grid, heading, set_store_columns, symbolic_or_fallback,
+    tile, AppCard,
 };
 use crate::backend::flatpak::{
     install_command, remove_command, update_command, FlatpakApp, FlatpakAppObject,
@@ -526,7 +527,20 @@ impl StoreView {
             });
         }
         refresh(&inner);
-        Self { inner }
+        let view = Self { inner };
+        view.set_narrow(false);
+        view
+    }
+
+    /// Matches the columns to the window width, as Discover does.
+    pub fn set_narrow(&self, narrow: bool) {
+        let inner = &self.inner;
+        set_store_columns(
+            narrow,
+            &[&inner.installed, &inner.recent],
+            &inner.categories,
+            &inner.app.tiles,
+        );
     }
 
     pub fn widget(&self) -> &gtk::Widget {
@@ -751,8 +765,10 @@ fn fill_app(inner: &Inner, app: &FlatpakApp) {
         (_, listed, None) if !listed.is_empty() => (listed, "Version"),
         _ => ("Unknown", "Version"),
     };
-    page.tiles
-        .insert(&tile("package-x-generic-symbolic", version, caption), -1);
+    page.tiles.insert(
+        &tile("software-update-available-symbolic", version, caption),
+        -1,
+    );
     if app.installed_size > 0 {
         page.tiles.insert(
             &tile(
@@ -772,7 +788,7 @@ fn fill_app(inner: &Inner, app: &FlatpakApp) {
         .insert(&tile("network-server-symbolic", &source, "Source"), -1);
     if let Some(license) = meta.map(|m| m.license.as_str()).filter(|l| !l.is_empty()) {
         page.tiles
-            .insert(&tile("emblem-documents-symbolic", license, "License"), -1);
+            .insert(&tile("text-x-generic-symbolic", license, "License"), -1);
     }
     while let Some(child) = page.links.child_at_index(0) {
         page.links.remove(&child);
