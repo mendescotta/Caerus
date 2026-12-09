@@ -330,8 +330,10 @@ fn render_foreign(state: &Rc<State>) {
 
 fn foreign_icon(found: &ForeignAppImage) -> gtk::Image {
     let image = match found.icon.as_deref() {
-        Some(icon) if Path::new(icon).is_absolute() && Path::new(icon).is_file() => {
-            gtk::Image::from_file(icon)
+        // Loaded lazily, like the managed cards' icons: no decode or file
+        // check on the GTK thread, and a missing file shows GTK's fallback.
+        Some(icon) if Path::new(icon).is_absolute() => {
+            gtk::Image::from_gicon(&gio::FileIcon::new(&gio::File::for_path(icon)))
         }
         Some(icon)
             if gtk::gdk::Display::default()
