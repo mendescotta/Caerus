@@ -668,12 +668,12 @@ fn run_inner(
             status.set_text(message);
             status.update_property(&[gtk::accessible::Property::Description(message)]);
             // A restart notice keeps the dialog open: closing it would lose it.
+            // It is shown after a failure too: earlier commands of the batch,
+            // or the failed one before it stopped, may have replaced libraries.
             let mut has_restart_notice = false;
-            if success {
-                if let Some(notice) = crate::ui::restart_card::build(&restarts.borrow()) {
-                    outer.insert_child_after(&notice, Some(&card));
-                    has_restart_notice = true;
-                }
+            if let Some(notice) = crate::ui::restart_card::build(&restarts.borrow()) {
+                outer.insert_child_after(&notice, Some(&card));
+                has_restart_notice = true;
             }
             close.set_sensitive(true);
             close.grab_focus();
