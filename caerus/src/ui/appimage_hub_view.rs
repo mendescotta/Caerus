@@ -1,14 +1,18 @@
 //! The AppImages page's "Find" view: search the AppImageHub catalogue and
 //! install an app from its latest GitHub release.
 
+use crate::backend::app_sections::SECTIONS;
 use crate::backend::appimage::AppImageApp;
 use crate::backend::appimage_hub::{
-    self, cached_icon, candidate_assets, installed_app, load_cached, prepare_install,
-    product_assets, search, Cached, HubApp, PreparedInstall, RESULT_LIMIT,
+    self, cached_icon, candidate_assets, hub_section, in_section, installed_app, load_cached,
+    prepare_install, product_assets, search, spotlight, today, Cached, HubApp, PreparedInstall,
+    OTHER_SECTION, RESULT_LIMIT,
 };
 use crate::backend::appimage_update::{fetch_release, ReleaseAsset, UpdateProgress};
 use crate::ui::dialog_util::run_async;
-use crate::ui::discover::{back_button, clamped_page, clear_flow, grid, heading, tile, AppCard};
+use crate::ui::discover::{
+    back_button, clamped_page, clear_flow, grid, heading, symbolic_or_fallback, tile, AppCard,
+};
 use crate::ui::widgets::link_or_text;
 use gio::prelude::*;
 use gtk::glib;
@@ -204,8 +208,18 @@ fn products(inner: &Inner, app: &HubApp) -> Vec<String> {
 struct Inner {
     widget: gtk::Box,
     entry: gtk::SearchEntry,
-    /// "results" (the card grid) or "app" (one app's page).
+    /// "explore" (landing page), "results" (the search's card grid),
+    /// "category" (one section's card grid) or "app" (one app's page).
     stack: gtk::Stack,
+    explore: Explore,
+    /// The section the category page shows.
+    category: Cell<&'static str>,
+    category_title: gtk::Label,
+    category_count: gtk::Label,
+    /// The category page's apps, as `BoxedAnyObject`s holding `HubApp`s.
+    category_apps: gio::ListStore,
+    /// The page the app page's back button returns to.
+    app_return: Cell<&'static str>,
     results_title: gtk::Label,
     status: gtk::Label,
     /// The current search's apps, as `BoxedAnyObject`s holding `HubApp`s.
@@ -235,6 +249,18 @@ struct Inner {
     on_installed: Box<dyn Fn()>,
     on_open: Box<dyn Fn(&AppImageApp)>,
 }
+
+/// The landing page shown while the search is empty.
+struct Explore {
+    installed_title: gtk::Label,
+    installed: gtk::FlowBox,
+    spotlight_title: gtk::Label,
+    spotlight: gtk::FlowBox,
+    categories: gtk::FlowBox,
+}
+
+/// Apps in the Explore page's spotlight.
+const SPOTLIGHT: usize = 9;
 
 /// One app's page, laid out like the Flatpak store's.
 struct AppPage {
@@ -391,7 +417,7 @@ fn build_app_page() -> (gtk::Box, gtk::Button, AppPage) {
 /// A virtualized grid of cards over the results; activating one opens its
 /// app's page. Cards are only built and filled for rows on screen, so
 /// icons are only fetched for those.
-fn card_grid(inner: &Rc<Inner>) -> gtk::GridView {
+fn card_grid(inner: &Rc<Inner>, model: &gio::ListStore, from: &'static str) -> gtk::GridView {
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(|_, item| {
         if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
@@ -416,7 +442,7 @@ fn card_grid(inner: &Rc<Inner>) -> gtk::GridView {
         fill_card(&inner, &card, &app);
     });
     let view = gtk::GridView::new(
-        Some(gtk::NoSelection::new(Some(inner.results.clone()))),
+        Some(gtk::NoSelection::new(Some(model.clone()))),
         Some(factory),
     );
     view.set_min_columns(1);
@@ -434,9 +460,73 @@ fn card_grid(inner: &Rc<Inner>) -> gtk::GridView {
         ) else {
             return;
         };
-        show_app(&inner, &app);
+        show_app(&inner, &app, from);
     });
     view
+}
+
+/// A card as a button, for the Explore page's small sections.
+fn card_button(inner: &Rc<Inner>, app: &HubApp) -> gtk::Button {
+    let card = AppCard::new();
+    fill_card(inner, &card, app);
+    card.root.remove_css_class("app-card");
+    let button = gtk::Button::new();
+    button.set_child(Some(&card.root));
+    button.add_css_class("app-card");
+    button.update_property(&[gtk::accessible::Property::Label(&app.name)]);
+    let weak = Rc::downgrade(inner);
+    let app = app.clone();
+    button.connect_clicked(move |_| {
+        if let Some(inner) = weak.upgrade() {
+            show_app(&inner, &app, "explore");
+        }
+    });
+    button
+}
+
+fn category_tile(inner: &Rc<Inner>, name: &'static str, symbol: &str, accent: &str) -> gtk::Button {
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    content.set_halign(gtk::Align::Center);
+    let icon = gtk::Image::from_icon_name(symbolic_or_fallback(symbol));
+    icon.set_pixel_size(24);
+    icon.add_css_class("category-icon");
+    icon.add_css_class(accent);
+    content.append(&icon);
+    let label = gtk::Label::new(Some(name));
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    content.append(&label);
+    let button = gtk::Button::new();
+    button.set_child(Some(&content));
+    button.add_css_class("category-tile");
+    button.update_property(&[gtk::accessible::Property::Label(name)]);
+    let weak = Rc::downgrade(inner);
+    button.connect_clicked(move |_| {
+        if let Some(inner) = weak.upgrade() {
+            show_category(&inner, name);
+        }
+    });
+    button
+}
+
+/// The Explore page's sections, in order: Flathub's, then "Other" for apps
+/// that fit none. (name, symbolic icon, accent class)
+fn explore_sections() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    SECTIONS
+        .iter()
+        .map(|(name, _, symbol, accent)| (*name, *symbol, *accent))
+        .chain(std::iter::once((
+            OTHER_SECTION,
+            "view-more-symbolic",
+            "accent-slate",
+        )))
+}
+
+fn app_count(count: usize) -> String {
+    if count == 1 {
+        "1 app".to_string()
+    } else {
+        format!("{count} apps")
+    }
 }
 
 fn fill_card(inner: &Rc<Inner>, card: &AppCard, app: &HubApp) {
@@ -486,7 +576,46 @@ impl HubView {
         status.set_xalign(0.0);
         status.set_wrap(true);
         status.add_css_class("dim-label");
-        results_page.append(&status);
+        // Above the pages, so loading and refresh failures show on Explore too.
+        widget.insert_child_after(&status, Some(&entry));
+
+        let explore_box = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        let installed_title = heading("Installed");
+        explore_box.append(&installed_title);
+        let installed = grid(3);
+        explore_box.append(&installed);
+        let spotlight_title = heading("Spotlight");
+        spotlight_title.set_margin_top(10);
+        explore_box.append(&spotlight_title);
+        let spotlight_grid = grid(3);
+        explore_box.append(&spotlight_grid);
+        let categories_title = heading("Categories");
+        categories_title.set_margin_top(10);
+        explore_box.append(&categories_title);
+        let categories = grid(3);
+        categories.add_css_class("category-grid");
+        explore_box.append(&categories);
+        stack.add_named(&clamped_page(&explore_box), Some("explore"));
+        let explore = Explore {
+            installed_title,
+            installed,
+            spotlight_title,
+            spotlight: spotlight_grid,
+            categories,
+        };
+
+        let category_page = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        category_page.add_css_class("discover-clamp");
+        let category_back = back_button("Explore");
+        category_page.append(&category_back);
+        let category_title = gtk::Label::new(None);
+        category_title.set_xalign(0.0);
+        category_title.add_css_class("title-1");
+        category_page.append(&category_title);
+        let category_count = gtk::Label::new(None);
+        category_count.set_xalign(0.0);
+        category_count.add_css_class("dim-label");
+        category_page.append(&category_count);
 
         let (app_box, back, page) = build_app_page();
         stack.add_named(&clamped_page(&app_box), Some("app"));
@@ -495,6 +624,12 @@ impl HubView {
             widget,
             entry,
             stack,
+            explore,
+            category: Cell::new(OTHER_SECTION),
+            category_title,
+            category_count,
+            category_apps: gio::ListStore::new::<glib::BoxedAnyObject>(),
+            app_return: Cell::new("explore"),
             results_title,
             status,
             results: gio::ListStore::new::<glib::BoxedAnyObject>(),
@@ -514,22 +649,31 @@ impl HubView {
             on_installed: Box::new(on_installed),
             on_open: Box::new(on_open),
         });
-        // The grid needs `inner` for binding and activation.
-        results_page.append(&scrolled(&card_grid(&inner)));
+        // The grids need `inner` for binding and activation.
+        let results_grid = card_grid(&inner, &inner.results, "results");
+        results_page.append(&scrolled(&results_grid));
         inner.stack.add_named(&results_page, Some("results"));
-        inner.stack.set_visible_child_name("results");
+        let category_grid = card_grid(&inner, &inner.category_apps, "category");
+        category_page.append(&scrolled(&category_grid));
+        inner.stack.add_named(&category_page, Some("category"));
         {
             let weak = Rc::downgrade(&inner);
             inner.entry.connect_search_changed(move |_| {
                 if let Some(inner) = weak.upgrade() {
                     update_results(&inner);
-                    inner.stack.set_visible_child_name("results");
+                    show_list(&inner);
                 }
             });
             let weak = Rc::downgrade(&inner);
             back.connect_clicked(move |_| {
                 if let Some(inner) = weak.upgrade() {
-                    inner.stack.set_visible_child_name("results");
+                    inner.stack.set_visible_child_name(inner.app_return.get());
+                }
+            });
+            let weak = Rc::downgrade(&inner);
+            category_back.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.stack.set_visible_child_name("explore");
                 }
             });
             let weak = Rc::downgrade(&inner);
@@ -540,6 +684,7 @@ impl HubView {
             });
         }
         update_results(&inner);
+        show_list(&inner);
         Self { inner }
     }
 
@@ -576,12 +721,12 @@ impl HubView {
             let Some(inner) = weak.upgrade() else { return };
             let stale = match cached {
                 Ok(Cached::Fresh(apps, left)) => {
-                    inner.apps.replace(Rc::new(apps));
+                    set_apps(&inner, apps);
                     inner.fresh_until.set(Instant::now().checked_add(left));
                     false
                 }
                 Ok(Cached::Stale(apps)) => {
-                    inner.apps.replace(Rc::new(apps));
+                    set_apps(&inner, apps);
                     true
                 }
                 Ok(Cached::Missing) | Err(_) => true,
@@ -598,7 +743,7 @@ impl HubView {
                 inner.loading.set(false);
                 match result.and_then(|r| r) {
                     Ok(apps) => {
-                        inner.apps.replace(Rc::new(apps));
+                        set_apps(&inner, apps);
                         inner.refresh_error.replace(None);
                         inner
                             .fresh_until
@@ -618,6 +763,8 @@ impl HubView {
         reconcile_installed(&mut self.inner.jobs.borrow_mut(), &apps);
         self.inner.integrated.replace(apps);
         refresh(&self.inner);
+        // Rebuilds the Explore cards too: their "Installed" chips are static.
+        render_explore(&self.inner);
     }
 }
 
@@ -638,7 +785,7 @@ fn results_heading(have_apps: bool, shown: usize, total: usize, query: &str) -> 
     if !have_apps {
         "AppImageHub".to_string()
     } else if query.trim().is_empty() {
-        "Type to search AppImageHub".to_string()
+        "Explore AppImageHub".to_string()
     } else if total == 0 {
         "No AppImages match this search".to_string()
     } else {
@@ -670,6 +817,95 @@ fn status_text(inner: &Inner) -> String {
     lines.join("\n")
 }
 
+/// Takes a newly loaded catalogue and rebuilds the Explore page from it.
+fn set_apps(inner: &Rc<Inner>, apps: Vec<HubApp>) {
+    inner.apps.replace(Rc::new(apps));
+    render_explore(inner);
+    if inner.stack.visible_child_name().as_deref() == Some("category") {
+        fill_category(inner, inner.category.get());
+    }
+    show_list(inner);
+}
+
+/// Shows Explore while the search is empty and the catalogue has loaded,
+/// else the results page (which also carries the loading and error notes).
+/// Leaves a category or app page that is open alone, unless a search has
+/// been typed.
+fn show_list(inner: &Rc<Inner>) {
+    let searching = !inner.entry.text().trim().is_empty();
+    let current = inner.stack.visible_child_name();
+    let on_list = matches!(current.as_deref(), None | Some("explore" | "results"));
+    if !searching && !on_list {
+        return;
+    }
+    let have_apps = !inner.apps.borrow().is_empty();
+    let page = if !searching && have_apps {
+        "explore"
+    } else {
+        "results"
+    };
+    inner.stack.set_visible_child_name(page);
+}
+
+/// Fills the Explore page's sections from the catalogue.
+fn render_explore(inner: &Rc<Inner>) {
+    render_installed(inner);
+    let apps = inner.apps.borrow().clone();
+    let explore = &inner.explore;
+    clear_flow(&explore.spotlight);
+    let picks = spotlight(&apps, today(), SPOTLIGHT);
+    for app in &picks {
+        explore.spotlight.insert(&card_button(inner, app), -1);
+    }
+    explore.spotlight_title.set_visible(!picks.is_empty());
+    clear_flow(&explore.categories);
+    for (name, symbol, accent) in explore_sections() {
+        let count = apps.iter().filter(|app| hub_section(app) == name).count();
+        if count > 0 {
+            let tile = category_tile(inner, name, symbol, accent);
+            tile.set_tooltip_text(Some(&app_count(count)));
+            explore.categories.insert(&tile, -1);
+        }
+    }
+}
+
+/// Fills the Explore page's "Installed" section: catalogue apps Caerus has
+/// integrated.
+fn render_installed(inner: &Rc<Inner>) {
+    let apps = inner.apps.borrow().clone();
+    let explore = &inner.explore;
+    clear_flow(&explore.installed);
+    let mut installed: Vec<_> = apps
+        .iter()
+        .filter(|app| installed_for(inner, app).is_some())
+        .collect();
+    installed.sort_by_cached_key(|app| app.name.to_lowercase());
+    for app in &installed {
+        explore.installed.insert(&card_button(inner, app), -1);
+    }
+    explore.installed_title.set_visible(!installed.is_empty());
+    explore.installed.set_visible(!installed.is_empty());
+}
+
+fn show_category(inner: &Rc<Inner>, name: &'static str) {
+    fill_category(inner, name);
+    inner.stack.set_visible_child_name("category");
+}
+
+fn fill_category(inner: &Rc<Inner>, name: &'static str) {
+    inner.category.set(name);
+    let apps = inner.apps.borrow().clone();
+    let items: Vec<glib::BoxedAnyObject> = in_section(&apps, name)
+        .into_iter()
+        .map(|app| glib::BoxedAnyObject::new(app.clone()))
+        .collect();
+    inner.category_title.set_text(name);
+    inner.category_count.set_text(&app_count(items.len()));
+    inner
+        .category_apps
+        .splice(0, inner.category_apps.n_items(), &items);
+}
+
 /// Searches the catalogue again and refills the grid.
 fn update_results(inner: &Rc<Inner>) {
     let apps = inner.apps.borrow().clone();
@@ -694,8 +930,10 @@ fn update_results(inner: &Rc<Inner>) {
 /// Brings the cards and the app page up to date with install state.
 fn refresh(inner: &Rc<Inner>) {
     // Rebinding every card re-reads its "Installed" chip.
-    let n = inner.results.n_items();
-    inner.results.items_changed(0, n, n);
+    for model in [&inner.results, &inner.category_apps] {
+        let n = model.n_items();
+        model.items_changed(0, n, n);
+    }
     if inner.current.borrow().is_some() {
         fill_app(inner);
     }
@@ -791,8 +1029,9 @@ fn pump_icons(inner: &Rc<Inner>) {
     }
 }
 
-fn show_app(inner: &Rc<Inner>, app: &HubApp) {
+fn show_app(inner: &Rc<Inner>, app: &HubApp, from: &'static str) {
     inner.current.replace(Some(app.clone()));
+    inner.app_return.set(from);
     fill_app(inner);
     inner.stack.set_visible_child_name("app");
     if let Some(scroller) = inner
@@ -1464,7 +1703,7 @@ mod tests {
             assert_eq!(view.inner.results.n_items(), 1);
             assert_eq!(view.inner.results_title.text(), "1 result");
             let app = view.inner.apps.borrow()[0].clone();
-            show_app(&view.inner, &app);
+            show_app(&view.inner, &app, "results");
             assert_eq!(
                 view.inner.stack.visible_child_name().as_deref(),
                 Some("app")
@@ -1483,6 +1722,50 @@ mod tests {
         });
     }
 
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn an_empty_search_explores_and_pages_return_where_they_came_from() {
+        crate::ui::run_on_gtk_thread(|| {
+            let view = HubView::new(|| {}, |_| {});
+            let page = |view: &HubView| view.inner.stack.visible_child_name();
+            assert_eq!(page(&view).as_deref(), Some("results"));
+            let mut game = hub(Some(("me", "game")));
+            game.name = "Game".into();
+            game.categories = vec!["Game".into()];
+            let mut odd = hub(None);
+            odd.name = "Odd".into();
+            odd.categories = Vec::new();
+            set_apps(&view.inner, vec![game.clone(), odd]);
+            assert_eq!(page(&view).as_deref(), Some("explore"));
+            let tiles = std::iter::successors(
+                view.inner.explore.categories.first_child(),
+                gtk::Widget::next_sibling,
+            )
+            .count();
+            assert_eq!(tiles, 2, "Games and Other");
+
+            show_category(&view.inner, "Games");
+            assert_eq!(view.inner.category_apps.n_items(), 1);
+            assert_eq!(view.inner.category_count.text(), "1 app");
+            show_app(&view.inner, &game, "category");
+            view.inner
+                .stack
+                .set_visible_child_name(view.inner.app_return.get());
+            assert_eq!(page(&view).as_deref(), Some("category"));
+
+            // A reload leaves the open category page alone; typing searches.
+            set_apps(&view.inner, vec![game]);
+            assert_eq!(page(&view).as_deref(), Some("category"));
+            view.inner.entry.set_text("game");
+            update_results(&view.inner);
+            show_list(&view.inner);
+            assert_eq!(page(&view).as_deref(), Some("results"));
+            view.inner.entry.set_text("");
+            show_list(&view.inner);
+            assert_eq!(page(&view).as_deref(), Some("explore"));
+        });
+    }
+
     /// Writes PNGs of the Find view to `CAERUS_SCREENSHOT_DIR` from the
     /// saved AppImageHub catalogue, for a visual check.
     #[test]
@@ -1496,8 +1779,8 @@ mod tests {
         };
         crate::ui::run_on_gtk_thread(move || {
             let view = HubView::new(|| {}, |_| {});
-            view.inner.apps.replace(Rc::new(apps));
             view.inner.attempted.set(true);
+            set_apps(&view.inner, apps);
             let window = gtk::Window::new();
             let css = gtk::CssProvider::new();
             css.load_from_string(include_str!("style.css"));
@@ -1533,11 +1816,14 @@ mod tests {
                     .save_to_png(dir.join(format!("appimagehub-{name}.png")))
                     .unwrap();
             };
+            shoot("explore");
+            show_category(&view.inner, "Games");
+            shoot("category");
             view.inner.entry.set_text("image");
             update_results(&view.inner);
             shoot("search");
             let first = app_of(&view.inner.results.item(0).unwrap()).unwrap();
-            show_app(&view.inner, &first);
+            show_app(&view.inner, &first, "results");
             shoot("app");
             window.destroy();
         });

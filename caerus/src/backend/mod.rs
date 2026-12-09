@@ -4,6 +4,8 @@ pub mod apk_key;
 #[allow(dead_code)] // the helper-side writing helpers are not used here
 #[path = "../../../shared/apk_repo.rs"]
 pub mod apk_repo_line;
+#[cfg(any(feature = "flatpak", feature = "appimage"))]
+pub mod app_sections;
 pub mod custom_filters;
 pub mod db_watch;
 pub mod history;

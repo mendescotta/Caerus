@@ -2,6 +2,7 @@
 //! and installing an app from its latest GitHub release. The feed is
 //! untrusted data: its text is only ever shown as plain text.
 
+use crate::backend::app_sections::section;
 use crate::backend::appimage::{
     extraction_runs_the_appimage, integrate_download, unique_scratch_dir, AppImageApp, ScratchGuard,
 };
@@ -250,6 +251,57 @@ pub fn search<'a>(apps: &'a [HubApp], query: &str, limit: usize) -> (Vec<&'a Hub
 }
 
 /// The feed's location.
+/// The section an app is listed under on the Explore page.
+pub const OTHER_SECTION: &str = "Other";
+
+/// The Flathub-style section of `app`, or [`OTHER_SECTION`] when its
+/// categories fit none.
+pub fn hub_section(app: &HubApp) -> &'static str {
+    section(&app.categories).unwrap_or(OTHER_SECTION)
+}
+
+/// The apps of section `name`, by name.
+pub fn in_section<'a>(apps: &'a [HubApp], name: &str) -> Vec<&'a HubApp> {
+    let mut found: Vec<_> = apps.iter().filter(|app| hub_section(app) == name).collect();
+    found.sort_by_cached_key(|app| app.name.to_lowercase());
+    found
+}
+
+/// Whether `app` is presentable in the spotlight: installable, with an icon
+/// and a description.
+fn spotlight_worthy(app: &HubApp) -> bool {
+    app.github.is_some() && app.icon.is_some() && !app.description.trim().is_empty()
+}
+
+/// FNV-1a, so the spotlight is the same on every run of a given day.
+fn stable_hash(text: &str, seed: u64) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ seed;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Up to `count` presentable apps chosen for `day` (days since the epoch):
+/// the same set all day, a different one the next.
+pub fn spotlight(apps: &[HubApp], day: u64, count: usize) -> Vec<&HubApp> {
+    let mut picks: Vec<_> = apps
+        .iter()
+        .filter(|app| spotlight_worthy(app))
+        .map(|app| (stable_hash(&app.name, day), app))
+        .collect();
+    picks.sort_by_key(|(hash, _)| *hash);
+    picks.into_iter().take(count).map(|(_, app)| app).collect()
+}
+
+/// Days since the epoch, for [`spotlight`].
+pub fn today() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / 86_400)
+}
+
 pub const FEED_URL: &str = "https://appimage.github.io/feed.json";
 /// A cached feed younger than this is used without fetching it again.
 pub const FEED_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
@@ -879,6 +931,53 @@ mod tests {
             assert_eq!(icon_url(&with_icon(bad)), None, "{bad}");
         }
         assert_eq!(icon_url(&app("A", "", &[])), None);
+    }
+
+    #[test]
+    fn sections_group_by_main_category_with_an_other_bucket() {
+        let apps = vec![
+            app("zed", "", &["Development"]),
+            app("Atom", "", &["Utility", "Development"]),
+            app("Krita", "", &["Graphics"]),
+            app("Odd", "", &["Qt"]),
+            app("Bare", "", &[]),
+        ];
+        let names = |name| -> Vec<&str> {
+            in_section(&apps, name)
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect()
+        };
+        assert_eq!(names("Developer Tools"), ["Atom", "zed"]);
+        assert_eq!(names("Graphics & Photography"), ["Krita"]);
+        assert_eq!(names(OTHER_SECTION), ["Bare", "Odd"]);
+        assert!(names("Games").is_empty());
+    }
+
+    #[test]
+    fn spotlight_is_stable_within_a_day_and_skips_bare_apps() {
+        let mut apps: Vec<_> = (0..40)
+            .map(|i| {
+                let mut a = app(&format!("app{i}"), "does things", &[]);
+                a.icon = Some(format!("app{i}/icons/a.png"));
+                a.github = Some(("me".into(), format!("app{i}")));
+                a
+            })
+            .collect();
+        apps.push(app("NoRepo", "does things", &[]));
+        let mut no_text = apps[0].clone();
+        no_text.name = "NoText".into();
+        no_text.description = " ".into();
+        apps.push(no_text);
+
+        let monday = spotlight(&apps, 20_000, 9);
+        assert_eq!(monday.len(), 9);
+        assert_eq!(monday, spotlight(&apps, 20_000, 9));
+        assert_ne!(monday, spotlight(&apps, 20_001, 9));
+        assert!(spotlight(&apps, 20_000, 100)
+            .iter()
+            .all(|a| a.name != "NoRepo" && a.name != "NoText"));
+        assert_eq!(spotlight(&apps, 20_000, 100).len(), 40);
     }
 
     #[test]
