@@ -126,10 +126,21 @@ pub fn flatpak_available() -> bool {
     glib::find_program_in_path("flatpak").is_some()
 }
 
+/// A `flatpak` invocation whose output Caerus can parse. Flatpak translates
+/// its messages, and the parsers only know the English text, so the locale is
+/// pinned. `G_MESSAGES_DEBUG` is dropped because GLib prints debug and info
+/// messages to stdout, where they would be read as catalogue rows, remote
+/// names or progress lines (Caerus started with `G_MESSAGES_DEBUG=all`, as
+/// `scripts/debug-run.sh` does, otherwise lists none of the remotes).
+pub fn command() -> Command {
+    let mut command = Command::new("flatpak");
+    command.env("LC_ALL", "C").env_remove("G_MESSAGES_DEBUG");
+    command
+}
+
 fn query(args: &[&str]) -> Result<String, String> {
-    let output = Command::new("flatpak")
+    let output = command()
         .args(args)
-        .env("LC_ALL", "C")
         .output()
         .map_err(|error| format!("Could not run flatpak: {error}"))?;
     if !output.status.success() {
@@ -646,6 +657,15 @@ fn send_load_request(inner: &Rc<Inner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flatpak_command_output_is_parseable() {
+        let command = command();
+        assert_eq!(command.get_program(), "flatpak");
+        let envs: Vec<_> = command.get_envs().collect();
+        assert!(envs.contains(&("LC_ALL".as_ref(), Some("C".as_ref()))));
+        assert!(envs.contains(&("G_MESSAGES_DEBUG".as_ref(), None)));
+    }
 
     #[test]
     fn scope_change_during_in_flight_load_is_not_dropped() {

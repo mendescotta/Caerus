@@ -9,7 +9,7 @@ use crate::backend::session::Session;
 use crate::backend::transaction::DisconnectReason;
 use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -82,13 +82,11 @@ fn run_command(commands: &[String], scope: FlatpakScope, tx: &mpsc::Sender<Worke
         let Some(argv) = argv_for(verb, arg, scope) else {
             return false;
         };
-        let child = Command::new("flatpak")
+        // `flatpak::command` pins the locale: `parse_line` only recognizes
+        // the English "Installing"/"Updating"/"Uninstalling"/"Changes
+        // complete." text.
+        let child = crate::backend::flatpak::command()
             .args(&argv)
-            // Flatpak translates its progress lines, and `parse_line`
-            // only recognizes the English "Installing"/"Updating"/
-            // "Uninstalling"/"Changes complete." text — same reasoning as
-            // the catalogue queries and the helper.
-            .env("LC_ALL", "C")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn();
