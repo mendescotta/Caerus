@@ -332,7 +332,7 @@ fn initial_status(may_need_authorization: bool) -> &'static str {
 fn status_after(current: &str, event: &Event) -> Option<&'static str> {
     match event {
         Event::Command { .. } => Some(APPLYING),
-        Event::Phase(_) | Event::Package { .. }
+        Event::Phase(_) | Event::Package { .. } | Event::Progress(_)
             if current == WAITING_FOR_AUTHORIZATION || current == STARTING =>
         {
             Some(APPLYING)
@@ -453,6 +453,8 @@ fn run_inner(
         let log = log_text.clone();
         copy.connect_clicked(move |b| b.clipboard().set_text(&log.borrow()));
     }
+    // The transaction's own percentage, from tools that report one.
+    let reported: Rc<Cell<Option<u8>>> = Rc::default();
     let busy = Rc::new(Cell::new(true));
     {
         let busy = busy.clone();
@@ -480,6 +482,7 @@ fn run_inner(
         // requested packages already finished. The progress bar must not
         // visibly move backward, so the shown fraction only ever increases.
         let max_fraction = Rc::new(Cell::new(0.0f64));
+        let reported = reported.clone();
         Rc::new(move || {
             let rows_ref = rows.borrow();
             let total = rows_ref.len();
@@ -487,8 +490,18 @@ fn run_inner(
                 .values()
                 .filter(|row| row.state == ResultState::Completed)
                 .count();
-            if total > 0 {
-                let fraction = (done as f64 / total as f64).max(max_fraction.get());
+            // A tool that reports its own progress (Flatpak) moves the bar
+            // while its few rows are still working.
+            let reported = reported.get().map(|percent| f64::from(percent) / 100.0);
+            if total > 0 || reported.is_some() {
+                let rows_fraction = if total > 0 {
+                    done as f64 / total as f64
+                } else {
+                    0.0
+                };
+                let fraction = rows_fraction
+                    .max(reported.unwrap_or(0.0))
+                    .max(max_fraction.get());
                 max_fraction.set(fraction);
                 progress.set_fraction(fraction);
                 pct.set_text(&format!("{}%", (fraction * 100.0).round()));
@@ -513,6 +526,7 @@ fn run_inner(
         let phase_index = phase_index.clone();
         let plan = plan.clone();
         let restarts = restarts.clone();
+        let reported = reported.clone();
         Rc::new(move |event| {
             debug_assert!(Event::parse(&event.encode()).is_some());
             if let Some(text) = status_after(&status.text(), &event) {
@@ -566,6 +580,7 @@ fn run_inner(
                     phase_index.set(stage_phase.max(phase_index.get()));
                 }
                 Event::Restart(item) => restarts.borrow_mut().push(item),
+                Event::Progress(percent) => reported.set(Some(percent)),
                 Event::Finished(success) => {
                     for name in active.borrow().iter() {
                         if let Some(row) = rows.borrow_mut().get_mut(name) {
