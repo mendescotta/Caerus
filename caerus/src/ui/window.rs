@@ -3517,6 +3517,7 @@ fn pending_review_lifecycle(state: &Rc<WindowState>, store: &PackageStore) {
 /// fixture store. Preview failures are exercised without starting privileged transactions.
 #[cfg(test)]
 pub fn smoke_test_compact_layout() {
+    #[cfg(feature = "xbps")]
     fn button_named(widget: &gtk::Widget, name: &str) -> Option<gtk::Button> {
         if let Some(button) = widget.downcast_ref::<gtk::Button>() {
             if button.label().as_deref() == Some(name) {
@@ -3785,34 +3786,38 @@ pub fn smoke_test_compact_layout() {
         "actions must not open while busy"
     );
     set_action_busy(&state, false);
-    let marked_before = state.store.count_marked();
-    on_reinstall_requested(&state, "caerus-nonexistent-preview-fixture");
-    assert!(state.action_busy.get());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let dialog = loop {
-        settle();
-        if let Some(dialog) = gtk::Window::list_toplevels()
-            .into_iter()
-            .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
-            .find(|window| window.title().as_deref() == Some("Confirm Changes"))
-        {
-            break dialog;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "reinstall must open a preview confirmation"
-        );
-    };
-    assert!(!button_named(dialog.upcast_ref(), "Preview required")
-        .unwrap()
-        .is_sensitive());
-    button_named(dialog.upcast_ref(), "Cancel")
-        .unwrap()
-        .emit_clicked();
-    assert!(!state.action_busy.get());
-    assert_eq!(state.store.count_marked(), marked_before);
-    assert!(state.workflows.stack.is_sensitive());
-    assert!(state.pending_bar.is_sensitive());
+    // APK has no reinstall: its preview refuses one before any dialog.
+    #[cfg(feature = "xbps")]
+    {
+        let marked_before = state.store.count_marked();
+        on_reinstall_requested(&state, "caerus-nonexistent-preview-fixture");
+        assert!(state.action_busy.get());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let dialog = loop {
+            settle();
+            if let Some(dialog) = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+                .find(|window| window.title().as_deref() == Some("Confirm Changes"))
+            {
+                break dialog;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reinstall must open a preview confirmation"
+            );
+        };
+        assert!(!button_named(dialog.upcast_ref(), "Preview required")
+            .unwrap()
+            .is_sensitive());
+        button_named(dialog.upcast_ref(), "Cancel")
+            .unwrap()
+            .emit_clicked();
+        assert!(!state.action_busy.get());
+        assert_eq!(state.store.count_marked(), marked_before);
+        assert!(state.workflows.stack.is_sensitive());
+        assert!(state.pending_bar.is_sensitive());
+    }
     assert!(
         state.window.width() <= 660,
         "content should fit narrow width: window {}, header {}, filters {}, navigation {}, table {}",

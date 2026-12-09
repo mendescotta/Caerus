@@ -1313,8 +1313,10 @@ fn parse_simulation(
             continue;
         }
         let (counter, rest) = line.split_once(')')?;
+        // apk pads the ordinal to the total's width: "( 1/79)".
         let (ordinal, total) = counter.trim_start_matches('(').split_once('/')?;
-        let (ordinal, total): (usize, usize) = (ordinal.parse().ok()?, total.parse().ok()?);
+        let (ordinal, total): (usize, usize) =
+            (ordinal.trim().parse().ok()?, total.trim().parse().ok()?);
         // The plan must be numbered 1..=total without gaps or repeats.
         if ordinal != items.len() + 1 || ordinal > total {
             return None;
@@ -1574,6 +1576,26 @@ mod tests {
     fn a_changing_announced_total_is_refused() {
         let output = "(1/3) Installing alpha (1-r0)\n(2/2) Installing beta (1-r0)\nOK: 1 MiB in 2 packages\n";
         assert!(parse_simulation(output).is_none());
+    }
+
+    #[test]
+    fn plans_of_ten_or_more_rows_with_padded_ordinals_are_read() {
+        let output: String = (1..=12)
+            .map(|i| format!("({i:>2}/12) Installing pkg{i} (1.{i}-r0)\n"))
+            .chain(["OK: 312.5 MiB in 225 packages\n".to_string()])
+            .collect();
+        assert!(output.starts_with("( 1/12) Installing pkg1 (1.1-r0)"));
+        let plan = parse_simulation(&output).unwrap();
+        assert_eq!(plan.len(), 12);
+        assert_eq!((plan[0].0.as_str(), plan[0].1.as_str()), ("pkg1", "1.1-r0"));
+        assert_eq!(
+            plan[0].2,
+            crate::backend::transaction_preview::TransAction::Install
+        );
+        assert_eq!(plan[11].0, "pkg12");
+        // Padding does not let a row skip or repeat its place in the plan.
+        let skipped = output.replace("( 2/12)", "( 3/12)");
+        assert!(parse_simulation(&skipped).is_none());
     }
 
     #[test]
