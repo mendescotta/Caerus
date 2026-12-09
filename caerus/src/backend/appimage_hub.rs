@@ -342,11 +342,14 @@ fn load_cached_in(dir: &Path, now: SystemTime) -> Cached {
     let Ok(apps) = parse_feed(&bytes) else {
         return Cached::Missing;
     };
-    let age = meta
-        .modified()
-        .ok()
-        .and_then(|modified| now.duration_since(modified).ok())
-        .unwrap_or_default();
+    // A copy dated more than a minute ahead (saved while the clock was
+    // wrong) has an unknown age: treat it as stale, or it would never be
+    // fetched again until the clock caught up.
+    let age = match meta.modified().map(|modified| now.duration_since(modified)) {
+        Ok(Ok(age)) => age,
+        Ok(Err(ahead)) if ahead.duration() <= Duration::from_secs(60) => Duration::ZERO,
+        _ => FEED_MAX_AGE,
+    };
     if age < FEED_MAX_AGE {
         Cached::Fresh(apps, FEED_MAX_AGE - age)
     } else {
@@ -1017,6 +1020,20 @@ mod tests {
     }
 
     const ONE_APP_FEED: &[u8] = br#"{"items":[{"name":"App"}]}"#;
+
+    #[test]
+    fn cache_dated_in_the_future_is_stale() {
+        let dir = temp_dir("future");
+        std::fs::write(dir.join(FEED_FILE), ONE_APP_FEED).unwrap();
+        let week_ago = std::time::SystemTime::now() - Duration::from_secs(7 * 86_400);
+        assert!(matches!(load_cached_in(&dir, week_ago), Cached::Stale(_)));
+        let moment_ago = std::time::SystemTime::now() - Duration::from_secs(5);
+        assert!(matches!(
+            load_cached_in(&dir, moment_ago),
+            Cached::Fresh(..)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn cache_younger_than_a_day_is_fresh() {

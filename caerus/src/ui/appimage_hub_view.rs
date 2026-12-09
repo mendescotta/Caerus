@@ -276,6 +276,9 @@ struct AppPage {
     links: gtk::FlowBox,
 }
 
+/// Why an install stopped when no window was left to ask in.
+const NO_WINDOW: &str = "Caerus needs to ask before installing, but its window is gone; try again.";
+
 /// Icons downloaded at the same time.
 const ICON_FETCHES: usize = 4;
 /// Loaded icons kept in memory; past this the cache starts over.
@@ -1340,7 +1343,7 @@ fn start_install(inner: &Rc<Inner>, app: &HubApp, parts: &RowParts) {
                 1 => job.confirm_then_download(candidates[0].clone()),
                 _ => {
                     let Some(window) = job.parent.as_ref().and_then(glib::WeakRef::upgrade) else {
-                        return finish(&job.weak, &job.key, Ok(None));
+                        return finish(&job.weak, &job.key, Err(NO_WINDOW.to_string()));
                     };
                     let name = job.app.name.clone();
                     choose_asset(&window, &name, candidates, move |chosen| match chosen {
@@ -1373,7 +1376,7 @@ impl Install {
             return self.download(asset);
         }
         let Some(window) = self.parent.as_ref().and_then(glib::WeakRef::upgrade) else {
-            return finish(&self.weak, &self.key, Ok(None));
+            return finish(&self.weak, &self.key, Err(NO_WINDOW.to_string()));
         };
         let ask = gtk::AlertDialog::builder()
             .modal(true)
@@ -1428,7 +1431,7 @@ impl Install {
                     Err(e) => return finish(&weak, &key, Err(e)),
                 };
                 let Some(window) = parent.as_ref().and_then(glib::WeakRef::upgrade) else {
-                    return finish(&weak, &key, Ok(None));
+                    return finish(&weak, &key, Err(NO_WINDOW.to_string()));
                 };
                 let ask = gtk::AlertDialog::builder()
                     .modal(true)
