@@ -43,8 +43,8 @@ cd caerus
 xbps-install -S git rust cargo gtk4-devel libxbps-devel glib-devel clang pkg-config polkit curl
 cargo build --release --locked
 
-# Chimera (Alpine: build-base gtk4.0-dev glib-dev instead of the -devel packages)
-apk add git rust cargo gtk4-devel glib-devel pkgconf polkit curl
+# Chimera (Alpine: build-base gtk4.0-dev glib-dev instead of clang and the -devel packages)
+apk add git rust cargo clang gtk4-devel glib-devel pkgconf polkit curl
 cargo build --release --locked -p caerus -p caerus-helper \
     --no-default-features --features caerus/apk,caerus/flatpak,caerus/appimage
 ```
