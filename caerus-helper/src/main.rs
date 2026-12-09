@@ -251,7 +251,7 @@ fn handle_flatpak(verb: &str, rest: &str) -> bool {
 
 fn run_pkg_command(verb: &str, pkgs: &[String], err_msg: &str) {
     if uses_apk() && pkgs.iter().any(|name| !valid_apk_package_name(name)) {
-        respond_ok_or(false, "invalid APK package name");
+        refuse("invalid APK package name");
         return;
     }
     let base = if uses_apk() {
@@ -261,11 +261,11 @@ fn run_pkg_command(verb: &str, pkgs: &[String], err_msg: &str) {
     };
     let Some(base) = base else {
         if uses_apk() {
-            respond_ok_or(false, "operation is not supported by the APK backend");
+            refuse("operation is not supported by the APK backend");
             return;
         }
         eprintln!("caerus-helper: unknown verb: {verb}");
-        respond_ok_or(false, err_msg);
+        refuse(err_msg);
         return;
     };
     let mut argv: Vec<&str> = base.to_vec();
@@ -339,12 +339,16 @@ fn take_restart_snapshot(verb: &str) {
 }
 
 /// Report-only: names what needs a restart. Never restarts anything.
-fn report_restarts_if_pending(success: bool) {
+///
+/// `ran` is true once the command's tool has run, whatever its exit code: a
+/// failed or interrupted transaction may already have replaced libraries.
+/// False only discards a snapshot nothing reported.
+fn report_restarts_if_pending(ran: bool) {
     let snapshot = RESTART_SNAPSHOT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    if let (true, Some(snapshot)) = (success, snapshot) {
+    if let (true, Some(snapshot)) = (ran, snapshot) {
         let report = restarts::compare(
             &restarts::Environment::system(),
             snapshot,
@@ -356,8 +360,14 @@ fn report_restarts_if_pending(success: bool) {
     }
 }
 
+/// Refuses a command before its tool runs: nothing to compare restarts for.
+fn refuse(err_msg: &str) {
+    report_restarts_if_pending(false);
+    respond_ok_or(false, err_msg);
+}
+
 fn respond_ok_or(success: bool, err_msg: &str) {
-    report_restarts_if_pending(success);
+    report_restarts_if_pending(true);
     reply(&progress::Event::Finished(success).encode());
     if success {
         println!("OK");
@@ -839,6 +849,8 @@ fn handle_upgrade() {
     }
     let code = run_command(&["xbps-install", "-y", "-u"]);
     if code == Some(EBUSY) {
+        // xbps and its libraries were already replaced.
+        report_restarts_if_pending(true);
         reply("ERROR xbps updated itself; run Full System Upgrade again to preview the remaining updates");
         return;
     }
