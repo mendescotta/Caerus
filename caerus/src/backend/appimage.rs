@@ -8,8 +8,9 @@ use crate::backend::appimage_desktop::{
 };
 use crate::backend::appimage_elf::{read_upd_info_from_path, squashfs_offset};
 use crate::backend::appimage_launch::{self, LaunchOptions};
+use crate::backend::appimage_update::picks_exactly;
 use crate::backend::appimage_update_source::{
-    embedded_info_to_source, format_update_source, glob_matches, parse_update_source, UpdateSource,
+    embedded_info_to_source, format_update_source, parse_update_source, UpdateSource,
 };
 use gio::prelude::*;
 use glib::subclass::prelude::*;
@@ -1186,14 +1187,22 @@ fn update_source_for(path: &Path, fallback: &str) -> String {
 }
 
 /// The update source to record for a download from `fallback`'s release
-/// stream (an AppImageHub install). The install records that release's tag
-/// as its version, so embedded update information is only kept when it
-/// follows the same stream: the same GitHub repository and tag, with a
-/// pattern that matches the downloaded asset. Anything else (a pinned older
-/// tag, another repository, a non-GitHub transport) would compare the
-/// recorded version against a different release and could offer an older
-/// build as an update, so `fallback` is kept instead.
-fn update_source_for_download(path: &Path, fallback: &str, asset_name: &str) -> String {
+/// stream (an AppImageHub install) of release `tag`, whose assets are named
+/// `release_assets`. The install records that tag as its version, so
+/// embedded update information is only kept when it follows the same
+/// stream: the same GitHub repository and tag, with a pattern that an
+/// update check on `arch` would resolve to exactly the downloaded asset.
+/// Anything else (a pinned older tag, another repository, a non-GitHub
+/// transport, a generic pattern that also matches a sibling product) would
+/// check a different release or fail, so `fallback` is kept instead.
+fn update_source_for_download(
+    path: &Path,
+    fallback: &str,
+    asset_name: &str,
+    release_assets: &[&str],
+    tag: &str,
+    arch: &str,
+) -> String {
     let embedded = update_source_for(path, "");
     let same_stream = match (
         parse_update_source(&embedded),
@@ -1203,7 +1212,7 @@ fn update_source_for_download(path: &Path, fallback: &str, asset_name: &str) -> 
             UpdateSource::GitHub {
                 owner,
                 repo,
-                tag,
+                tag: embedded_tag,
                 asset_glob,
             },
             UpdateSource::GitHub {
@@ -1215,8 +1224,8 @@ fn update_source_for_download(path: &Path, fallback: &str, asset_name: &str) -> 
         ) => {
             owner.eq_ignore_ascii_case(&fallback_owner)
                 && repo.eq_ignore_ascii_case(&fallback_repo)
-                && tag == fallback_tag
-                && glob_matches(&asset_glob, asset_name)
+                && embedded_tag == fallback_tag
+                && picks_exactly(&asset_glob, asset_name, release_assets, tag, arch)
         }
         _ => false,
     };
@@ -1264,13 +1273,21 @@ fn integrate_as(
 pub fn integrate_download(
     path: &Path,
     fallback_source: &str,
+    release_assets: &[&str],
     version: &str,
     revision: &str,
     allow_runtime: bool,
 ) -> Result<AppImageApp, String> {
     let _lock = writer_lock()?;
     let asset_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let update_source = update_source_for_download(path, fallback_source, asset_name);
+    let update_source = update_source_for_download(
+        path,
+        fallback_source,
+        asset_name,
+        release_assets,
+        version,
+        std::env::consts::ARCH,
+    );
     integrate_as(
         path,
         false,
@@ -1930,6 +1947,7 @@ mod tests {
         let app = integrate_download(
             &path,
             "github:me/app@latest:App-*.AppImage",
+            &["App-1.0.AppImage"],
             "v1.0",
             "7@x",
             true,
@@ -1991,22 +2009,32 @@ mod tests {
         };
         let fallback = "github:me/app@latest:App-*.AppImage";
         let asset = "App-2.0-x86_64.AppImage";
+        let release = [asset, "App-2.0-aarch64.AppImage"];
+        let keep = |path: &Path| {
+            update_source_for_download(path, fallback, asset, &release, "v2.0", "x86_64")
+        };
         // Same repository and tag, a pattern matching the download: kept.
         with_info(b"gh-releases-zsync|Me|App|latest|App-*-x86_64.AppImage.zsync\0");
-        assert_eq!(
-            update_source_for_download(&path, fallback, asset),
-            "github:Me/App@latest:App-*-x86_64.AppImage"
-        );
+        assert_eq!(keep(&path), "github:Me/App@latest:App-*-x86_64.AppImage");
         // A pinned older tag would offer v1.0 as an update to v2.0.
         with_info(b"gh-releases-zsync|me|app|v1.0|App-*.AppImage.zsync\0");
-        assert_eq!(update_source_for_download(&path, fallback, asset), fallback);
+        assert_eq!(keep(&path), fallback);
         // Another repository, a pattern missing the download, or zsync.
         with_info(b"gh-releases-zsync|other|app|latest|App-*.AppImage.zsync\0");
-        assert_eq!(update_source_for_download(&path, fallback, asset), fallback);
+        assert_eq!(keep(&path), fallback);
         with_info(b"gh-releases-zsync|me|app|latest|App-*-aarch64.AppImage.zsync\0");
-        assert_eq!(update_source_for_download(&path, fallback, asset), fallback);
+        assert_eq!(keep(&path), fallback);
         with_info(b"zsync|https://example.com/App.AppImage.zsync\0");
-        assert_eq!(update_source_for_download(&path, fallback, asset), fallback);
+        assert_eq!(keep(&path), fallback);
+        // A generic pattern that also picks a sibling product's file.
+        with_info(b"gh-releases-zsync|me|app|latest|*-x86_64.AppImage.zsync\0");
+        let shared = [asset, "Other-2.0-x86_64.AppImage"];
+        assert_eq!(
+            update_source_for_download(&path, fallback, asset, &shared, "v2.0", "x86_64"),
+            fallback
+        );
+        // The same generic pattern is kept when only this asset matches it.
+        assert_eq!(keep(&path), "github:me/app@latest:*-x86_64.AppImage");
         let _ = std::fs::remove_file(&path);
     }
 

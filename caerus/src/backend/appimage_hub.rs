@@ -7,10 +7,10 @@ use crate::backend::appimage::{
     extraction_runs_the_appimage, integrate_download, unique_scratch_dir, AppImageApp, ScratchGuard,
 };
 use crate::backend::appimage_update::{
-    download_verified, valid_github_name, ReleaseAsset, UpdateProgress,
+    download_verified, picks_exactly, valid_github_name, ReleaseAsset, UpdateProgress,
 };
 use crate::backend::appimage_update_source::{
-    format_update_source, glob_matches, parse_update_source, UpdateSource,
+    format_update_source, parse_update_source, UpdateSource,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -342,11 +342,14 @@ fn load_cached_in(dir: &Path, now: SystemTime) -> Cached {
     let Ok(apps) = parse_feed(&bytes) else {
         return Cached::Missing;
     };
-    let age = meta
-        .modified()
-        .ok()
-        .and_then(|modified| now.duration_since(modified).ok())
-        .unwrap_or_default();
+    // A copy dated more than a minute ahead (saved while the clock was
+    // wrong) has an unknown age: treat it as stale, or it would never be
+    // fetched again until the clock caught up.
+    let age = match meta.modified().map(|modified| now.duration_since(modified)) {
+        Ok(Ok(age)) => age,
+        Ok(Err(ahead)) if ahead.duration() <= Duration::from_secs(60) => Duration::ZERO,
+        _ => FEED_MAX_AGE,
+    };
     if age < FEED_MAX_AGE {
         Cached::Fresh(apps, FEED_MAX_AGE - age)
     } else {
@@ -572,11 +575,10 @@ pub fn fallback_pattern(asset_name: &str, tag: &str) -> String {
 }
 
 /// The update source recorded for an app installed from the hub.
-/// `release_assets` are the names of every asset of the release: a pattern
-/// that would also match another of them could never pick exactly one
-/// asset when checking for updates, so the exact name is kept instead.
-/// Siblings an update check on `arch` would drop anyway (other
-/// architectures, when the pattern names none) do not count.
+/// `release_assets` are the names of every asset of the release. The
+/// version-derived pattern is kept when an update check on `arch` would
+/// pick exactly this asset with it (see `find_matching_asset`); otherwise
+/// the exact name is kept, which matches no later release.
 pub fn fallback_source(
     owner: &str,
     repo: &str,
@@ -586,12 +588,7 @@ pub fn fallback_source(
     arch: &str,
 ) -> String {
     let pattern = fallback_pattern(asset_name, tag);
-    let unmarked = !names_an_arch(&pattern);
-    let ambiguous = release_assets.iter().any(|other| {
-        *other != asset_name
-            && !(unmarked && names_other_arch(other, arch))
-            && glob_matches(&pattern, other)
-    });
+    let ambiguous = !picks_exactly(&pattern, asset_name, release_assets, tag, arch);
     format_update_source(&UpdateSource::GitHub {
         owner: owner.to_owned(),
         repo: repo.to_owned(),
@@ -706,6 +703,9 @@ pub enum PreparedInstall {
 pub struct StagedInstall {
     app_name: String,
     asset: ReleaseAsset,
+    /// The names of every asset of the release, for choosing the update
+    /// source.
+    release_assets: Vec<String>,
     path: PathBuf,
     source: String,
     _scratch: ScratchGuard,
@@ -727,9 +727,11 @@ impl StagedInstall {
     }
 
     pub fn install_with_runtime_consent(self) -> Result<AppImageApp, String> {
+        let release_assets: Vec<&str> = self.release_assets.iter().map(String::as_str).collect();
         integrate_download(
             &self.path,
             &self.source,
+            &release_assets,
             &self.asset.release.tag,
             &self.asset.release.revision,
             true,
@@ -778,6 +780,7 @@ pub fn prepare_install(
         return Ok(PreparedInstall::NeedsRuntimeConsent(StagedInstall {
             app_name: app.name.clone(),
             asset: asset.clone(),
+            release_assets: release_assets.iter().map(ToString::to_string).collect(),
             path,
             source,
             _scratch: scratch,
@@ -787,6 +790,7 @@ pub fn prepare_install(
     integrate_download(
         &path,
         &source,
+        release_assets,
         &asset.release.tag,
         &asset.release.revision,
         false,
@@ -1018,6 +1022,20 @@ mod tests {
     const ONE_APP_FEED: &[u8] = br#"{"items":[{"name":"App"}]}"#;
 
     #[test]
+    fn cache_dated_in_the_future_is_stale() {
+        let dir = temp_dir("future");
+        std::fs::write(dir.join(FEED_FILE), ONE_APP_FEED).unwrap();
+        let week_ago = std::time::SystemTime::now() - Duration::from_secs(7 * 86_400);
+        assert!(matches!(load_cached_in(&dir, week_ago), Cached::Stale(_)));
+        let moment_ago = std::time::SystemTime::now() - Duration::from_secs(5);
+        assert!(matches!(
+            load_cached_in(&dir, moment_ago),
+            Cached::Fresh(..)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cache_younger_than_a_day_is_fresh() {
         let dir = temp_dir("fresh");
         std::fs::write(dir.join(FEED_FILE), ONE_APP_FEED).unwrap();
@@ -1224,8 +1242,9 @@ printf '%s' '{"items":[{"name":"One","links":[{"type":"GitHub","url":"me/one"}]}
     }
 
     #[test]
-    fn fallback_source_keeps_the_exact_name_when_the_pattern_matches_a_sibling() {
-        // A sibling for the same machine makes the pattern ambiguous.
+    fn fallback_source_keeps_a_pattern_only_when_it_picks_this_asset() {
+        // A sibling for the same machine that the pattern also matches: the
+        // update check tells them apart by shape, so the pattern stays.
         let source = fallback_source(
             "me",
             "app",
@@ -1234,7 +1253,17 @@ printf '%s' '{"items":[{"name":"One","links":[{"type":"GitHub","url":"me/one"}]}
             &["App-1.2.3.AppImage", "App-1.2.3-debug.AppImage"],
             "x86_64",
         );
-        assert_eq!(source, "github:me/app@latest:App-1.2.3.AppImage");
+        assert_eq!(source, "github:me/app@latest:App-*.AppImage");
+        // A tag whose version is not in the asset name leaves the exact name.
+        let source = fallback_source(
+            "me",
+            "app",
+            "App-20240105.AppImage",
+            "release-2024-01",
+            &["App-20240105.AppImage"],
+            "x86_64",
+        );
+        assert_eq!(source, "github:me/app@latest:App-20240105.AppImage");
         let source = fallback_source(
             "me",
             "app",

@@ -42,7 +42,7 @@
   <releases>
     <release version="0.9.0" date="2026-12-03">
       <description>
-        <p>Apply reviewed native transactions with package-plan verification, discover and manage Flatpak apps by scope, and review AppImage extraction and update trust before applying changes.</p>
+        <p>Apply reviewed native transactions with package-plan verification, see which services need a restart afterwards, and review changed configuration files. Discover and manage Flatpak apps by scope, find and install AppImages from the appimage.github.io catalogue with reviewed extraction and update trust, and update firmware through fwupd.</p>
       </description>
     </release>
     <release version="0.8.2" date="2026-10-30">
