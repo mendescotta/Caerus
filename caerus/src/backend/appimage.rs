@@ -1164,12 +1164,15 @@ fn integrate_file(
 }
 
 /// The update source to record for the AppImage at `path`: its embedded
-/// update information when it has some, `fallback` otherwise.
+/// update information when it has some, `fallback` otherwise. An empty
+/// `.upd_info` section (appimagetool's own AppImage has one) is none.
 fn update_source_for(path: &Path, fallback: &str) -> String {
-    read_upd_info_from_path(path).map_or_else(
-        || fallback.to_owned(),
-        |raw| format_update_source(&embedded_info_to_source(&raw)),
-    )
+    read_upd_info_from_path(path)
+        .filter(|raw| !raw.trim().is_empty())
+        .map_or_else(
+            || fallback.to_owned(),
+            |raw| format_update_source(&embedded_info_to_source(&raw)),
+        )
 }
 
 fn integrate_as(
@@ -1905,6 +1908,15 @@ mod tests {
             update_source_for(&path, "github:me/app@latest:App-*.AppImage"),
             "github:a/b@latest:B-*.AppImage"
         );
+        // An empty section (appimagetool ships one) is no update information.
+        let empty =
+            crate::backend::appimage_elf::tests::build_test_elf64_le(&[(".upd_info", b"\0\0\0\0")]);
+        std::fs::write(&path, empty).unwrap();
+        assert_eq!(
+            update_source_for(&path, "github:me/app@latest:App-*.AppImage"),
+            "github:me/app@latest:App-*.AppImage"
+        );
+        assert_eq!(update_source_for(&path, ""), "");
         std::fs::write(&path, b"no ELF here").unwrap();
         assert_eq!(
             update_source_for(&path, "github:me/app@latest:App-*.AppImage"),

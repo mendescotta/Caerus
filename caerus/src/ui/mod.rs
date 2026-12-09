@@ -1,6 +1,8 @@
 pub mod accent;
 pub mod alternatives_dialog;
 #[cfg(feature = "appimage")]
+pub mod appimage_hub_view;
+#[cfg(feature = "appimage")]
 pub mod appimage_page;
 #[cfg(not(feature = "appimage"))]
 #[path = "appimage_page_stub.rs"]

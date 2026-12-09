@@ -6,11 +6,13 @@
 use crate::backend::appimage::{
     list_integrated, set_launch_options, AppImageApp, AppImageAppObject, AppImageStore,
 };
+use crate::backend::appimage_hub::installed_app;
 use crate::backend::appimage_launch::LaunchOptions;
 use crate::backend::appimage_update::{
     check_update, prepare_update, PreparedUpdate, Release, UpdateCheck, UpdateProgress,
 };
 use crate::backend::appimage_update_source::{parse_update_source, UpdateSource};
+use crate::ui::appimage_hub_view::HubView;
 use crate::ui::dialog_util::{cancel_button_row, modal_window, run_async};
 use gio::prelude::*;
 use gtk::glib;
@@ -292,6 +294,13 @@ impl State {
             "{name} is still being updated or removed; try again when that finishes"
         ));
     }
+}
+
+fn apps_of(list: &gio::ListStore) -> Vec<AppImageApp> {
+    (0..list.n_items())
+        .filter_map(|i| list.item(i))
+        .map(|item| app_of(&item))
+        .collect()
 }
 
 fn app_of(obj: &glib::Object) -> AppImageApp {
@@ -1061,6 +1070,9 @@ struct Inner {
     // lives as long as the page; the cards only hold it weakly.
     #[allow(dead_code)]
     state: Rc<State>,
+    // Held like `state`: the view's own handlers only hold it weakly.
+    #[allow(dead_code)]
+    hub: HubView,
 }
 
 #[derive(Clone)]
@@ -1083,6 +1095,16 @@ impl AppImagePage {
         widget.set_margin_bottom(12);
 
         let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        // Installed AppImages, or the AppImageHub search.
+        let views = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        views.add_css_class("linked");
+        let installed_button = gtk::ToggleButton::with_label("Installed");
+        let find_button = gtk::ToggleButton::with_label("Find");
+        find_button.set_group(Some(&installed_button));
+        installed_button.set_active(true);
+        views.append(&installed_button);
+        views.append(&find_button);
+        toolbar.append(&views);
         let add_button = gtk::Button::with_label("Add AppImage…");
         add_button.add_css_class("suggested-action");
         toolbar.append(&add_button);
@@ -1153,7 +1175,65 @@ impl AppImagePage {
         result_stack.add_named(&scroller, Some("list"));
         let list = store.list();
         result_stack.set_visible_child_name(if list.n_items() == 0 { "empty" } else { "list" });
-        widget.append(&result_stack);
+
+        let hub = {
+            let state_for_install = Rc::downgrade(&state);
+            let state_for_open = Rc::downgrade(&state);
+            let installed_button = installed_button.downgrade();
+            HubView::new(
+                move || {
+                    if let Some(state) = state_for_install.upgrade() {
+                        state.reload();
+                    }
+                },
+                move |hub_app| {
+                    let (Some(state), Some(installed_button)) =
+                        (state_for_open.upgrade(), installed_button.upgrade())
+                    else {
+                        return;
+                    };
+                    installed_button.set_active(true);
+                    let integrated = apps_of(&state.store.list());
+                    if let Some(app) = installed_app(hub_app, &integrated) {
+                        if let Some(parts) = state.card_for(app) {
+                            parts.launch.grab_focus();
+                        }
+                    }
+                },
+            )
+        };
+        hub.set_integrated(apps_of(&list));
+        let views_stack = gtk::Stack::new();
+        views_stack.set_vexpand(true);
+        views_stack.add_named(&result_stack, Some("installed"));
+        views_stack.add_named(hub.widget(), Some("find"));
+        widget.append(&views_stack);
+        {
+            let views_stack = views_stack.downgrade();
+            let add_button = add_button.downgrade();
+            let hub = hub.downgrade();
+            find_button.connect_toggled(move |button| {
+                let (Some(views_stack), Some(add_button)) =
+                    (views_stack.upgrade(), add_button.upgrade())
+                else {
+                    return;
+                };
+                let find = button.is_active();
+                views_stack.set_visible_child_name(if find { "find" } else { "installed" });
+                add_button.set_visible(!find);
+                if let (true, Some(hub)) = (find, hub.upgrade()) {
+                    hub.activate();
+                }
+            });
+        }
+        {
+            let hub = hub.downgrade();
+            list.connect_items_changed(move |list, _, _, _| {
+                if let Some(hub) = hub.upgrade() {
+                    hub.set_integrated(apps_of(list));
+                }
+            });
+        }
 
         {
             // Weak: the list owns this handler, and result_stack owns the
@@ -1173,7 +1253,7 @@ impl AppImagePage {
         }
 
         Self {
-            inner: Rc::new(Inner { widget, state }),
+            inner: Rc::new(Inner { widget, state, hub }),
         }
     }
 

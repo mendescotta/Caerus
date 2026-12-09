@@ -1,8 +1,6 @@
 //! The AppImageHub catalogue (`appimage.github.io`): parsing, search, cache
 //! and installing an app from its latest GitHub release. The feed is
 //! untrusted data: its text is only ever shown as plain text.
-// Used by the Find view (`ui::appimage_hub_view`), added in a later commit.
-#![allow(dead_code)]
 
 use crate::backend::appimage::{
     extraction_runs_the_appimage, integrate_download, unique_scratch_dir, AppImageApp, ScratchGuard,
@@ -86,7 +84,9 @@ fn parse_app(item: &serde_json::Value) -> Option<HubApp> {
             .unwrap_or_default()
     };
     Some(HubApp {
-        description: text(item, "description").unwrap_or_default(),
+        description: text(item, "description")
+            .map(|html| plain_text(&html))
+            .unwrap_or_default(),
         categories: strings("categories"),
         license: text(item, "license"),
         icon: strings("icons").into_iter().next(),
@@ -94,6 +94,62 @@ fn parse_app(item: &serde_json::Value) -> Option<HubApp> {
         project_url,
         name,
     })
+}
+
+/// The feed's descriptions are HTML snippets (`<p>`, `<ul><li>`): their text
+/// only, with tags dropped, common entities decoded and whitespace
+/// collapsed. Nothing is ever interpreted as markup.
+fn plain_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(c) = rest.chars().next() {
+        if c == '<' {
+            let after = &rest[1..];
+            let starts_tag = after
+                .chars()
+                .next()
+                .is_some_and(|n| n == '/' || n.is_ascii_alphabetic());
+            if let (true, Some(end)) = (starts_tag, after.find('>')) {
+                out.push(' ');
+                rest = &after[end + 1..];
+                continue;
+            }
+        } else if c == '&' {
+            if let Some((decoded, len)) = entity(rest) {
+                out.push(decoded);
+                rest = &rest[len..];
+                continue;
+            }
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The character `text` starts with as an HTML entity, and its length.
+fn entity(text: &str) -> Option<(char, usize)> {
+    // Entity names are short ASCII: look for `;` among the next few
+    // characters (not bytes, which could split a multi-byte one).
+    let end = text.char_indices().take(12).find(|&(_, c)| c == ';')?.0;
+    let name = &text[1..end];
+    let decoded = match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        _ => {
+            let code = name.strip_prefix('#')?;
+            let value = match code.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => code.parse().ok()?,
+            };
+            char::from_u32(value).filter(|c| !c.is_control() || c.is_whitespace())?
+        }
+    };
+    Some((decoded, end + 1))
 }
 
 /// The hub's `feed.json`. Entries without a name are dropped.
@@ -429,18 +485,21 @@ pub fn fallback_source(owner: &str, repo: &str, asset_name: &str, tag: &str) -> 
     })
 }
 
-/// Whether one of the `integrated` apps updates from `app`'s repository.
-pub fn is_installed(app: &HubApp, integrated: &[AppImageApp]) -> bool {
-    let Some((owner, repo)) = &app.github else {
-        return false;
-    };
-    integrated.iter().any(|installed| {
+/// The integrated app that updates from `app`'s repository, if any.
+pub fn installed_app<'a>(app: &HubApp, integrated: &'a [AppImageApp]) -> Option<&'a AppImageApp> {
+    let (owner, repo) = app.github.as_ref()?;
+    integrated.iter().find(|installed| {
         matches!(
             parse_update_source(&installed.update_source),
             UpdateSource::GitHub { owner: o, repo: r, .. }
                 if o.eq_ignore_ascii_case(owner) && r.eq_ignore_ascii_case(repo)
         )
     })
+}
+
+/// Whether one of the `integrated` apps updates from `app`'s repository.
+pub fn is_installed(app: &HubApp, integrated: &[AppImageApp]) -> bool {
+    installed_app(app, integrated).is_some()
 }
 
 /// A downloaded, verified hub AppImage that can only be read by running it.
@@ -579,6 +638,28 @@ mod tests {
         );
         assert_eq!(apps[2].github, None);
         assert_eq!(apps[3].github, None);
+    }
+
+    #[test]
+    fn html_descriptions_become_plain_text() {
+        assert_eq!(
+            plain_text(
+                "<p>Krita is a &quot;studio&quot;.</p>\n<p>It&apos;s <b>fast</b> &amp; free.</p>"
+            ),
+            "Krita is a \"studio\". It's fast & free."
+        );
+        assert_eq!(plain_text("<ul><li>One</li><li>Two</li></ul>"), "One Two");
+        assert_eq!(
+            plain_text("1 &lt; 2 &gt; 0 &#39;x&#39; &unknown; a<b"),
+            "1 < 2 > 0 'x' &unknown; a<b"
+        );
+        assert_eq!(plain_text("  plain   text \n"), "plain text");
+        // A multi-byte character near an ampersand must not split a slice.
+        assert_eq!(plain_text("R&D — ünïcödé ✓"), "R&D — ünïcödé ✓");
+        assert_eq!(plain_text("&—————"), "&—————");
+        let apps =
+            parse_feed(br#"{"items":[{"name":"A","description":"<p>Hi &amp; bye</p>"}]}"#).unwrap();
+        assert_eq!(apps[0].description, "Hi & bye");
     }
 
     #[test]
