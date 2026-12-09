@@ -8,7 +8,9 @@ use crate::backend::appimage_desktop::{
 };
 use crate::backend::appimage_elf::{read_upd_info_from_path, squashfs_offset};
 use crate::backend::appimage_launch::{self, LaunchOptions};
-use crate::backend::appimage_update_source::{embedded_info_to_source, format_update_source};
+use crate::backend::appimage_update_source::{
+    embedded_info_to_source, format_update_source, glob_matches, parse_update_source, UpdateSource,
+};
 use gio::prelude::*;
 use glib::subclass::prelude::*;
 use std::cell::RefCell;
@@ -1160,7 +1162,15 @@ fn integrate_file(
     keep_source: bool,
     allow_runtime: bool,
 ) -> Result<AppImageApp, String> {
-    integrate_as(source_path, keep_source, allow_runtime, "", "", "")
+    let update_source = update_source_for(source_path, "");
+    integrate_as(
+        source_path,
+        keep_source,
+        allow_runtime,
+        &update_source,
+        "",
+        "",
+    )
 }
 
 /// The update source to record for the AppImage at `path`: its embedded
@@ -1175,11 +1185,53 @@ fn update_source_for(path: &Path, fallback: &str) -> String {
         )
 }
 
+/// The update source to record for a download from `fallback`'s release
+/// stream (an AppImageHub install). The install records that release's tag
+/// as its version, so embedded update information is only kept when it
+/// follows the same stream: the same GitHub repository and tag, with a
+/// pattern that matches the downloaded asset. Anything else (a pinned older
+/// tag, another repository, a non-GitHub transport) would compare the
+/// recorded version against a different release and could offer an older
+/// build as an update, so `fallback` is kept instead.
+fn update_source_for_download(path: &Path, fallback: &str, asset_name: &str) -> String {
+    let embedded = update_source_for(path, "");
+    let same_stream = match (
+        parse_update_source(&embedded),
+        parse_update_source(fallback),
+    ) {
+        (
+            UpdateSource::GitHub {
+                owner,
+                repo,
+                tag,
+                asset_glob,
+            },
+            UpdateSource::GitHub {
+                owner: fallback_owner,
+                repo: fallback_repo,
+                tag: fallback_tag,
+                ..
+            },
+        ) => {
+            owner.eq_ignore_ascii_case(&fallback_owner)
+                && repo.eq_ignore_ascii_case(&fallback_repo)
+                && tag == fallback_tag
+                && glob_matches(&asset_glob, asset_name)
+        }
+        _ => false,
+    };
+    if same_stream {
+        embedded
+    } else {
+        fallback.to_owned()
+    }
+}
+
 fn integrate_as(
     source_path: &Path,
     keep_source: bool,
     allow_runtime: bool,
-    fallback_source: &str,
+    update_source: &str,
     version: &str,
     revision: &str,
 ) -> Result<AppImageApp, String> {
@@ -1191,13 +1243,12 @@ fn integrate_as(
     let extracted = extract(source_path, allow_runtime)?;
     let extension = safe_extension(source_path);
     let id = allocate_id(&file_name, &extension);
-    let update_source = update_source_for(source_path, fallback_source);
     install(
         source_path,
         &extracted,
         &InstallTarget {
             id: &id,
-            update_source: &update_source,
+            update_source,
             version,
             revision,
             launch: &LaunchOptions::default(),
@@ -1218,11 +1269,13 @@ pub fn integrate_download(
     allow_runtime: bool,
 ) -> Result<AppImageApp, String> {
     let _lock = writer_lock()?;
+    let asset_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let update_source = update_source_for_download(path, fallback_source, asset_name);
     integrate_as(
         path,
         false,
         allow_runtime,
-        fallback_source,
+        &update_source,
         version,
         revision,
     )
@@ -1922,6 +1975,38 @@ mod tests {
             update_source_for(&path, "github:me/app@latest:App-*.AppImage"),
             "github:me/app@latest:App-*.AppImage"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_download_keeps_embedded_info_only_on_the_same_release_stream() {
+        let path = std::env::temp_dir().join(format!(
+            "caerus-appimage-stream-{}.AppImage",
+            std::process::id()
+        ));
+        let with_info = |info: &[u8]| {
+            let elf =
+                crate::backend::appimage_elf::tests::build_test_elf64_le(&[(".upd_info", info)]);
+            std::fs::write(&path, elf).unwrap();
+        };
+        let fallback = "github:me/app@latest:App-*.AppImage";
+        let asset = "App-2.0-x86_64.AppImage";
+        // Same repository and tag, a pattern matching the download: kept.
+        with_info(b"gh-releases-zsync|Me|App|latest|App-*-x86_64.AppImage.zsync\0");
+        assert_eq!(
+            update_source_for_download(&path, fallback, asset),
+            "github:Me/App@latest:App-*-x86_64.AppImage"
+        );
+        // A pinned older tag would offer v1.0 as an update to v2.0.
+        with_info(b"gh-releases-zsync|me|app|v1.0|App-*.AppImage.zsync\0");
+        assert_eq!(update_source_for_download(&path, fallback, asset), fallback);
+        // Another repository, a pattern missing the download, or zsync.
+        with_info(b"gh-releases-zsync|other|app|latest|App-*.AppImage.zsync\0");
+        assert_eq!(update_source_for_download(&path, fallback, asset), fallback);
+        with_info(b"gh-releases-zsync|me|app|latest|App-*-aarch64.AppImage.zsync\0");
+        assert_eq!(update_source_for_download(&path, fallback, asset), fallback);
+        with_info(b"zsync|https://example.com/App.AppImage.zsync\0");
+        assert_eq!(update_source_for_download(&path, fallback, asset), fallback);
         let _ = std::fs::remove_file(&path);
     }
 
