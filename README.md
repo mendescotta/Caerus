@@ -10,7 +10,8 @@ AppImage and firmware (fwupd) pages.
 <img src="screenshots/main-window.png" width="100%" alt="Caerus main window">
 
 Native package changes (XBPS and APK) are previewed and checked against the
-package manager's own plan before they run. The GUI runs unprivileged; only
+package manager's own plan before they run; XBPS force removal only warns
+about dependents and runs without that check. The GUI runs unprivileged; only
 the small `caerus-helper` is elevated, through polkit (`pkexec`), so a polkit
 authentication agent must be running.
 
@@ -27,7 +28,9 @@ with Cargo's locked dependencies and offers to install. `CAERUS_REF=main`
 builds the development branch.
 
 Releases also ship a binary archive for x86_64 Void glibc, which needs `gtk4`,
-`libxbps` and `polkit` installed:
+`libxbps` and `polkit` installed. Download
+`caerus-void-linux-x86_64-glibc.tar.gz` and `SHA256SUMS` from the same release
+into one directory, then:
 
 ```sh
 sha256sum -c SHA256SUMS
