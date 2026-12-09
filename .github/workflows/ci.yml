@@ -104,6 +104,27 @@ jobs:
           persist-credentials: false
       - run: tools/test-apk-reviewed.sh docker "${{ matrix.image }}"
 
+  # Build, test and run the APK variant natively, including its real apk
+  # queries, the helper protocol, install.sh and a GUI smoke test.
+  apk-distros:
+    name: apk native (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['alpine:3.23', 'alpine:latest', 'chimeralinux/chimera:latest']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build, test and run
+        env:
+          ENGINE: docker
+          OUT: ${{ runner.temp }}/apk-distros
+          IMAGE: ${{ matrix.image }}
+        run: tools/test-apk-distros.sh "$IMAGE" || { cat "$OUT"/*.log; exit 1; }
+
   scripts:
     runs-on: ubuntu-latest
     steps:

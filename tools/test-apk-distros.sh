@@ -8,9 +8,10 @@
 #   SRC=dir   tree to test (default: this checkout)
 #   OUT=dir   where logs/screenshots go (default: ./temp/apk-distros)
 #   GUI=0     skip the Xvfb GUI run
+#   ENGINE=docker  container engine (default: podman)
 #
-# Each image gets a fresh root container (podman, host network because rootless
-# sysfs mounts fail here). The checkout is mounted read-only and copied into the
+# Each image gets a fresh root container (host network because rootless podman
+# cannot mount sysfs). The checkout is mounted read-only and copied into the
 # container, so nothing on the host changes. Steps: install build deps, build
 # the apk variant, run unit tests, probe every `apk query` the backend issues,
 # drive caerus-helper over its line protocol (installs/removes `tree` inside
@@ -23,6 +24,7 @@ set -eu
 here=${SRC:-$(cd "$(dirname "$0")/.." && pwd)}
 out=${OUT:-$here/temp/apk-distros}
 gui=${GUI:-1}
+engine=${ENGINE:-podman}
 [ $# -gt 0 ] || set -- chimeralinux/chimera:latest alpine:latest alpine:edge
 case "$gui" in 0|1) ;; *) echo "GUI must be 0 or 1" >&2; exit 1 ;; esac
 mkdir -p "$out"
@@ -46,7 +48,7 @@ for img in "$@"; do
             ssh "$host" "rm -rf '$remote'" || true
             ;;
         *)
-            podman run --rm --net=host -e GUI="$gui" \
+            "$engine" run --rm --net=host -e GUI="$gui" \
                 -v "$here:/src:ro" -v "$out:/out" \
                 -v "caerus-cargo-$tag:/root/.cargo" \
                 "$img" sh /src/tools/test-apk-distro-worker.sh /src /work /out >"$out/$tag.log" 2>&1 || rc=$?
