@@ -10,6 +10,11 @@ pub trait Session {
     fn connect_disconnected(&self, f: Box<dyn Fn(DisconnectReason)>) -> u64;
     fn disconnect_disconnected(&self, id: u64);
     fn run_batch(&self, commands: Vec<String>, on_finished: Box<dyn FnOnce(bool)>);
+    /// Whether a batch can wait on a polkit prompt before it does anything,
+    /// so the apply dialog opens on "Waiting for authorization…".
+    fn may_need_authorization(&self) -> bool {
+        true
+    }
 }
 
 /// User vs. system Flatpak installation. Lives here, outside the `flatpak`

@@ -130,6 +130,11 @@ fn run_command(commands: &[String], scope: FlatpakScope, tx: &mpsc::Sender<Worke
 }
 
 impl Session for FlatpakSession {
+    /// A user installation never asks; the system helper may.
+    fn may_need_authorization(&self) -> bool {
+        self.scope == FlatpakScope::System
+    }
+
     fn connect_log(&self, f: Box<dyn Fn(&str)>) -> u64 {
         let id = self.next_id();
         self.on_log.borrow_mut().push((id, Rc::from(f)));
@@ -207,6 +212,12 @@ impl Session for FlatpakSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_system_installation_may_need_authorization() {
+        assert!(!FlatpakSession::new(FlatpakScope::User).may_need_authorization());
+        assert!(FlatpakSession::new(FlatpakScope::System).may_need_authorization());
+    }
     use crate::backend::progress::Event;
     use std::cell::Cell;
     use std::os::unix::fs::PermissionsExt;
