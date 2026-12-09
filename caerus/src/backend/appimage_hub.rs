@@ -9,7 +9,7 @@ use crate::backend::appimage_update::{
     download_verified, valid_github_name, ReleaseAsset, UpdateProgress,
 };
 use crate::backend::appimage_update_source::{
-    format_update_source, parse_update_source, UpdateSource,
+    format_update_source, glob_matches, parse_update_source, UpdateSource,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -307,6 +307,19 @@ fn curl() -> Command {
 
 /// Downloads `url` to `dest` through a temporary file beside it, which
 /// `accept` must approve before it replaces `dest`.
+/// A partial-download path next to `dest`, unique to this call: two
+/// downloads of the same file (from this process or another) never share it.
+fn partial_path(dest: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download");
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    dest.with_file_name(format!(".{name}.part-{}-{n}", std::process::id()))
+}
+
 fn download_replacing(
     url: &str,
     dest: &Path,
@@ -315,13 +328,7 @@ fn download_replacing(
 ) -> Result<Vec<u8>, String> {
     let dir = dest.parent().ok_or("the cache path has no directory")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    let tmp = dir.join(format!(
-        ".{}.part-{}",
-        dest.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("download"),
-        std::process::id()
-    ));
+    let tmp = partial_path(dest);
     let status = curl()
         .args(extra_args)
         .arg("-o")
@@ -451,7 +458,8 @@ pub fn candidate_assets<'a>(assets: &'a [ReleaseAsset], arch: &str) -> Vec<&'a R
 }
 
 /// A pattern for later releases of `asset_name`: each whole-word occurrence
-/// of the tag's version (the tag without a leading `v`) becomes `*`.
+/// of the tag's version (the tag without a leading `v`), possibly written
+/// with a `v` before it, becomes `*` (the `v` is kept).
 pub fn fallback_pattern(asset_name: &str, tag: &str) -> String {
     let version = tag
         .strip_prefix(['v', 'V'])
@@ -464,7 +472,13 @@ pub fn fallback_pattern(asset_name: &str, tag: &str) -> String {
     let mut copied = 0;
     for (start, _) in asset_name.match_indices(version) {
         let end = start + version.len();
-        if start < copied || !is_word_at(asset_name, start, end) {
+        // `v1.2.3` counts as the version too, if the `v` starts a word.
+        let v_start = asset_name[..start]
+            .strip_suffix(['v', 'V'])
+            .map_or(start, str::len);
+        let whole = is_word_at(asset_name, start, end)
+            || (v_start < start && is_word_at(asset_name, v_start, end));
+        if start < copied || !whole {
             continue;
         }
         out.push_str(&asset_name[copied..start]);
@@ -476,12 +490,29 @@ pub fn fallback_pattern(asset_name: &str, tag: &str) -> String {
 }
 
 /// The update source recorded for an app installed from the hub.
-pub fn fallback_source(owner: &str, repo: &str, asset_name: &str, tag: &str) -> String {
+/// `release_assets` are the names of every asset of the release: a pattern
+/// that would also match another of them could never pick exactly one
+/// asset when checking for updates, so the exact name is kept instead.
+pub fn fallback_source(
+    owner: &str,
+    repo: &str,
+    asset_name: &str,
+    tag: &str,
+    release_assets: &[&str],
+) -> String {
+    let pattern = fallback_pattern(asset_name, tag);
+    let ambiguous = release_assets
+        .iter()
+        .any(|other| *other != asset_name && glob_matches(&pattern, other));
     format_update_source(&UpdateSource::GitHub {
         owner: owner.to_owned(),
         repo: repo.to_owned(),
         tag: "latest".to_owned(),
-        asset_glob: fallback_pattern(asset_name, tag),
+        asset_glob: if ambiguous {
+            asset_name.to_owned()
+        } else {
+            pattern
+        },
     })
 }
 
@@ -495,11 +526,6 @@ pub fn installed_app<'a>(app: &HubApp, integrated: &'a [AppImageApp]) -> Option<
                 if o.eq_ignore_ascii_case(owner) && r.eq_ignore_ascii_case(repo)
         )
     })
-}
-
-/// Whether one of the `integrated` apps updates from `app`'s repository.
-pub fn is_installed(app: &HubApp, integrated: &[AppImageApp]) -> bool {
-    installed_app(app, integrated).is_some()
 }
 
 /// A downloaded, verified hub AppImage that can only be read by running it.
@@ -559,6 +585,7 @@ fn download_name(asset: &ReleaseAsset) -> Result<String, String> {
 pub fn prepare_install(
     app: &HubApp,
     asset: &ReleaseAsset,
+    release_assets: &[&str],
     progress: &dyn Fn(UpdateProgress),
 ) -> Result<PreparedInstall, String> {
     let (owner, repo) = app
@@ -570,7 +597,7 @@ pub fn prepare_install(
     let scratch = ScratchGuard(scratch);
     let path = scratch.0.join(download_name(asset)?);
     download_verified(&asset.release, &path, progress)?;
-    let source = fallback_source(owner, repo, &asset.name, &asset.release.tag);
+    let source = fallback_source(owner, repo, &asset.name, &asset.release.tag, release_assets);
     if extraction_runs_the_appimage(&path) {
         progress(UpdateProgress::AwaitingRuntimeConsent);
         return Ok(PreparedInstall::NeedsRuntimeConsent(StagedInstall {
@@ -638,6 +665,20 @@ mod tests {
         );
         assert_eq!(apps[2].github, None);
         assert_eq!(apps[3].github, None);
+    }
+
+    #[test]
+    fn each_download_gets_its_own_partial_file() {
+        let dest = Path::new("/cache/icons/abc.png");
+        let first = partial_path(dest);
+        let second = partial_path(dest);
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), dest.parent());
+        assert!(first
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".abc.png.part-"));
     }
 
     #[test]
@@ -861,10 +902,55 @@ mod tests {
     }
 
     #[test]
+    fn fallback_pattern_replaces_a_v_prefixed_version() {
+        assert_eq!(
+            fallback_pattern("App-v1.2.3-x86_64.AppImage", "v1.2.3"),
+            "App-v*-x86_64.AppImage"
+        );
+        assert_eq!(fallback_pattern("v1.2.3.AppImage", "1.2.3"), "v*.AppImage");
+        // A `v` that ends a longer word is not a version prefix.
+        assert_eq!(
+            fallback_pattern("Appv1.2.3.AppImage", "1.2.3"),
+            "Appv1.2.3.AppImage"
+        );
+    }
+
+    #[test]
+    fn fallback_source_keeps_the_exact_name_when_the_pattern_matches_a_sibling() {
+        // electron-builder: x64 has no arch word, arm64 does.
+        let source = fallback_source(
+            "me",
+            "app",
+            "App-1.2.3.AppImage",
+            "v1.2.3",
+            &[
+                "App-1.2.3.AppImage",
+                "App-1.2.3-arm64.AppImage",
+                "App-1.2.3.tar.gz",
+            ],
+        );
+        assert_eq!(source, "github:me/app@latest:App-1.2.3.AppImage");
+        let source = fallback_source(
+            "me",
+            "app",
+            "App-1.2.3-x86_64.AppImage",
+            "v1.2.3",
+            &["App-1.2.3-x86_64.AppImage", "App-1.2.3-aarch64.AppImage"],
+        );
+        assert_eq!(source, "github:me/app@latest:App-*-x86_64.AppImage");
+    }
+
+    #[test]
     fn fallback_source_is_a_github_source() {
         use crate::backend::appimage_update_source::{parse_update_source, UpdateSource};
         assert_eq!(
-            parse_update_source(&fallback_source("me", "app", "App-1.0.AppImage", "1.0")),
+            parse_update_source(&fallback_source(
+                "me",
+                "app",
+                "App-1.0.AppImage",
+                "1.0",
+                &["App-1.0.AppImage"]
+            )),
             UpdateSource::GitHub {
                 owner: "me".into(),
                 repo: "app".into(),
@@ -884,13 +970,13 @@ mod tests {
             github: Some(("me".into(), "app".into())),
             ..app("App", "", &[])
         };
-        assert!(is_installed(&hub, &integrated));
-        assert!(!is_installed(&app("App", "", &[]), &integrated));
+        assert!(installed_app(&hub, &integrated).is_some());
+        assert!(installed_app(&app("App", "", &[]), &integrated).is_none());
         let other = HubApp {
             github: Some(("me".into(), "other".into())),
             ..app("Other", "", &[])
         };
-        assert!(!is_installed(&other, &integrated));
+        assert!(installed_app(&other, &integrated).is_none());
     }
 
     #[test]
@@ -924,7 +1010,8 @@ mod tests {
         };
 
         let stages = std::cell::RefCell::new(Vec::new());
-        let prepared = prepare_install(&hub, &served, &|p| stages.borrow_mut().push(p));
+        let names = [served.name.as_str()];
+        let prepared = prepare_install(&hub, &served, &names, &|p| stages.borrow_mut().push(p));
         let result = match prepared {
             Ok(PreparedInstall::NeedsRuntimeConsent(staged)) => {
                 assert!(staged.detail().contains("Hub App"));

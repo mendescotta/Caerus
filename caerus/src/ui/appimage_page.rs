@@ -6,7 +6,6 @@
 use crate::backend::appimage::{
     list_integrated, set_launch_options, AppImageApp, AppImageAppObject, AppImageStore,
 };
-use crate::backend::appimage_hub::installed_app;
 use crate::backend::appimage_launch::LaunchOptions;
 use crate::backend::appimage_update::{
     check_update, prepare_update, PreparedUpdate, Release, UpdateCheck, UpdateProgress,
@@ -1186,18 +1185,19 @@ impl AppImagePage {
                         state.reload();
                     }
                 },
-                move |hub_app| {
+                move |app: &AppImageApp| {
                     let (Some(state), Some(installed_button)) =
                         (state_for_open.upgrade(), installed_button.upgrade())
                     else {
                         return;
                     };
                     installed_button.set_active(true);
-                    let integrated = apps_of(&state.store.list());
-                    if let Some(app) = installed_app(hub_app, &integrated) {
-                        if let Some(parts) = state.card_for(app) {
-                            parts.launch.grab_focus();
-                        }
+                    // The card shows the listed copy of this install.
+                    let listed = apps_of(&state.store.list())
+                        .into_iter()
+                        .find(|listed| listed.desktop_path == app.desktop_path);
+                    if let Some(parts) = listed.and_then(|listed| state.card_for(&listed)) {
+                        parts.launch.grab_focus();
                     }
                 },
             )
