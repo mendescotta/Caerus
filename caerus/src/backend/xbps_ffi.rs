@@ -266,8 +266,9 @@ fn restore_stale_candidates(
 /// libxbps only considers the repository a repolocked package was installed
 /// from, so its candidate and upgrade state come from that repository's copy
 /// even when `bestmatching` would pick a newer copy elsewhere. Held, broken
-/// and stale-candidate packages are left alone; a package whose locked
-/// repository offers no copy keeps what it has.
+/// and stale-candidate packages are left alone. A package whose locked
+/// repository offers no copy has no candidate: xbps will not install
+/// another repository's copy over it.
 fn apply_repolock(p: &mut Package, copies: &[RepoCopy]) {
     if !p.is_repolocked || p.candidate_stale {
         return;
@@ -276,6 +277,10 @@ fn apply_repolock(p: &mut Package, copies: &[RepoCopy]) {
         return;
     };
     let Some(copy) = copies.iter().find(|c| c.repository == locked) else {
+        p.version_available = None;
+        if p.state == PkgState::Upgradable {
+            p.state = PkgState::Installed;
+        }
         return;
     };
     p.version_available = Some(copy.version.clone());
@@ -600,10 +605,9 @@ unsafe fn load_inventory(xh: &mut xbps_sys::xbps_handle, last: &mut LastInventor
         ));
     }
 
-    for (name, list) in &inventory.copies {
-        if let Some(p) = ht.get_mut(name) {
-            apply_repolock(p, list);
-        }
+    for p in ht.values_mut().filter(|p| p.is_repolocked) {
+        let copies = copies_for(&p.name, &inventory.candidates, &inventory.copies);
+        apply_repolock(p, &copies);
     }
 
     crate::startup::trace("installed package metadata read");
@@ -1274,6 +1278,23 @@ mod tests {
         unlocked.state = PkgState::Upgradable;
         apply_repolock(&mut unlocked, &copies);
         assert_eq!(unlocked.version_available.as_deref(), Some("3.0_1"));
+    }
+
+    #[test]
+    fn repolock_without_a_copy_in_the_locked_repository_is_not_upgradable() {
+        // Only another repository offers foo (a lone candidate).
+        let p = locked("local", "1.0_1", "2.0_1", &[copy("mirror", "2.0_1")]);
+        assert_eq!(p.version_available, None);
+        assert_eq!(p.state, PkgState::Installed);
+        // Several repositories, none of them the locked one.
+        let copies = [copy("mirror", "2.0_1"), copy("other", "3.0_1")];
+        let mut p = Package {
+            state: PkgState::Upgradable,
+            ..locked("local", "1.0_1", "3.0_1", &[])
+        };
+        apply_repolock(&mut p, &copies);
+        assert_eq!(p.version_available, None);
+        assert_eq!(p.state, PkgState::Installed);
     }
 
     #[test]
