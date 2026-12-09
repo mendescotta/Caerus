@@ -22,7 +22,8 @@
   download integrity. Static extraction uses squashfs-tools. Runtime
   extraction requires explicit consent, and updates disclose when GitHub
   does not supply an asset digest. Launch options set extra arguments and
-  environment variables.
+  environment variables. AppImages set up by Gear Lever or by hand are
+  listed and can be taken over, keeping links and URL handlers working.
 - Find AppImages in the appimage.github.io catalogue: an Explore page with
   categories, search, and installs from the app's latest GitHub release.
 - Update firmware through fwupd when it is available: devices, releases,
