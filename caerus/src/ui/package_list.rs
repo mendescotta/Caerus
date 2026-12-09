@@ -1892,13 +1892,27 @@ mod layout_flush_tests {
                 .expect("the writer should reach the gate");
             assert!(!file.exists(), "the held writer must not have written yet");
 
-            // Release shortly after flush starts waiting for the writer.
+            // Release the writer only once flush has queued its barrier and
+            // is about to wait; the helper records whether flush had already
+            // returned by then. Dropping `release` on a timeout also frees
+            // the writer, so a failure cannot hang the test.
+            let waiting = table_columns::arm_flush_signal();
+            let returned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = returned.clone();
             let releaser = std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                let started = waiting
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .is_ok();
+                let still_waiting = !seen.load(std::sync::atomic::Ordering::SeqCst);
                 let _ = release.send(());
+                started && still_waiting
             });
             list.flush_column_layout();
-            releaser.join().unwrap();
+            returned.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                releaser.join().unwrap(),
+                "flush must still be waiting while the writer is held"
+            );
             assert!(file.exists(), "window close must wait for the queued write");
             let saved = table_columns::load(COLUMNS_TABLE);
             let column = saved
