@@ -101,6 +101,9 @@ pub struct Places {
     pub folders: Vec<PathBuf>,
     /// `mimeapps.list` files that may name a launcher as a default.
     pub mimeapps: Vec<PathBuf>,
+    /// Icon theme folders (`$XDG_DATA_HOME/icons`, `~/.icons`): icons in
+    /// them may be shared, so they are never trashed.
+    pub icon_themes: Vec<PathBuf>,
 }
 
 impl Places {
@@ -122,11 +125,14 @@ impl Places {
             .into_iter()
             .collect();
         mimeapps.push(data_home().join("applications/mimeapps.list"));
+        let mut icon_themes = vec![data_home().join("icons")];
+        icon_themes.extend(in_home(".icons"));
         Self {
             destination: home_applications_dir(),
             applications,
             folders,
             mimeapps,
+            icon_themes,
         }
     }
 }
@@ -145,6 +151,11 @@ pub fn scan_user() -> Vec<ForeignAppImage> {
 pub fn scan(places: &Places, managed: &[PathBuf]) -> Vec<ForeignAppImage> {
     let mut found: BTreeMap<PathBuf, ForeignAppImage> = BTreeMap::new();
     let destination = places.destination.canonicalize().ok();
+    let icon_themes: Vec<PathBuf> = places
+        .icon_themes
+        .iter()
+        .filter_map(|dir| dir.canonicalize().ok())
+        .collect();
     let in_destination = |real: &Path| {
         real.parent()
             .is_some_and(|dir| dir == places.destination || destination.as_deref() == Some(dir))
@@ -219,14 +230,20 @@ pub fn scan(places: &Places, managed: &[PathBuf]) -> Vec<ForeignAppImage> {
             continue;
         }
         let icon = main_group_value(&contents, "Icon").map(|i| unescape_value(&i));
-        // Only an icon file kept beside the AppImage (Gear Lever's
-        // `.icons`) goes with it; theme icons may be shared.
+        // Only an icon file kept beside the AppImage, or one folder down
+        // (Gear Lever's `.icons`), goes with it; theme icons may be shared,
+        // even when the AppImage sits above a theme folder.
         let icon_file = icon
             .as_deref()
             .map(Path::new)
             .filter(|p| p.is_absolute() && p.symlink_metadata().is_ok_and(|m| m.is_file()))
             .and_then(|p| p.canonicalize().ok())
-            .filter(|p| real.parent().is_some_and(|dir| p.starts_with(dir)));
+            .filter(|p| {
+                let dir = real.parent();
+                let folder = p.parent();
+                (folder == dir || folder.and_then(Path::parent) == dir)
+                    && !icon_themes.iter().any(|theme| p.starts_with(theme))
+            });
         if let Some(file) = icon_file {
             if !app.icon_files.contains(&file) {
                 app.icon_files.push(file);
@@ -677,6 +694,27 @@ mod tests {
         )
         .unwrap();
         std::fs::write(downloads.join("notes.txt"), "not an AppImage").unwrap();
+        // An AppImage in the home folder itself, found by its launchers,
+        // whose icons are in theme folders below it: those stay.
+        let loose_app = root.join("Loose.AppImage");
+        appimage(&loose_app);
+        let theme_icons = [
+            root.join(".icons/loose.png"),
+            root.join("share/icons/hicolor/256x256/apps/loose.png"),
+        ];
+        for (n, icon) in theme_icons.iter().enumerate() {
+            std::fs::create_dir_all(icon.parent().unwrap()).unwrap();
+            std::fs::write(icon, "png").unwrap();
+            std::fs::write(
+                applications.join(format!("loose{n}.desktop")),
+                format!(
+                    "[Desktop Entry]\nName=Loose\nIcon={}\nExec={}\n",
+                    icon.display(),
+                    loose_app.display()
+                ),
+            )
+            .unwrap();
+        }
         std::fs::write(
             applications.join("firefox.desktop"),
             "[Desktop Entry]\nName=Firefox\nExec=firefox %u\n",
@@ -693,11 +731,15 @@ mod tests {
                 downloads.clone(),
             ],
             mimeapps: vec![mimeapps],
+            icon_themes: vec![root.join("share/icons"), root.join(".icons")],
         };
         let managed = vec![managed.canonicalize().unwrap()];
         let found = scan(&places, &managed);
         let names: Vec<&str> = found.iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(names, ["Ladybird", "OpenHuman 0.64.15 amd64", "Tiled"]);
+        assert_eq!(
+            names,
+            ["Ladybird", "Loose", "OpenHuman 0.64.15 amd64", "Tiled"]
+        );
 
         let lady = &found[0];
         assert_eq!(lady.path, ladybird.canonicalize().unwrap());
@@ -712,14 +754,17 @@ mod tests {
             lady.handlers,
             [places.applications.join("ladybird-handler.desktop")]
         );
-        let tiled = &found[2];
+        let in_home = &found[1];
+        assert_eq!(in_home.launchers.len(), 2);
+        assert!(in_home.icon_files.is_empty(), "theme icons are left alone");
+        let tiled = &found[3];
         assert_eq!(tiled.launchers, [places.applications.join("tiled.desktop")]);
         assert_eq!(
             tiled.icon_files,
             [gear.join(".icons/tiled").canonicalize().unwrap()]
         );
         assert!(!tiled.is_default_app);
-        let loose = &found[1];
+        let loose = &found[2];
         assert!(loose.launchers.is_empty() && loose.links.is_empty());
         assert!(lady.in_destination && !loose.in_destination && !tiled.in_destination);
         assert_eq!(loose.plan().len(), 1);
