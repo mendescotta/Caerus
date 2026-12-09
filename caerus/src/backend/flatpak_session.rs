@@ -4,12 +4,13 @@
 //! cost that doesn't exist for unprivileged flatpak calls).
 use crate::backend::flatpak_args;
 use crate::backend::flatpak_progress;
+use crate::backend::progress::Event;
 pub use crate::backend::session::FlatpakScope;
 use crate::backend::session::Session;
 use crate::backend::transaction::DisconnectReason;
 use std::cell::{Cell, RefCell};
-use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use std::io::{BufRead, BufReader, Read};
+use std::process::Stdio;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -42,6 +43,8 @@ fn argv_for(verb: &str, rest: &str, scope: FlatpakScope) -> Option<Vec<String>> 
 
 enum WorkerMsg {
     Line(String),
+    /// One command's child exited successfully: its rows are done.
+    CommandSucceeded,
     Done(bool),
 }
 
@@ -74,6 +77,39 @@ impl FlatpakSession {
     }
 }
 
+/// Calls `f` with each non-empty record of `reader`'s output as it arrives.
+/// Records end at `\n` or `\r`: Flatpak redraws its progress line with a
+/// bare `\r`, and waiting for a newline would hold every update back until
+/// the operation ends. Invalid UTF-8 is replaced, never fatal.
+fn for_each_record(reader: impl Read, mut f: impl FnMut(String)) {
+    let mut reader = BufReader::new(reader);
+    let mut record = Vec::new();
+    loop {
+        let consumed = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(buf) => {
+                for &byte in buf {
+                    if byte == b'\n' || byte == b'\r' {
+                        if !record.is_empty() {
+                            f(String::from_utf8_lossy(&record).into_owned());
+                            record.clear();
+                        }
+                    } else {
+                        record.push(byte);
+                    }
+                }
+                buf.len()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => 0,
+            Err(_) => break,
+        };
+        reader.consume(consumed);
+    }
+    if !record.is_empty() {
+        f(String::from_utf8_lossy(&record).into_owned());
+    }
+}
+
 fn run_command(commands: &[String], scope: FlatpakScope, tx: &mpsc::Sender<WorkerMsg>) -> bool {
     for command in commands {
         let Some((verb, arg)) = command.split_once(' ') else {
@@ -82,13 +118,14 @@ fn run_command(commands: &[String], scope: FlatpakScope, tx: &mpsc::Sender<Worke
         let Some(argv) = argv_for(verb, arg, scope) else {
             return false;
         };
-        let child = Command::new("flatpak")
+        // `flatpak::command` pins the locale: `parse_line` only recognizes
+        // the English "Installing"/"Updating"/"Uninstalling" text.
+        let child = crate::backend::flatpak::command()
             .args(&argv)
-            // Flatpak translates its progress lines, and `parse_line`
-            // only recognizes the English "Installing"/"Updating"/
-            // "Uninstalling"/"Changes complete." text — same reasoning as
-            // the catalogue queries and the helper.
-            .env("LC_ALL", "C")
+            // Progress output: `flatpak_progress::Tracker` reads its redraws.
+            // Without stdin a question `-y` does not answer fails at once.
+            .env("FLATPAK_FANCY_OUTPUT", "1")
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn();
@@ -107,16 +144,16 @@ fn run_command(commands: &[String], scope: FlatpakScope, tx: &mpsc::Sender<Worke
             let tx = tx.clone();
             std::thread::Builder::new()
                 .spawn(move || {
-                    for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    for_each_record(stderr, |line| {
                         let _ = tx.send(WorkerMsg::Line(line));
-                    }
+                    });
                 })
                 .ok()
         });
         if let Some(stdout) = child.stdout.take() {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            for_each_record(stdout, |line| {
                 let _ = tx.send(WorkerMsg::Line(line));
-            }
+            });
         }
         if let Some(stderr_thread) = stderr_thread {
             let _ = stderr_thread.join();
@@ -127,11 +164,19 @@ fn run_command(commands: &[String], scope: FlatpakScope, tx: &mpsc::Sender<Worke
         if !status.success() {
             return false;
         }
+        // Success comes from the exit status, never from Flatpak's
+        // "… complete." text, which it prints after a failure too.
+        let _ = tx.send(WorkerMsg::CommandSucceeded);
     }
     true
 }
 
 impl Session for FlatpakSession {
+    /// A user installation never asks; the system helper may.
+    fn may_need_authorization(&self) -> bool {
+        self.scope == FlatpakScope::System
+    }
+
     fn connect_log(&self, f: Box<dyn Fn(&str)>) -> u64 {
         let id = self.next_id();
         self.on_log.borrow_mut().push((id, Rc::from(f)));
@@ -174,18 +219,29 @@ impl Session for FlatpakSession {
             return;
         }
         let on_finished = RefCell::new(Some(on_finished));
+        let mut tracker = flatpak_progress::Tracker::default();
         glib::source::timeout_add_local(Duration::from_millis(15), move || loop {
             match rx.try_recv() {
                 Ok(WorkerMsg::Line(line)) => {
-                    if let Some(event) = flatpak_progress::parse_line(&line) {
+                    let observation = tracker.observe(&line);
+                    for event in &observation.events {
                         let encoded = event.encode();
                         for cb in &log_cbs {
                             cb(&encoded);
                         }
                     }
+                    if observation.redraw {
+                        continue;
+                    }
                     let log_line = format!("LOG {line}");
                     for cb in &log_cbs {
                         cb(&log_line);
+                    }
+                }
+                Ok(WorkerMsg::CommandSucceeded) => {
+                    let encoded = Event::Finished(true).encode();
+                    for cb in &log_cbs {
+                        cb(&encoded);
                     }
                 }
                 Ok(WorkerMsg::Done(ok)) => {
@@ -209,6 +265,31 @@ impl Session for FlatpakSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_end_at_carriage_returns_and_newlines() {
+        let mut records = Vec::new();
+        for_each_record(
+            &b"Installing\xe2\x80\xa6\rInstalling\xe2\x80\xa6  8%\r\r100%\nInstallation complete.\npartial"[..],
+            |record| records.push(record),
+        );
+        assert_eq!(
+            records,
+            [
+                "Installing…",
+                "Installing…  8%",
+                "100%",
+                "Installation complete.",
+                "partial"
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_system_installation_may_need_authorization() {
+        assert!(!FlatpakSession::new(FlatpakScope::User).may_need_authorization());
+        assert!(FlatpakSession::new(FlatpakScope::System).may_need_authorization());
+    }
     use crate::backend::progress::Event;
     use std::cell::Cell;
     use std::os::unix::fs::PermissionsExt;
@@ -274,7 +355,6 @@ mod tests {
                 [
                     "install",
                     "--user",
-                    "--noninteractive",
                     "-y",
                     "-v",
                     "--",
@@ -408,6 +488,7 @@ mod tests {
             events.borrow().first(),
             Some(Event::Package { .. })
         ));
+        assert_eq!(events.borrow().last(), Some(&Event::Finished(true)));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

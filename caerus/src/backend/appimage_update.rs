@@ -129,18 +129,14 @@ impl UpdateCheck {
     }
 }
 
-fn check_github(
+/// A release's tag and raw asset objects, from the GitHub API.
+fn fetch_release_json(
     owner: &str,
     repo: &str,
     tag: &str,
-    asset_glob: &str,
-    current_version: &str,
-    current_revision: &str,
-) -> UpdateCheck {
+) -> Result<(String, Vec<serde_json::Value>), String> {
     if !valid_github_name(owner) || !valid_github_name(repo) || !valid_github_tag(tag) {
-        return UpdateCheck::CheckFailed(
-            "the update information names an invalid GitHub repository or tag".to_string(),
-        );
+        return Err("the update information names an invalid GitHub repository or tag".to_string());
     }
     let path = if tag == "latest" {
         "releases/latest".to_string()
@@ -165,31 +161,116 @@ fn check_github(
     {
         Ok(output) if output.status.success() => output,
         Ok(output) => {
-            return UpdateCheck::CheckFailed(format!(
+            return Err(format!(
                 "GitHub API request failed (exit {:?})",
                 output.status.code()
             ))
         }
-        Err(e) => return UpdateCheck::CheckFailed(format!("could not run curl: {e}")),
+        Err(e) => return Err(format!("could not run curl: {e}")),
     };
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-        return UpdateCheck::CheckFailed("GitHub API returned invalid JSON".to_string());
+        return Err("GitHub API returned invalid JSON".to_string());
     };
     let Some(tag_name) = value.get("tag_name").and_then(|v| v.as_str()) else {
-        return UpdateCheck::CheckFailed("GitHub API response had no tag_name".to_string());
+        return Err("GitHub API response had no tag_name".to_string());
     };
-    let raw_assets: &[serde_json::Value] = value
+    let assets = value
         .get("assets")
         .and_then(|v| v.as_array())
-        .map_or(&[], Vec::as_slice);
-    let assets: Vec<(String, String)> = raw_assets
-        .iter()
-        .filter_map(|a| {
-            let name = a.get("name")?.as_str()?.to_string();
-            let url = a.get("browser_download_url")?.as_str()?.to_string();
-            Some((name, url))
-        })
-        .collect();
+        .cloned()
+        .unwrap_or_default();
+    Ok((tag_name.to_string(), assets))
+}
+
+/// An asset's name and download URL, when the API reported both.
+fn asset_name_url(asset: &serde_json::Value) -> Option<(String, String)> {
+    let name = asset.get("name")?.as_str()?.to_string();
+    let url = asset.get("browser_download_url")?.as_str()?.to_string();
+    Some((name, url))
+}
+
+/// The `Release` for one asset of the release tagged `tag`.
+fn asset_release(
+    tag: &str,
+    download_url: &str,
+    asset: &serde_json::Value,
+) -> Result<Release, String> {
+    Ok(Release {
+        tag: tag.to_string(),
+        download_url: download_url.to_string(),
+        revision: asset_revision(asset),
+        sha256: asset_sha256(asset)?,
+        size: asset
+            .get("size")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&size| size > 0),
+    })
+}
+
+/// One downloadable asset of a release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    /// `tag` is the release's; the other fields describe this asset.
+    pub release: Release,
+}
+
+/// Every asset of `owner/repo`'s release `tag` (`latest` for the newest)
+/// that downloads over HTTPS, in the API's order. An asset with an unusable
+/// digest fails the whole lookup, as it fails an update check.
+pub fn fetch_release(owner: &str, repo: &str, tag: &str) -> Result<Vec<ReleaseAsset>, String> {
+    let (tag_name, raw_assets) = fetch_release_json(owner, repo, tag)?;
+    let mut assets = Vec::new();
+    for asset in &raw_assets {
+        let Some((name, url)) = asset_name_url(asset) else {
+            continue;
+        };
+        if !url.starts_with("https://") {
+            continue;
+        }
+        let release = asset_release(&tag_name, &url, asset)?;
+        assets.push(ReleaseAsset { name, release });
+    }
+    Ok(assets)
+}
+
+/// The release assets an update may pick on `arch`. A pattern that names no
+/// architecture (`App-*.AppImage`, generated from an unmarked asset) would
+/// otherwise accept a later release's only asset even when that is built for
+/// another machine (`App-2.0-aarch64.AppImage`), so assets naming a different
+/// architecture are dropped. A pattern that names one is left as written.
+fn compatible_assets(
+    assets: Vec<(String, String)>,
+    asset_glob: &str,
+    arch: &str,
+) -> Vec<(String, String)> {
+    use crate::backend::appimage_hub::{names_an_arch, names_other_arch};
+    if names_an_arch(asset_glob) {
+        return assets;
+    }
+    assets
+        .into_iter()
+        .filter(|(name, _)| !names_other_arch(name, arch))
+        .collect()
+}
+
+fn check_github(
+    owner: &str,
+    repo: &str,
+    tag: &str,
+    asset_glob: &str,
+    current_version: &str,
+    current_revision: &str,
+) -> UpdateCheck {
+    let (tag_name, raw_assets) = match fetch_release_json(owner, repo, tag) {
+        Ok(found) => found,
+        Err(e) => return UpdateCheck::CheckFailed(e),
+    };
+    let assets = compatible_assets(
+        raw_assets.iter().filter_map(asset_name_url).collect(),
+        asset_glob,
+        std::env::consts::ARCH,
+    );
     let (asset_name, download_url) = match find_matching_asset(&assets, asset_glob) {
         Ok(found) => found,
         Err(e) => return UpdateCheck::CheckFailed(e),
@@ -202,19 +283,18 @@ fn check_github(
     let asset = raw_assets
         .iter()
         .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(asset_name.as_str()));
-    let sha256 = match asset.map(asset_sha256).transpose() {
-        Ok(digest) => digest.flatten(),
-        Err(e) => return UpdateCheck::CheckFailed(e),
-    };
-    let release = Release {
-        tag: tag_name.to_string(),
-        download_url: download_url.clone(),
-        revision: asset.map(asset_revision).unwrap_or_default(),
-        sha256,
-        size: asset
-            .and_then(|a| a.get("size"))
-            .and_then(serde_json::Value::as_u64)
-            .filter(|&size| size > 0),
+    let release = match asset {
+        Some(asset) => match asset_release(&tag_name, download_url, asset) {
+            Ok(release) => release,
+            Err(e) => return UpdateCheck::CheckFailed(e),
+        },
+        None => Release {
+            tag: tag_name,
+            download_url: download_url.clone(),
+            revision: String::new(),
+            sha256: None,
+            size: None,
+        },
     };
     if current_version.is_empty() {
         // Happens right after `integrate()`, before any update has ever
@@ -291,7 +371,7 @@ fn percent_encode(value: &str) -> String {
     out
 }
 
-fn valid_github_name(name: &str) -> bool {
+pub(crate) fn valid_github_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 100
         && name != "."
@@ -417,24 +497,14 @@ impl StagedUpdate {
     }
 }
 
-/// Downloads the release and checks its digest, when published. Static
-/// extraction can proceed immediately. A runtime-only download is returned
-/// without executing it so the caller can ask for consent.
-pub fn prepare_update(
-    app: &AppImageApp,
+/// Downloads `release` to `dest`, reporting progress, and checks it against
+/// the release's published SHA-256 digest when there is one.
+pub fn download_verified(
     release: &Release,
+    dest: &std::path::Path,
     progress: &dyn Fn(UpdateProgress),
-) -> Result<PreparedUpdate, String> {
+) -> Result<(), String> {
     let download_url = release.download_url.as_str();
-    let tmp_dir = appimage::unique_scratch_dir("caerus-appimage-update")
-        .map_err(|e| format!("could not create a scratch directory: {e}"))?;
-    let staged = StagedUpdate {
-        app: app.clone(),
-        release: release.clone(),
-        scratch: appimage::ScratchGuard(tmp_dir),
-    };
-    let tmp_path = staged.path();
-
     progress(UpdateProgress::Downloading {
         downloaded: 0,
         total: release.size,
@@ -457,7 +527,7 @@ pub fn prepare_update(
             "30",
             "-o",
         ])
-        .arg(&tmp_path)
+        .arg(dest)
         .arg("--")
         .arg(download_url)
         .stdin(std::process::Stdio::null())
@@ -472,7 +542,7 @@ pub fn prepare_update(
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) => {
-                let downloaded = std::fs::metadata(&tmp_path).map_or(0, |m| m.len());
+                let downloaded = std::fs::metadata(dest).map_or(0, |m| m.len());
                 progress(UpdateProgress::Downloading {
                     downloaded,
                     total: release.size,
@@ -491,8 +561,8 @@ pub fn prepare_update(
     }
     if let Some(expected) = &release.sha256 {
         progress(UpdateProgress::Verifying);
-        let actual = sha256_file(&tmp_path)
-            .map_err(|e| format!("could not check the downloaded update: {e}"))?;
+        let actual =
+            sha256_file(dest).map_err(|e| format!("could not check the downloaded update: {e}"))?;
         if &actual != expected {
             return Err(format!(
                 "the downloaded update does not match the SHA-256 digest published when \
@@ -501,6 +571,26 @@ pub fn prepare_update(
             ));
         }
     }
+    Ok(())
+}
+
+/// Downloads the release and checks its digest, when published. Static
+/// extraction can proceed immediately. A runtime-only download is returned
+/// without executing it so the caller can ask for consent.
+pub fn prepare_update(
+    app: &AppImageApp,
+    release: &Release,
+    progress: &dyn Fn(UpdateProgress),
+) -> Result<PreparedUpdate, String> {
+    let tmp_dir = appimage::unique_scratch_dir("caerus-appimage-update")
+        .map_err(|e| format!("could not create a scratch directory: {e}"))?;
+    let staged = StagedUpdate {
+        app: app.clone(),
+        release: release.clone(),
+        scratch: appimage::ScratchGuard(tmp_dir),
+    };
+    let tmp_path = staged.path();
+    download_verified(release, &tmp_path, progress)?;
     if appimage::update_needs_runtime(app, &tmp_path)? {
         progress(UpdateProgress::AwaitingRuntimeConsent);
         return Ok(PreparedUpdate::NeedsRuntimeConsent(staged));
@@ -579,6 +669,52 @@ printf '{"tag_name":"continuous","assets":[{"id":7,"updated_at":"2026-01-01T00:0
             check_update(&rolling_app("")),
             UpdateCheck::VersionUnknown(_)
         ));
+    }
+
+    #[test]
+    fn an_unmarked_pattern_skips_assets_built_for_another_arch() {
+        let assets = |names: &[&str]| -> Vec<(String, String)> {
+            names
+                .iter()
+                .map(|n| (n.to_string(), format!("https://e/{n}")))
+                .collect()
+        };
+        let names = |found: Vec<(String, String)>| -> Vec<String> {
+            found.into_iter().map(|(n, _)| n).collect()
+        };
+        // Only another arch's build: nothing to update to.
+        let other = compatible_assets(
+            assets(&["App-2.0-aarch64.AppImage"]),
+            "App-*.AppImage",
+            "x86_64",
+        );
+        assert!(find_matching_asset(&other, "App-*.AppImage").is_err());
+        // This arch's build and an unmarked one stay candidates.
+        assert_eq!(
+            names(compatible_assets(
+                assets(&["App-2.0-aarch64.AppImage", "App-2.0-x86_64.AppImage"]),
+                "App-*.AppImage",
+                "x86_64",
+            )),
+            ["App-2.0-x86_64.AppImage"]
+        );
+        assert_eq!(
+            names(compatible_assets(
+                assets(&["App-2.0.AppImage"]),
+                "App-*.AppImage",
+                "x86_64",
+            )),
+            ["App-2.0.AppImage"]
+        );
+        // A pattern naming an architecture is followed as written.
+        assert_eq!(
+            names(compatible_assets(
+                assets(&["App-2.0-aarch64.AppImage"]),
+                "App-*-aarch64.AppImage",
+                "x86_64",
+            )),
+            ["App-2.0-aarch64.AppImage"]
+        );
     }
 
     fn release(tag: &str, download_url: &str) -> Release {
@@ -680,6 +816,34 @@ printf '{"tag_name":"v2.0.0","assets":[{"name":"App-2.0.0.AppImage","browser_dow
             UpdateCheck::Available(release) => assert_eq!(release.tag, "v2.0.0"),
             other => panic!("expected Available, got {other:?}"),
         }
+    }
+
+    #[test]
+    #[ignore = "mutates PATH; run with --ignored --test-threads=1"]
+    fn fetch_release_lists_every_https_asset_with_its_digest_and_size() {
+        let _guard = PathGuard::with_fake_curl(
+            "fetch-release",
+            r#"#!/bin/sh
+printf '{"tag_name":"v1.0","assets":[{"id":1,"updated_at":"x","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111","size":10,"name":"App-1.0-x86_64.AppImage","browser_download_url":"https://example.com/App-1.0-x86_64.AppImage"},{"name":"App-1.0-aarch64.AppImage","browser_download_url":"https://example.com/App-1.0-aarch64.AppImage"},{"name":"notes.txt","browser_download_url":"http://example.com/notes.txt"}]}'
+"#,
+        );
+        let assets = fetch_release("me", "app", "latest").unwrap();
+        let names: Vec<_> = assets.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["App-1.0-x86_64.AppImage", "App-1.0-aarch64.AppImage"]
+        );
+        assert_eq!(
+            assets[0].release.sha256.as_deref(),
+            Some("1111111111111111111111111111111111111111111111111111111111111111")
+        );
+        assert_eq!(assets[0].release.size, Some(10));
+        assert_eq!(
+            assets[0].release.download_url,
+            "https://example.com/App-1.0-x86_64.AppImage"
+        );
+        assert_eq!(assets[1].release.sha256, None);
+        assert!(assets.iter().all(|a| a.release.tag == "v1.0"));
     }
 
     #[test]

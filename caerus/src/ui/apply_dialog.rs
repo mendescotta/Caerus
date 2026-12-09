@@ -314,6 +314,33 @@ fn flatpak_requested_app(_verb: &str, _rest: &str) -> Option<String> {
     None
 }
 
+const WAITING_FOR_AUTHORIZATION: &str = "Waiting for authorization…";
+const STARTING: &str = "Starting…";
+const APPLYING: &str = "Applying changes…";
+
+fn initial_status(may_need_authorization: bool) -> &'static str {
+    if may_need_authorization {
+        WAITING_FOR_AUTHORIZATION
+    } else {
+        STARTING
+    }
+}
+
+/// The headline once `event` arrives while the dialog shows `current`.
+/// Only the native helper sends `Command`; Flatpak reports `Package` and
+/// `Phase` alone, so either of those also ends the wait.
+fn status_after(current: &str, event: &Event) -> Option<&'static str> {
+    match event {
+        Event::Command { .. } => Some(APPLYING),
+        Event::Phase(_) | Event::Package { .. } | Event::Progress(_)
+            if current == WAITING_FOR_AUTHORIZATION || current == STARTING =>
+        {
+            Some(APPLYING)
+        }
+        _ => None,
+    }
+}
+
 fn run_inner(
     parent: Option<&gtk::Window>,
     session: &Rc<dyn Session>,
@@ -330,7 +357,7 @@ fn run_inner(
     card.add_css_class("overall-card");
     card.add_css_class("card");
     let top = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    let status = gtk::Label::new(Some("Waiting for authorization…"));
+    let status = gtk::Label::new(Some(initial_status(session.may_need_authorization())));
     status.set_xalign(0.0);
     status.set_hexpand(true);
     status.set_wrap(true);
@@ -426,6 +453,8 @@ fn run_inner(
         let log = log_text.clone();
         copy.connect_clicked(move |b| b.clipboard().set_text(&log.borrow()));
     }
+    // The transaction's own percentage, from tools that report one.
+    let reported: Rc<Cell<Option<u8>>> = Rc::default();
     let busy = Rc::new(Cell::new(true));
     {
         let busy = busy.clone();
@@ -453,6 +482,7 @@ fn run_inner(
         // requested packages already finished. The progress bar must not
         // visibly move backward, so the shown fraction only ever increases.
         let max_fraction = Rc::new(Cell::new(0.0f64));
+        let reported = reported.clone();
         Rc::new(move || {
             let rows_ref = rows.borrow();
             let total = rows_ref.len();
@@ -460,8 +490,18 @@ fn run_inner(
                 .values()
                 .filter(|row| row.state == ResultState::Completed)
                 .count();
-            if total > 0 {
-                let fraction = (done as f64 / total as f64).max(max_fraction.get());
+            // A tool that reports its own progress (Flatpak) moves the bar
+            // while its few rows are still working.
+            let reported = reported.get().map(|percent| f64::from(percent) / 100.0);
+            if total > 0 || reported.is_some() {
+                let rows_fraction = if total > 0 {
+                    done as f64 / total as f64
+                } else {
+                    0.0
+                };
+                let fraction = rows_fraction
+                    .max(reported.unwrap_or(0.0))
+                    .max(max_fraction.get());
                 max_fraction.set(fraction);
                 progress.set_fraction(fraction);
                 pct.set_text(&format!("{}%", (fraction * 100.0).round()));
@@ -486,8 +526,12 @@ fn run_inner(
         let phase_index = phase_index.clone();
         let plan = plan.clone();
         let restarts = restarts.clone();
+        let reported = reported.clone();
         Rc::new(move |event| {
             debug_assert!(Event::parse(&event.encode()).is_some());
+            if let Some(text) = status_after(&status.text(), &event) {
+                status.set_text(text);
+            }
             match event {
                 Event::Command { verb, names } => {
                     active.borrow_mut().clear();
@@ -503,7 +547,6 @@ fn run_inner(
                         _ => "Running package operation",
                     };
                     phase.set_text(label);
-                    status.set_text("Applying changes…");
                 }
                 Event::Phase(stage) => {
                     phase.set_text(&stage);
@@ -537,6 +580,7 @@ fn run_inner(
                     phase_index.set(stage_phase.max(phase_index.get()));
                 }
                 Event::Restart(item) => restarts.borrow_mut().push(item),
+                Event::Progress(percent) => reported.set(Some(percent)),
                 Event::Finished(success) => {
                     for name in active.borrow().iter() {
                         if let Some(row) = rows.borrow_mut().get_mut(name) {
@@ -881,6 +925,44 @@ done
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flatpak_progress_ends_the_authorization_wait() {
+        let package = Event::Package {
+            name: "org.example.App".into(),
+            version: String::new(),
+            stage: "Installing".into(),
+        };
+        let phase = Event::Phase("Downloading".into());
+        for initial in [initial_status(true), initial_status(false)] {
+            assert_eq!(status_after(initial, &package), Some(APPLYING));
+            assert_eq!(status_after(initial, &phase), Some(APPLYING));
+        }
+        assert_eq!(status_after(APPLYING, &package), None);
+        assert_eq!(status_after("Finished successfully.", &phase), None);
+        assert_eq!(
+            status_after(WAITING_FOR_AUTHORIZATION, &Event::Finished(true)),
+            None
+        );
+    }
+
+    #[test]
+    fn helper_commands_still_mark_the_batch_applying() {
+        let command = Event::Command {
+            verb: "INSTALL".into(),
+            names: vec!["a".into()],
+        };
+        assert_eq!(
+            status_after(WAITING_FOR_AUTHORIZATION, &command),
+            Some(APPLYING)
+        );
+    }
+
+    #[test]
+    fn sessions_without_authorization_do_not_claim_to_wait_for_it() {
+        assert_eq!(initial_status(true), WAITING_FOR_AUTHORIZATION);
+        assert_eq!(initial_status(false), STARTING);
+    }
     #[test]
     fn reviewed_plan_is_not_a_package_row() {
         assert_eq!(

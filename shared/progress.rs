@@ -20,6 +20,9 @@ pub enum Event {
         stage: String,
     },
     Finished(bool),
+    /// How much of the whole transaction is done, in percent (0–100), when
+    /// the tool reports it.
+    Progress(u8),
     /// Report-only: something needs a restart after the transaction.
     Restart(Restart),
 }
@@ -82,6 +85,7 @@ impl Event {
                 stage.clone(),
             ],
             Self::Finished(ok) => vec!["finished".into(), if *ok { "ok" } else { "error" }.into()],
+            Self::Progress(percent) => vec!["progress".into(), (*percent).min(100).to_string()],
             Self::Restart(Restart::Service { manager, name, dir }) => vec![
                 "restart".into(),
                 "service".into(),
@@ -131,6 +135,10 @@ impl Event {
             },
             ["finished", "ok"] => Self::Finished(true),
             ["finished", "error"] => Self::Finished(false),
+            ["progress", percent] => match percent.parse::<u8>() {
+                Ok(percent) if percent <= 100 => Self::Progress(percent),
+                _ => return None,
+            },
             ["restart", "service", manager, name, dir]
                 if valid_service_name(manager)
                     && valid_service_name(name)
@@ -239,6 +247,9 @@ mod tests {
                 stage: "Installing".into(),
             },
             Event::Finished(false),
+            Event::Progress(0),
+            Event::Progress(45),
+            Event::Progress(100),
             Event::Restart(Restart::Service {
                 manager: "runit".into(),
                 name: "dbus".into(),
@@ -256,6 +267,9 @@ mod tests {
         }
         assert!(Event::parse("LOG EVENT 1\tfinished\tok").is_none());
         assert!(Event::parse("EVENT 1\tfinished\tperhaps").is_none());
+        assert!(Event::parse("EVENT 1\tprogress\t101").is_none());
+        assert!(Event::parse("EVENT 1\tprogress\t-1").is_none());
+        assert!(Event::parse("EVENT 1\tprogress\thalf").is_none());
         assert!(Event::parse("EVENT 1\tpackage\tfoo\t1\tbad\nvalue").is_none());
     }
     #[test]

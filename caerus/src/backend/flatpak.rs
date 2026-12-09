@@ -126,10 +126,21 @@ pub fn flatpak_available() -> bool {
     glib::find_program_in_path("flatpak").is_some()
 }
 
+/// A `flatpak` invocation whose output Caerus can parse. Flatpak translates
+/// its messages, and the parsers only know the English text, so the locale is
+/// pinned. `G_MESSAGES_DEBUG` is dropped because GLib prints debug and info
+/// messages to stdout, where they would be read as catalogue rows, remote
+/// names or progress lines (Caerus started with `G_MESSAGES_DEBUG=all`, as
+/// `scripts/debug-run.sh` does, otherwise lists none of the remotes).
+pub fn command() -> Command {
+    let mut command = Command::new("flatpak");
+    command.env("LC_ALL", "C").env_remove("G_MESSAGES_DEBUG");
+    command
+}
+
 fn query(args: &[&str]) -> Result<String, String> {
-    let output = Command::new("flatpak")
+    let output = command()
         .args(args)
-        .env("LC_ALL", "C")
         .output()
         .map_err(|error| format!("Could not run flatpak: {error}"))?;
     if !output.status.success() {
@@ -206,14 +217,26 @@ pub struct Catalogue {
     /// Every configured remote, including ones with no apps listed yet, so a
     /// cold (never refreshed) remote can still have its metadata fetched.
     pub remotes: Vec<String>,
+    /// Remotes that could not be listed because the installation holds no
+    /// cached summary for them. Flatpak deletes it when the installation's
+    /// last app is uninstalled; refreshing the remote downloads it again.
+    pub uncached: Vec<String>,
 }
+
+/// Flatpak's error when `remote-ls --cached` finds no summary on disk.
+const NO_CACHED_SUMMARY: &str = "No cached summary for remote";
 
 /// A load's catalogue, plus the remotes whose AppStream data is missing or
 /// stale and worth refreshing afterwards.
 fn load_apps(scope: FlatpakScope) -> (Result<Catalogue, String>, Vec<String>) {
     match load_apps_with(scope, query) {
         Ok(mut catalogue) => {
-            let stale = attach_appstream(&mut catalogue.apps, &catalogue.remotes, scope, query);
+            let mut stale = attach_appstream(&mut catalogue.apps, &catalogue.remotes, scope, query);
+            for remote in &catalogue.uncached {
+                if !stale.contains(remote) {
+                    stale.push(remote.clone());
+                }
+            }
             (Ok(catalogue), stale)
         }
         Err(e) => (Err(e), Vec::new()),
@@ -323,6 +346,7 @@ fn load_apps_with(
         String::new()
     });
     let mut available = Vec::new();
+    let mut uncached = Vec::new();
     let remote_names: Vec<String> = remotes
         .lines()
         .filter(|name| !name.is_empty())
@@ -339,7 +363,12 @@ fn load_apps_with(
             remote,
         ]) {
             Ok(output) => available.extend(parse_remote_ls(remote, &output)),
-            Err(e) => warnings.push(e),
+            Err(e) => {
+                if e.contains(NO_CACHED_SUMMARY) {
+                    uncached.push(remote.to_owned());
+                }
+                warnings.push(e);
+            }
         }
     }
     for warning in &warnings {
@@ -349,6 +378,7 @@ fn load_apps_with(
         apps: merge_apps(installed, available),
         warnings,
         remotes: remote_names,
+        uncached,
     })
 }
 
@@ -648,6 +678,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn flatpak_command_output_is_parseable() {
+        let command = command();
+        assert_eq!(command.get_program(), "flatpak");
+        let envs: Vec<_> = command.get_envs().collect();
+        assert!(envs.contains(&("LC_ALL".as_ref(), Some("C".as_ref()))));
+        assert!(envs.contains(&("G_MESSAGES_DEBUG".as_ref(), None)));
+    }
+
+    #[test]
     fn scope_change_during_in_flight_load_is_not_dropped() {
         // Reproduces: user toggles to System while the initial User load is
         // still running. Before the fix, `request()` saw `loading` already
@@ -834,6 +873,23 @@ mod tests {
         let removals: Vec<_> = apps.iter().map(remove_command).collect();
         assert!(removals.contains(&"FLATPAK_REMOVE app/org.example.App/x86_64/stable".to_string()));
         assert!(removals.contains(&"FLATPAK_REMOVE app/org.example.App/aarch64/stable".to_string()));
+    }
+
+    #[test]
+    fn a_remote_without_a_cached_summary_is_marked_for_refresh() {
+        let catalogue = load_apps_with(FlatpakScope::User, |args| match args[0] {
+            "remotes" => Ok("flathub\nother\n".into()),
+            "remote-ls" if args.last() == Some(&"flathub") => Err(
+                "flatpak remote-ls failed: error: Unable to load summary from remote flathub: \
+                 No cached summary for remote 'flathub'"
+                    .into(),
+            ),
+            "remote-ls" => Err("flatpak remote-ls failed: unreachable".into()),
+            _ => Ok(String::new()),
+        })
+        .unwrap();
+        assert_eq!(catalogue.uncached, ["flathub"]);
+        assert_eq!(catalogue.warnings.len(), 2);
     }
 
     #[test]

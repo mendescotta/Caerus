@@ -69,12 +69,17 @@ pub fn parse<'a>(verb: &str, rest: &'a str) -> Option<Result<Command<'a>, &'stat
 
 /// The `flatpak` arguments (without the program name) for `command` in the
 /// installation selected by `scope_flag` (`--user` or `--system`).
-/// `verbose` adds `-v` to the transaction verbs.
-pub fn args<'a>(command: &Command<'a>, scope_flag: &'a str, verbose: bool) -> Vec<&'a str> {
+/// `progress` asks for the transaction verbs' progress output: it drops
+/// `--noninteractive`, which silences it, and adds `-v`. `-y` still answers
+/// every question; the caller must give the process no stdin, so a prompt
+/// `-y` does not cover fails instead of waiting.
+pub fn args<'a>(command: &Command<'a>, scope_flag: &'a str, progress: bool) -> Vec<&'a str> {
     let transaction = |subcommand: &'a str| {
-        let mut argv = vec![subcommand, scope_flag, "--noninteractive", "-y"];
-        if verbose {
-            argv.push("-v");
+        let mut argv = vec![subcommand, scope_flag];
+        if progress {
+            argv.extend(["-y", "-v"]);
+        } else {
+            argv.extend(["--noninteractive", "-y"]);
         }
         argv.push("--");
         argv
@@ -203,19 +208,11 @@ mod tests {
     }
 
     #[test]
-    fn verbose_adds_v_before_the_separator() {
+    fn progress_output_drops_noninteractive_and_adds_v() {
         let command = parse("FLATPAK_UPDATE", "org.example.App").unwrap().unwrap();
         assert_eq!(
             args(&command, "--user", true),
-            [
-                "update",
-                "--user",
-                "--noninteractive",
-                "-y",
-                "-v",
-                "--",
-                "org.example.App"
-            ]
+            ["update", "--user", "-y", "-v", "--", "org.example.App"]
         );
     }
 

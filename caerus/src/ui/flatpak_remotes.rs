@@ -49,9 +49,8 @@ pub fn parse_remote_list(output: &str) -> Vec<FlatpakRemote> {
 /// main thread: it blocks on a child process, same as the Flatpak catalogue
 /// loader in `backend::flatpak`.
 fn list_remotes(scope: FlatpakScope) -> Result<Vec<FlatpakRemote>, String> {
-    let output = std::process::Command::new("flatpak")
+    let output = crate::backend::flatpak::command()
         .args(["remotes", scope_flag(scope), "--columns=name:full,url:full"])
-        .env("LC_ALL", "C")
         .output()
         .map_err(|error| format!("Could not run flatpak: {error}"))?;
     if !output.status.success() {
