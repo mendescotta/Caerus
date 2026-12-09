@@ -1,0 +1,833 @@
+//! AppImages that something other than Caerus set up: a launcher written by
+//! Gear Lever, AppImageLauncher or the app itself, or a file left in one of
+//! the usual folders. Caerus lists them and can take one over: it
+//! integrates the file like "Add AppImage…" (moving it into
+//! `~/Applications` under a Caerus launcher), then points links to the old
+//! file at the new one and moves the old launcher and its icon to the trash.
+//! Everything here is user-scope and only touches files the scan listed.
+
+use crate::backend::appimage::{
+    applications_dir, data_home, has_appimage_magic, home_applications_dir, integrate_with_consent,
+    list_integrated, trash_or_delete, AppImageApp,
+};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// An AppImage on this computer that Caerus does not manage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ForeignAppImage {
+    /// The AppImage file itself (links resolved).
+    pub path: PathBuf,
+    /// The launcher's name, else one made from the file name.
+    pub name: String,
+    /// The launcher's `Icon=` value, for showing the app.
+    pub icon: Option<String>,
+    /// Launchers (`.desktop` files) shown in menus that start this
+    /// AppImage. Taking it over moves them to the trash: Caerus's launcher
+    /// replaces them.
+    pub launchers: Vec<PathBuf>,
+    /// Hidden launchers (`NoDisplay=true`) that start it, such as the URL
+    /// handlers an app registers for signing in. Taking it over keeps them
+    /// and points them at the new file, so links they handle still open.
+    pub handlers: Vec<PathBuf>,
+    /// Icon files those launchers name that sit beside the AppImage (Gear
+    /// Lever's `.icons` folder). Taking it over moves them to the trash.
+    pub icon_files: Vec<PathBuf>,
+    /// Symbolic links to the AppImage in the scanned folders (such as
+    /// `~/.local/bin/ladybird`). Taking it over points them at the new file.
+    pub links: Vec<PathBuf>,
+    /// A launcher that goes to the trash is named as a default
+    /// application in `mimeapps.list`; the default has to be chosen again
+    /// after taking it over.
+    pub is_default_app: bool,
+}
+
+impl ForeignAppImage {
+    /// What taking it over changes, one line per file, for the confirmation.
+    pub fn plan(&self) -> Vec<String> {
+        let home_apps = home_applications_dir();
+        let already_there = self.path.parent().is_some_and(|dir| {
+            dir == home_apps || home_apps.canonicalize().ok().as_deref() == Some(dir)
+        });
+        let mut lines = vec![if already_there {
+            format!(
+                "Give {} a Caerus launcher (it may be renamed)",
+                self.path.display()
+            )
+        } else {
+            format!(
+                "Move {} into {} with a Caerus launcher",
+                self.path.display(),
+                home_apps.display()
+            )
+        }];
+        for link in &self.links {
+            lines.push(format!("Point the link {} at the new file", link.display()));
+        }
+        for handler in &self.handlers {
+            lines.push(format!(
+                "Point the hidden launcher {} at the new file",
+                handler.display()
+            ));
+        }
+        for file in self.launchers.iter().chain(&self.icon_files) {
+            lines.push(format!("Move {} to the trash", file.display()));
+        }
+        if self.is_default_app {
+            lines.push(
+                "It is a default application: choose it again as the default afterwards"
+                    .to_string(),
+            );
+        }
+        lines
+    }
+
+    fn same_files(&self, other: &Self) -> bool {
+        self.launchers == other.launchers
+            && self.handlers == other.handlers
+            && self.icon_files == other.icon_files
+            && self.links == other.links
+    }
+}
+
+/// Where to look.
+pub struct Places {
+    /// The launchers' directory (`$XDG_DATA_HOME/applications`).
+    pub applications: PathBuf,
+    /// Folders whose AppImages (and links to AppImages) are listed, not
+    /// searched recursively.
+    pub folders: Vec<PathBuf>,
+    /// `mimeapps.list` files that may name a launcher as a default.
+    pub mimeapps: Vec<PathBuf>,
+}
+
+impl Places {
+    /// `~/Applications`, `~/AppImages` (Gear Lever), `~/.local/bin` and
+    /// `~/Downloads`.
+    pub fn user() -> Self {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|h| h.is_absolute());
+        let in_home = |rel: &str| home.as_ref().map(|h| h.join(rel));
+        let config = crate::backend::user_dirs::xdg_home("XDG_CONFIG_HOME", ".config");
+        let applications = applications_dir();
+        let mut folders = vec![home_applications_dir()];
+        folders.extend(in_home("AppImages"));
+        folders.extend(in_home(".local/bin"));
+        folders.extend(in_home("Downloads"));
+        let mut mimeapps: Vec<PathBuf> = config
+            .map(|c| c.join("mimeapps.list"))
+            .into_iter()
+            .collect();
+        mimeapps.push(data_home().join("applications/mimeapps.list"));
+        Self {
+            applications,
+            folders,
+            mimeapps,
+        }
+    }
+}
+
+/// The AppImages Caerus does not manage, by name.
+pub fn scan_user() -> Vec<ForeignAppImage> {
+    let managed: Vec<PathBuf> = list_integrated()
+        .iter()
+        .filter_map(|app| app.appimage_path.canonicalize().ok())
+        .collect();
+    scan(&Places::user(), &managed)
+}
+
+/// The AppImages under `places` that are not in `managed` (resolved paths
+/// of the AppImages Caerus manages), by name.
+pub fn scan(places: &Places, managed: &[PathBuf]) -> Vec<ForeignAppImage> {
+    let mut found: BTreeMap<PathBuf, ForeignAppImage> = BTreeMap::new();
+    // The AppImage `path` leads to, added to `found`, unless Caerus manages
+    // it or it is not an AppImage.
+    let entry = |found: &mut BTreeMap<PathBuf, ForeignAppImage>, path: &Path| {
+        let real = path.canonicalize().ok()?;
+        if !real.is_file() || managed.contains(&real) || !has_appimage_magic(&real) {
+            return None;
+        }
+        Some(
+            found
+                .entry(real.clone())
+                .or_insert_with(|| ForeignAppImage {
+                    path: real,
+                    ..ForeignAppImage::default()
+                })
+                .path
+                .clone(),
+        )
+    };
+    let mut launcher_entries = Vec::new();
+    for launcher in sorted_entries(&places.applications) {
+        if launcher.extension().and_then(|e| e.to_str()) != Some("desktop")
+            || !launcher.symlink_metadata().is_ok_and(|m| m.is_file())
+        {
+            continue;
+        }
+        let Ok(contents) = std::fs::read_to_string(&launcher) else {
+            continue;
+        };
+        if main_group_value(&contents, "X-Caerus-AppImagePath").is_some() {
+            continue;
+        }
+        let program = launcher_program(&contents);
+        let Some(real) = program.and_then(|p| entry(&mut found, Path::new(&p))) else {
+            continue;
+        };
+        launcher_entries.push((real, launcher, contents));
+    }
+    for folder in &places.folders {
+        for path in sorted_entries(folder) {
+            let is_link = path
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink());
+            if let Some(real) = entry(&mut found, &path) {
+                if is_link {
+                    found.get_mut(&real).expect("just added").links.push(path);
+                }
+            }
+        }
+    }
+    let defaults: String = places
+        .mimeapps
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (real, launcher, contents) in launcher_entries {
+        let app = found.get_mut(&real).expect("added with its launcher");
+        let hidden = is_hidden(&contents);
+        // A menu launcher's name wins over a hidden handler's.
+        if app.name.is_empty() || (!hidden && app.launchers.is_empty()) {
+            if let Some(name) = main_group_value(&contents, "Name") {
+                app.name = unescape_value(&name);
+            }
+        }
+        if hidden {
+            app.handlers.push(launcher);
+            continue;
+        }
+        let icon = main_group_value(&contents, "Icon").map(|i| unescape_value(&i));
+        // Only an icon file kept beside the AppImage (Gear Lever's
+        // `.icons`) goes with it; theme icons may be shared.
+        let icon_file = icon
+            .as_deref()
+            .map(Path::new)
+            .filter(|p| p.is_absolute() && p.symlink_metadata().is_ok_and(|m| m.is_file()))
+            .and_then(|p| p.canonicalize().ok())
+            .filter(|p| real.parent().is_some_and(|dir| p.starts_with(dir)));
+        if let Some(file) = icon_file {
+            if !app.icon_files.contains(&file) {
+                app.icon_files.push(file);
+            }
+        }
+        if app.icon.is_none() {
+            app.icon = icon;
+        }
+        if let Some(file_name) = launcher.file_name().and_then(|n| n.to_str()) {
+            app.is_default_app |= names_launcher(&defaults, file_name);
+        }
+        app.launchers.push(launcher);
+    }
+    let mut apps: Vec<ForeignAppImage> = found
+        .into_values()
+        .map(|mut app| {
+            if app.name.trim().is_empty() {
+                app.name = name_from_file(&app.path);
+            }
+            app
+        })
+        .collect();
+    apps.sort_by_cached_key(|app| app.name.to_lowercase());
+    apps
+}
+
+/// The absolute program a launcher starts (from `Exec=`, else `TryExec=`).
+fn launcher_program(contents: &str) -> Option<String> {
+    let exec =
+        main_group_value(contents, "Exec").and_then(|value| exec_program(&unescape_value(&value)));
+    let try_exec = main_group_value(contents, "TryExec").map(|value| unescape_value(&value));
+    [exec, try_exec]
+        .into_iter()
+        .flatten()
+        .find(|program| Path::new(program).is_absolute())
+}
+
+/// Whether `path` names `old` (a resolved path), even after `old` has been
+/// moved away: its folder is resolved instead of the file.
+fn leads_to(path: &Path, old: &Path) -> bool {
+    path == old
+        || path.canonicalize().ok().as_deref() == Some(old)
+        || match (path.parent().map(Path::canonicalize), path.file_name()) {
+            (Some(Ok(dir)), Some(name)) => dir.join(name) == old,
+            _ => false,
+        }
+}
+
+/// `NoDisplay=true` or `Hidden=true`: not shown in menus.
+fn is_hidden(contents: &str) -> bool {
+    ["NoDisplay", "Hidden"]
+        .iter()
+        .any(|key| main_group_value(contents, key).is_some_and(|v| v.trim() == "true"))
+}
+
+/// Points the hidden launcher `handler`, which starts `old`, at `new`: its
+/// `Exec=` and `TryExec=` lines name the new file instead. Written to a
+/// file beside it and renamed over it.
+fn repoint_handler(handler: &Path, old: &Path, new: &Path) -> Result<(), String> {
+    let contents = std::fs::read_to_string(handler)
+        .map_err(|e| format!("could not read {}: {e}", handler.display()))?;
+    let program = launcher_program(&contents)
+        .filter(|p| leads_to(Path::new(p), old))
+        .ok_or_else(|| {
+            format!(
+                "left {} alone: it no longer starts {}",
+                handler.display(),
+                old.display()
+            )
+        })?;
+    // Inside double quotes only `"`, `` ` ``, `$` and `\` need escaping;
+    // unquoted, the desktop-entry spec reserves more.
+    let quoted = contents.contains(&format!("\"{program}\""));
+    let reserved: &[char] = if quoted {
+        &['"', '`', '$', '\\', '\n']
+    } else {
+        &[
+            '"', '`', '$', '\\', '\n', ' ', '\t', '\'', '>', '<', '~', '|', '&', ';', '*', '?',
+            '#', '(', ')',
+        ]
+    };
+    let new_text = new.to_str().filter(|n| !n.contains(reserved));
+    let Some(new_text) = new_text else {
+        return Err(format!(
+            "left {} alone: {} needs quoting",
+            handler.display(),
+            new.display()
+        ));
+    };
+    let mut changed = false;
+    let rewritten: Vec<String> = contents
+        .lines()
+        .map(|line| {
+            let key = line.split_once('=').map(|(k, _)| k.trim());
+            if matches!(key, Some("Exec" | "TryExec")) && line.contains(&program) {
+                changed = true;
+                line.replace(&program, new_text)
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    if !changed {
+        return Err(format!(
+            "left {} alone: its Exec line could not be rewritten",
+            handler.display()
+        ));
+    }
+    let mut text = rewritten.join("\n");
+    text.push('\n');
+    let name = handler
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("entry");
+    let temp = handler.with_file_name(format!(".{name}.caerus-{}", std::process::id()));
+    std::fs::write(&temp, text)
+        .and_then(|()| std::fs::rename(&temp, handler))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&temp);
+            format!("could not update {}: {e}", handler.display())
+        })
+}
+
+/// The result of taking an AppImage over.
+pub struct Adopted {
+    pub app: AppImageApp,
+    /// Steps after the integration that failed; the app works regardless.
+    pub warnings: Vec<String>,
+}
+
+/// Takes `found` over (see the module documentation). The scan is repeated
+/// first, and nothing happens unless it still lists exactly the files the
+/// user confirmed. `allow_runtime` is consent to run the AppImage to read
+/// its launcher, when nothing else can.
+pub fn adopt(found: &ForeignAppImage, allow_runtime: bool) -> Result<Adopted, String> {
+    let current = scan_user()
+        .into_iter()
+        .find(|app| app.path == found.path)
+        .ok_or_else(|| format!("{} is no longer there", found.path.display()))?;
+    if !current.same_files(found) {
+        return Err(format!(
+            "The files around {} changed since they were listed; look again and retry.",
+            found.name
+        ));
+    }
+    let app = integrate_with_consent(&found.path, allow_runtime)?;
+    let mut warnings = Vec::new();
+    for link in &found.links {
+        if let Err(e) = repoint_link(link, &found.path, &app.appimage_path) {
+            warnings.push(e);
+        }
+    }
+    for handler in &found.handlers {
+        if let Err(e) = repoint_handler(handler, &found.path, &app.appimage_path) {
+            warnings.push(e);
+        }
+    }
+    for file in found.launchers.iter().chain(&found.icon_files) {
+        if let Err(e) = trash_or_delete(file) {
+            warnings.push(e);
+        }
+    }
+    Ok(Adopted { app, warnings })
+}
+
+/// Points the symbolic link `link`, which resolved to `old`, at `new`. The
+/// new link is made beside it and renamed over it, so `link` never goes
+/// missing.
+fn repoint_link(link: &Path, old: &Path, new: &Path) -> Result<(), String> {
+    let still_ours = link
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+        && std::fs::read_link(link).is_ok_and(|target| {
+            let target = if target.is_absolute() {
+                target
+            } else {
+                link.parent().unwrap_or(Path::new("/")).join(target)
+            };
+            leads_to(&target, old)
+        });
+    if !still_ours {
+        return Err(format!(
+            "left {} alone: it no longer links to {}",
+            link.display(),
+            old.display()
+        ));
+    }
+    let name = link.file_name().and_then(|n| n.to_str()).unwrap_or("link");
+    let temp = link.with_file_name(format!(".{name}.caerus-{}", std::process::id()));
+    let _ = std::fs::remove_file(&temp);
+    std::os::unix::fs::symlink(new, &temp)
+        .and_then(|()| std::fs::rename(&temp, link))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&temp);
+            format!(
+                "could not point {} at {}: {e}",
+                link.display(),
+                new.display()
+            )
+        })
+}
+
+fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    paths.sort();
+    paths
+}
+
+/// A key's raw value in the `[Desktop Entry]` group (not localized).
+fn main_group_value(contents: &str, key: &str) -> Option<String> {
+    let mut in_main = false;
+    for line in contents.lines() {
+        let line = line.trim_start();
+        if line.starts_with('[') {
+            in_main = line.trim_end() == "[Desktop Entry]";
+            continue;
+        }
+        if !in_main || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim_end() == key {
+                return Some(v.trim_start().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Undoes the desktop-entry string escapes (`\s`, `\n`, `\t`, `\r`, `\\`).
+fn unescape_value(value: &str) -> String {
+    let mut out = String::new();
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Splits an `Exec=` value (string escapes already undone) into arguments,
+/// following its quoting rules.
+fn exec_args(exec: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut chars = exec.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                started = true;
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' => break,
+                        '\\' => current.extend(chars.next()),
+                        other => current.push(other),
+                    }
+                }
+            }
+            ' ' | '\t' => {
+                if started {
+                    args.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            other => {
+                started = true;
+                current.push(other);
+            }
+        }
+    }
+    if started {
+        args.push(current);
+    }
+    args
+}
+
+/// The program an `Exec=` line starts, looking through `env` and its
+/// `NAME=value` assignments (Gear Lever writes `env DESKTOPINTEGRATION=1
+/// /path/App.appimage %F`).
+fn exec_program(exec: &str) -> Option<String> {
+    let args = exec_args(exec);
+    let mut rest = args.iter().peekable();
+    if rest
+        .peek()
+        .is_some_and(|first| matches!(first.as_str(), "env" | "/usr/bin/env" | "/bin/env"))
+    {
+        rest.next();
+        while let Some(arg) = rest.peek() {
+            if arg.as_str() == "--" {
+                rest.next();
+                break;
+            }
+            if matches!(arg.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
+                // These take the next argument as their value.
+                rest.next();
+                rest.next();
+            } else if arg.starts_with('-') || (arg.contains('=') && !arg.starts_with('/')) {
+                rest.next();
+            } else {
+                break;
+            }
+        }
+    }
+    rest.next().cloned()
+}
+
+/// Whether a `mimeapps.list` text names `launcher` (a file name).
+fn names_launcher(mimeapps: &str, launcher: &str) -> bool {
+    mimeapps.lines().any(|line| {
+        line.split_once('=')
+            .is_some_and(|(_, values)| values.split(';').any(|value| value.trim() == launcher))
+    })
+}
+
+/// A readable name from a file name: `tiled.appimage` → `tiled`,
+/// `OpenHuman_0.64.15_amd64.AppImage` → `OpenHuman 0.64.15 amd64`.
+fn name_from_file(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("AppImage");
+    stem.replace('_', " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "caerus-foreign-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Test builds accept a `#!` script as an AppImage.
+    fn appimage(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+    }
+
+    #[test]
+    fn exec_lines_name_their_program_through_env_and_quotes() {
+        assert_eq!(
+            exec_program("env DESKTOPINTEGRATION=1 /home/u/AppImages/tiled.appimage %F").as_deref(),
+            Some("/home/u/AppImages/tiled.appimage")
+        );
+        assert_eq!(
+            exec_program(r#""/home/u/My Apps/App.AppImage" %U"#).as_deref(),
+            Some("/home/u/My Apps/App.AppImage")
+        );
+        assert_eq!(
+            exec_program("env -u X -- /a/b.AppImage").as_deref(),
+            Some("/a/b.AppImage")
+        );
+        assert_eq!(exec_program("firefox %u").as_deref(), Some("firefox"));
+        assert_eq!(unescape_value(r"/a\sb\\c"), r"/a b\c");
+    }
+
+    #[test]
+    fn the_main_group_wins_over_actions() {
+        let entry = "[Desktop Action new]\nName=New Window\nExec=/x\n\
+                     [Desktop Entry]\nName=Ladybird\nExec=/app\n";
+        assert_eq!(main_group_value(entry, "Name").as_deref(), Some("Ladybird"));
+        assert_eq!(main_group_value(entry, "Exec").as_deref(), Some("/app"));
+    }
+
+    #[test]
+    fn the_scan_finds_foreign_launchers_folders_and_links() {
+        let root = temp_dir("scan");
+        let applications = root.join("share/applications");
+        let gear = root.join("AppImages");
+        let home_apps = root.join("Applications");
+        let bin = root.join("bin");
+        let downloads = root.join("Downloads");
+        for dir in [&applications, &bin, &downloads] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // Gear Lever: a launcher through env, an icon in .icons.
+        appimage(&gear.join("tiled.appimage"));
+        std::fs::create_dir_all(gear.join(".icons")).unwrap();
+        std::fs::write(gear.join(".icons/tiled"), "png").unwrap();
+        std::fs::write(
+            applications.join("tiled.desktop"),
+            format!(
+                "[Desktop Entry]\nName=Tiled\nIcon={icons}/tiled\n\
+                 Exec=env DESKTOPINTEGRATION=1 {app} %F\n",
+                icons = gear.join(".icons").display(),
+                app = gear.join("tiled.appimage").display()
+            ),
+        )
+        .unwrap();
+        // A manual install: its own launcher, a link in bin, a default app.
+        let ladybird = home_apps.join("ladybird-2026.48.1-Linux-x86_64.AppImage");
+        appimage(&ladybird);
+        std::fs::write(
+            applications.join("org.ladybird.Ladybird.desktop"),
+            format!(
+                "[Desktop Entry]\nName=Ladybird\nIcon=org.ladybird.Ladybird\nExec={} %U\n",
+                ladybird.display()
+            ),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&ladybird, bin.join("ladybird")).unwrap();
+        // Its hidden sign-in handler stays and follows the file.
+        std::fs::write(
+            applications.join("ladybird-handler.desktop"),
+            format!(
+                "[Desktop Entry]\nName=Ladybird\nNoDisplay=true\n\
+                 MimeType=x-scheme-handler/lady\nExec=\"{}\" %u\n",
+                ladybird.display()
+            ),
+        )
+        .unwrap();
+        let mimeapps = root.join("mimeapps.list");
+        std::fs::write(
+            &mimeapps,
+            "[Default Applications]\nx-scheme-handler/https=org.ladybird.Ladybird.desktop;\n",
+        )
+        .unwrap();
+        // A loose download, one Caerus manages, and things to skip.
+        appimage(&downloads.join("OpenHuman_0.64.15_amd64.AppImage"));
+        let managed = home_apps.join("vectorcraft.AppImage");
+        appimage(&managed);
+        std::fs::write(
+            applications.join("vectorcraft.desktop"),
+            format!(
+                "[Desktop Entry]\nName=VectorCraft\nExec={0}\nX-Caerus-AppImagePath={0}\n",
+                managed.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(downloads.join("notes.txt"), "not an AppImage").unwrap();
+        std::fs::write(
+            applications.join("firefox.desktop"),
+            "[Desktop Entry]\nName=Firefox\nExec=firefox %u\n",
+        )
+        .unwrap();
+
+        let places = Places {
+            applications,
+            folders: vec![
+                home_apps.clone(),
+                gear.clone(),
+                bin.clone(),
+                downloads.clone(),
+            ],
+            mimeapps: vec![mimeapps],
+        };
+        let managed = vec![managed.canonicalize().unwrap()];
+        let found = scan(&places, &managed);
+        let names: Vec<&str> = found.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["Ladybird", "OpenHuman 0.64.15 amd64", "Tiled"]);
+
+        let lady = &found[0];
+        assert_eq!(lady.path, ladybird.canonicalize().unwrap());
+        assert_eq!(lady.links, [bin.join("ladybird")]);
+        assert!(lady.icon_files.is_empty(), "theme icons are left alone");
+        assert!(lady.is_default_app);
+        assert_eq!(
+            lady.launchers,
+            [places.applications.join("org.ladybird.Ladybird.desktop")]
+        );
+        assert_eq!(
+            lady.handlers,
+            [places.applications.join("ladybird-handler.desktop")]
+        );
+        let tiled = &found[2];
+        assert_eq!(tiled.launchers, [places.applications.join("tiled.desktop")]);
+        assert_eq!(
+            tiled.icon_files,
+            [gear.join(".icons/tiled").canonicalize().unwrap()]
+        );
+        assert!(!tiled.is_default_app);
+        let loose = &found[1];
+        assert!(loose.launchers.is_empty() && loose.links.is_empty());
+        assert_eq!(loose.plan().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME and uses gio trash; run with --ignored --test-threads=1"]
+    fn adopt_takes_over_a_gear_lever_install() {
+        use crate::backend::appimage::tests::{write_fixture_appimage, TestEnv, DESKTOP_WITH_ICON};
+        let _env = TestEnv::new("adopt");
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let applications = home.join(".local/share/applications");
+        std::fs::create_dir_all(&applications).unwrap();
+        let app = home.join("AppImages/fixture.appimage");
+        write_fixture_appimage(&app, DESKTOP_WITH_ICON);
+        std::fs::create_dir_all(home.join("AppImages/.icons")).unwrap();
+        let icon = home.join("AppImages/.icons/fixture");
+        std::fs::write(&icon, "png").unwrap();
+        let launcher = applications.join("fixture.desktop");
+        std::fs::write(
+            &launcher,
+            format!(
+                "[Desktop Entry]\nName=Fixture\nIcon={}\nExec=env DESKTOPINTEGRATION=1 {} %F\n",
+                icon.display(),
+                app.display()
+            ),
+        )
+        .unwrap();
+        let handler = applications.join("fixture-handler.desktop");
+        std::fs::write(
+            &handler,
+            format!(
+                "[Desktop Entry]\nName=Fixture\nNoDisplay=true\nExec=\"{}\" %u\n",
+                app.display()
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        let link = home.join(".local/bin/fixture");
+        std::os::unix::fs::symlink(&app, &link).unwrap();
+
+        let found = scan_user();
+        assert_eq!(found.len(), 1, "{found:?}");
+        let adopted = adopt(&found[0], true).unwrap();
+        assert!(adopted.warnings.is_empty(), "{:?}", adopted.warnings);
+        let new = adopted.app.appimage_path.clone();
+        assert!(new.starts_with(home.join("Applications")));
+        assert!(!app.exists(), "the AppImage was moved");
+        assert!(
+            !launcher.exists() && !icon.exists(),
+            "old launcher and icon trashed"
+        );
+        assert_eq!(std::fs::read_link(&link).unwrap(), new);
+        let handler_text = std::fs::read_to_string(&handler).unwrap();
+        assert!(handler_text.contains(&new.display().to_string()));
+        assert!(scan_user().is_empty(), "nothing is left unmanaged");
+        assert_eq!(list_integrated().len(), 1);
+    }
+
+    #[test]
+    fn a_hidden_handler_is_pointed_at_the_new_file() {
+        let root = temp_dir("handler");
+        let old = root.join("old.AppImage");
+        let new = root.join("Applications/new.AppImage");
+        appimage(&old);
+        appimage(&new);
+        let handler = root.join("app-handler.desktop");
+        std::fs::write(
+            &handler,
+            format!(
+                "[Desktop Entry]\nName=App\nNoDisplay=true\n\
+                 MimeType=x-scheme-handler/app\nExec=\"{}\" %u\n",
+                old.display()
+            ),
+        )
+        .unwrap();
+        repoint_handler(&handler, &old.canonicalize().unwrap(), &new).unwrap();
+        let text = std::fs::read_to_string(&handler).unwrap();
+        assert!(text.contains(&format!("Exec=\"{}\" %u", new.display())));
+        assert!(text.contains("MimeType=x-scheme-handler/app"));
+        // It no longer starts the old file: left alone.
+        assert!(repoint_handler(&handler, &old.canonicalize().unwrap(), &new).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_link_is_repointed_only_while_it_still_points_at_the_old_file() {
+        let root = temp_dir("repoint");
+        let old = root.join("old.AppImage");
+        let new = root.join("new.AppImage");
+        appimage(&old);
+        appimage(&new);
+        let link = root.join("app");
+        std::os::unix::fs::symlink(&old, &link).unwrap();
+        repoint_link(&link, &old, &new).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), new);
+        // Now it points elsewhere: left alone.
+        assert!(repoint_link(&link, &old, &root.join("third")).is_err());
+        assert_eq!(std::fs::read_link(&link).unwrap(), new);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod live {
+    /// Prints what the scan finds in this account (reads only).
+    #[test]
+    #[ignore = "reads the real home directory; run with --ignored --nocapture"]
+    fn print_user_scan() {
+        // Test builds count `#!` scripts as AppImages; leave them out here.
+        let real = |app: &super::ForeignAppImage| {
+            std::fs::read(&app.path).is_ok_and(|b| b.starts_with(b"\x7fELF"))
+        };
+        for app in super::scan_user().into_iter().filter(real) {
+            println!("{} — {}", app.name, app.path.display());
+            for line in app.plan() {
+                println!("    {line}");
+            }
+        }
+    }
+}

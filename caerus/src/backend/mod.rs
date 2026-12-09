@@ -69,6 +69,8 @@ pub mod appimage_desktop;
 #[cfg(feature = "appimage")]
 pub mod appimage_elf;
 #[cfg(feature = "appimage")]
+pub mod appimage_foreign;
+#[cfg(feature = "appimage")]
 pub mod appimage_hub;
 #[cfg(feature = "appimage")]
 pub mod appimage_launch;
