@@ -9,10 +9,10 @@ AppImage and firmware (fwupd) pages.
 
 <img src="screenshots/main-window.png" width="100%" alt="Caerus main window">
 
-Every change is previewed and checked against the package manager's own plan
-before it runs. The GUI runs unprivileged; only the small `caerus-helper` is
-elevated, through polkit (`pkexec`), so a polkit authentication agent must be
-running.
+Native package changes (XBPS and APK) are previewed and checked against the
+package manager's own plan before they run. The GUI runs unprivileged; only
+the small `caerus-helper` is elevated, through polkit (`pkexec`), so a polkit
+authentication agent must be running.
 
 ## Install
 
@@ -26,8 +26,15 @@ It detects Void, Chimera or Alpine, installs the build dependencies, builds
 with Cargo's locked dependencies and offers to install. `CAERUS_REF=main`
 builds the development branch.
 
-Releases also ship a binary archive for x86_64 Void glibc. Check it with
-`sha256sum -c SHA256SUMS`, extract it, and run `./install.sh` as root.
+Releases also ship a binary archive for x86_64 Void glibc, which needs `gtk4`,
+`libxbps` and `polkit` installed:
+
+```sh
+sha256sum -c SHA256SUMS
+tar -xzf caerus-void-linux-x86_64-glibc.tar.gz
+cd caerus
+./install.sh    # as root
+```
 
 ## Build
 
@@ -42,7 +49,8 @@ cargo build --release --locked -p caerus -p caerus-helper \
     --no-default-features --features caerus/apk,caerus/flatpak,caerus/appimage
 ```
 
-Add `--features caerus/adwaita` for the libadwaita interface. Install with
+Add `--features caerus/adwaita` for the libadwaita interface; it also needs
+`libadwaita-devel` (Void, Chimera) or `libadwaita-dev` (Alpine). Install with
 `./install.sh` as root (the `/usr` layout is required), or `./install.sh --user`
 for this user only; both accept `--uninstall`. Optional at runtime: `flatpak`,
 `squashfs-tools` (AppImage extraction) and `fwupd`.
