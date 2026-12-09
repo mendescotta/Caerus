@@ -250,15 +250,34 @@ enum Msg {
     Barrier(std::sync::mpsc::Sender<()>),
 }
 
+/// Tests only: makes the writer stop before its next write. It sends on the
+/// first channel when it gets there and continues once the second one
+/// receives a message or its sender is dropped.
 #[cfg(test)]
-pub(crate) static TEST_WRITE_DELAY_MS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+type WriteGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+#[cfg(test)]
+static TEST_WRITE_GATE: std::sync::Mutex<Option<WriteGate>> = std::sync::Mutex::new(None);
+
+/// Arms a one-shot gate for the writer's next write. Returns the receiver
+/// that signals "the writer reached the gate" and the sender that releases it.
+#[cfg(test)]
+pub(crate) fn arm_write_gate() -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *TEST_WRITE_GATE.lock().unwrap() = Some((reached_tx, release_rx));
+    (reached_rx, release_tx)
+}
 
 fn write_job((path, contents, done): Job) {
     #[cfg(test)]
-    std::thread::sleep(std::time::Duration::from_millis(
-        TEST_WRITE_DELAY_MS.load(std::sync::atomic::Ordering::SeqCst),
-    ));
+    {
+        let gate = TEST_WRITE_GATE.lock().unwrap().take();
+        if let Some((reached, release)) = gate {
+            let _ = reached.send(());
+            let _ = release.recv();
+        }
+    }
     crate::backend::user_dirs::save_setting(path, &contents);
     if let Some(done) = done {
         let _ = done.send(());
@@ -544,12 +563,19 @@ mod tests {
             columns: vec![choice("name", false, None)],
             sort: None,
         };
-        TEST_WRITE_DELAY_MS.store(400, std::sync::atomic::Ordering::SeqCst);
+        let (reached, release) = arm_write_gate();
         save_queued("f", &layout);
-        // The worker is still delayed: nothing has landed yet.
+        reached
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the writer reaches the gate");
+        // The worker is held at the gate: nothing has landed yet.
         assert_eq!(load("f"), Layout::default());
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let _ = release.send(());
+        });
         flush();
-        TEST_WRITE_DELAY_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+        releaser.join().unwrap();
         assert_eq!(load("f"), layout);
         set_test_dir(None);
         std::fs::remove_dir_all(&dir).unwrap();
