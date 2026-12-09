@@ -871,9 +871,59 @@ mod tests {
         assert_ne!(icon_file_name("A/a.png"), icon_file_name("B/a.png"));
     }
 
+    /// The download-and-cache path against a local feed: a fake `curl`
+    /// first on `PATH` writes a fixture to its `-o` file.
     #[test]
-    #[ignore = "downloads the real catalogue; mutates XDG_CACHE_HOME"]
+    #[ignore = "mutates PATH and XDG_CACHE_HOME; run with --ignored --test-threads=1"]
+    fn fetched_feed_is_parsed_and_cached() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("fixture");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let curl = bin.join("curl");
+        std::fs::write(
+            &curl,
+            r#"#!/bin/sh
+while [ $# -gt 0 ]; do
+    if [ "$1" = -o ]; then out=$2; fi
+    shift
+done
+printf '%s' '{"items":[{"name":"One","links":[{"type":"GitHub","url":"me/one"}]},{"name":"Two"}]}' >"$out"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let saved_path = std::env::var_os("PATH");
+        let saved_cache = std::env::var_os("XDG_CACHE_HOME");
+        let paths =
+            std::iter::once(bin.clone()).chain(saved_path.iter().flat_map(std::env::split_paths));
+        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+        std::env::set_var("XDG_CACHE_HOME", &dir);
+        let apps = fetch_feed();
+        let cached = load_cached();
+        match saved_path {
+            Some(value) => std::env::set_var("PATH", value),
+            None => std::env::remove_var("PATH"),
+        }
+        match saved_cache {
+            Some(value) => std::env::set_var("XDG_CACHE_HOME", value),
+            None => std::env::remove_var("XDG_CACHE_HOME"),
+        }
+        let apps = apps.unwrap();
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].github, Some(("me".into(), "one".into())));
+        assert!(matches!(cached, Cached::Fresh(ref saved) if *saved == apps));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The live catalogue. Needs the network, so the smoke run (every
+    /// ignored test) skips it unless `CAERUS_NETWORK_TESTS` is set.
+    #[test]
+    #[ignore = "downloads the real catalogue when CAERUS_NETWORK_TESTS is set; mutates XDG_CACHE_HOME"]
     fn real_feed_loads() {
+        if std::env::var_os("CAERUS_NETWORK_TESTS").is_none() {
+            return;
+        }
         let dir = temp_dir("real");
         let saved = std::env::var_os("XDG_CACHE_HOME");
         std::env::set_var("XDG_CACHE_HOME", &dir);
