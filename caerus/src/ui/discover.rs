@@ -60,6 +60,90 @@ pub struct Discover {
     inner: Rc<Inner>,
 }
 
+/// An app card, as the Flatpak store and the AppImageHub search show them;
+/// its parts are found again from its root when a grid rebinds it.
+#[cfg_attr(not(any(feature = "flatpak", feature = "appimage")), allow(dead_code))]
+pub(super) struct AppCard {
+    pub(super) root: gtk::Box,
+    pub(super) icon: gtk::Image,
+    pub(super) name: gtk::Label,
+    pub(super) developer: gtk::Label,
+    pub(super) summary: gtk::Label,
+    pub(super) chip: gtk::Label,
+}
+
+#[cfg_attr(not(any(feature = "flatpak", feature = "appimage")), allow(dead_code))]
+impl AppCard {
+    /// Same layout as Discover's app cards.
+    pub(super) fn new() -> Self {
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+        root.add_css_class("app-card");
+        root.set_hexpand(true);
+        let icon = gtk::Image::new();
+        icon.set_pixel_size(56);
+        icon.set_valign(gtk::Align::Center);
+        root.append(&icon);
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text.set_valign(gtk::Align::Center);
+        text.set_hexpand(true);
+        let name = gtk::Label::new(None);
+        name.set_xalign(0.0);
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        // Grids fit as many cards per line as their natural width allows;
+        // a long name or summary must not cost the grid a column.
+        name.set_max_width_chars(22);
+        name.add_css_class("heading");
+        text.append(&name);
+        let developer = gtk::Label::new(None);
+        developer.set_xalign(0.0);
+        developer.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        developer.set_max_width_chars(26);
+        developer.add_css_class("caption");
+        developer.add_css_class("dim-label");
+        text.append(&developer);
+        let summary = gtk::Label::new(None);
+        summary.set_xalign(0.0);
+        summary.set_wrap(true);
+        summary.set_lines(2);
+        summary.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        summary.set_max_width_chars(24);
+        summary.set_margin_top(2);
+        text.append(&summary);
+        let chip = gtk::Label::new(Some("Installed"));
+        chip.add_css_class("chip");
+        chip.add_css_class("chip-ok");
+        chip.set_halign(gtk::Align::Start);
+        chip.set_margin_top(4);
+        text.append(&chip);
+        root.append(&text);
+        AppCard {
+            root,
+            icon,
+            name,
+            developer,
+            summary,
+            chip,
+        }
+    }
+
+    pub(super) fn find(root: &gtk::Box) -> Option<Self> {
+        let icon = root.first_child().and_downcast::<gtk::Image>()?;
+        let text = icon.next_sibling().and_downcast::<gtk::Box>()?;
+        let name = text.first_child().and_downcast::<gtk::Label>()?;
+        let developer = name.next_sibling().and_downcast::<gtk::Label>()?;
+        let summary = developer.next_sibling().and_downcast::<gtk::Label>()?;
+        let chip = summary.next_sibling().and_downcast::<gtk::Label>()?;
+        Some(AppCard {
+            root: root.clone(),
+            icon,
+            name,
+            developer,
+            summary,
+            chip,
+        })
+    }
+}
+
 pub(super) fn heading(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
     label.set_xalign(0.0);

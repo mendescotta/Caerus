@@ -8,6 +8,8 @@ use crate::backend::appimage_hub::{
 };
 use crate::backend::appimage_update::{fetch_release, ReleaseAsset, UpdateProgress};
 use crate::ui::dialog_util::run_async;
+use crate::ui::discover::{back_button, clamped_page, clear_flow, grid, heading, tile, AppCard};
+use crate::ui::widgets::link_or_text;
 use gio::prelude::*;
 use gtk::glib;
 use gtk::prelude::*;
@@ -135,11 +137,17 @@ impl<W> IconQueue<W> {
     }
 
     /// The next icon to fetch, if a slot is free; marks it running.
+    #[cfg(test)]
     fn next(&mut self, live: &dyn Fn(&W) -> bool) -> Option<String> {
+        self.next_with(|_, w| live(w))
+    }
+
+    /// As `next`, with `live` also told which icon the waiter was for.
+    fn next_with(&mut self, live: impl Fn(&str, &W) -> bool) -> Option<String> {
         while self.running < self.limit {
             let key = self.pending.pop_front()?;
             let waiters = self.waiting.get_mut(&key)?;
-            waiters.retain(|w| live(w));
+            waiters.retain(|w| live(&key, w));
             if waiters.is_empty() {
                 self.waiting.remove(&key);
                 continue;
@@ -166,8 +174,15 @@ fn repo_key(app: &HubApp) -> Option<String> {
 struct Inner {
     widget: gtk::Box,
     entry: gtk::SearchEntry,
+    /// "results" (the card grid) or "app" (one app's page).
+    stack: gtk::Stack,
+    results_title: gtk::Label,
     status: gtk::Label,
-    list: gtk::ListBox,
+    /// The current search's apps, as `BoxedAnyObject`s holding `HubApp`s.
+    results: gio::ListStore,
+    page: AppPage,
+    /// The app the app page shows.
+    current: RefCell<Option<HubApp>>,
     apps: RefCell<Rc<Vec<HubApp>>>,
     integrated: RefCell<Vec<AppImageApp>>,
     /// A load of the catalogue has been started at least once.
@@ -175,9 +190,12 @@ struct Inner {
     loading: Cell<bool>,
     refresh_error: RefCell<Option<String>>,
     jobs: RefCell<HashMap<String, Job>>,
+    /// Bumped whenever the app page starts following an install, so only
+    /// the newest of its progress timers keeps running.
+    follow_generation: Cell<u64>,
     icons: RefCell<IconQueue<glib::WeakRef<gtk::Image>>>,
-    /// Icons already loaded, by feed icon path, so re-rendering the
-    /// results neither downloads nor decodes them again.
+    /// Icons already loaded, by feed icon path, so rebinding a card neither
+    /// downloads nor decodes them again.
     textures: RefCell<HashMap<String, gtk::gdk::Texture>>,
     /// Icons that could not be loaded, not tried again this session.
     failed_icons: RefCell<std::collections::HashSet<String>>,
@@ -185,10 +203,26 @@ struct Inner {
     on_open: Box<dyn Fn(&AppImageApp)>,
 }
 
+/// One app's page, laid out like the Flatpak store's.
+struct AppPage {
+    icon: gtk::Image,
+    name: gtk::Label,
+    subtitle: gtk::Label,
+    chip: gtk::Label,
+    primary: gtk::Button,
+    note: gtk::Label,
+    progress: gtk::ProgressBar,
+    description: gtk::Label,
+    tiles: gtk::FlowBox,
+    links: gtk::FlowBox,
+}
+
 /// Icons downloaded at the same time.
 const ICON_FETCHES: usize = 4;
 /// Loaded icons kept in memory; past this the cache starts over.
 const ICON_CACHE: usize = 400;
+/// The icon shown until an app's own one has loaded, or when it has none.
+const FALLBACK_ICON: &str = "application-x-executable";
 
 /// The Find view.
 #[derive(Clone)]
@@ -206,6 +240,186 @@ impl WeakHubView {
     }
 }
 
+/// The line under a card's name: the app's categories, else its repository.
+fn card_subtitle(app: &HubApp) -> String {
+    if !app.categories.is_empty() {
+        return app.categories.join(", ");
+    }
+    match &app.github {
+        Some((owner, repo)) => format!("{owner}/{repo}"),
+        None => "AppImageHub".to_string(),
+    }
+}
+
+/// The app page's info tiles: (icon, value, caption).
+fn detail_tiles(app: &HubApp) -> Vec<(&'static str, String, &'static str)> {
+    let source = match &app.github {
+        Some((owner, repo)) => format!("GitHub · {owner}/{repo}"),
+        None => "AppImageHub".to_string(),
+    };
+    let mut tiles = vec![("network-server-symbolic", source, "Source")];
+    if let Some(license) = app.license.as_ref().filter(|l| !l.is_empty()) {
+        tiles.push(("emblem-documents-symbolic", license.clone(), "License"));
+    }
+    if let Some(category) = app.categories.first() {
+        tiles.push(("view-grid-symbolic", category.clone(), "Category"));
+    }
+    tiles
+}
+
+fn app_of(obj: &glib::Object) -> Option<HubApp> {
+    obj.downcast_ref::<glib::BoxedAnyObject>()
+        .and_then(|boxed| boxed.try_borrow::<HubApp>().ok().map(|app| app.clone()))
+}
+
+fn scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
+    let scroller = gtk::ScrolledWindow::new();
+    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroller.set_vexpand(true);
+    scroller.set_child(Some(child));
+    scroller
+}
+
+fn build_app_page() -> (gtk::Box, gtk::Button, AppPage) {
+    let app_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
+    let back = back_button("Back");
+    app_box.append(&back);
+    let hero = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+    hero.add_css_class("app-hero");
+    let icon = gtk::Image::from_icon_name(FALLBACK_ICON);
+    icon.set_pixel_size(128);
+    icon.set_valign(gtk::Align::Center);
+    hero.append(&icon);
+    let identity = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    identity.set_hexpand(true);
+    identity.set_valign(gtk::Align::Center);
+    let name = gtk::Label::new(None);
+    name.set_xalign(0.0);
+    name.set_wrap(true);
+    name.add_css_class("title-1");
+    identity.append(&name);
+    let subtitle = gtk::Label::new(None);
+    subtitle.set_xalign(0.0);
+    subtitle.set_selectable(true);
+    subtitle.add_css_class("dim-label");
+    identity.append(&subtitle);
+    let chip = gtk::Label::new(None);
+    chip.add_css_class("chip");
+    chip.set_halign(gtk::Align::Start);
+    chip.set_margin_top(4);
+    identity.append(&chip);
+    let note = gtk::Label::new(None);
+    note.set_xalign(0.0);
+    note.set_wrap(true);
+    note.add_css_class("caption");
+    note.set_visible(false);
+    identity.append(&note);
+    let progress = gtk::ProgressBar::new();
+    progress.set_visible(false);
+    identity.append(&progress);
+    hero.append(&identity);
+    let actions = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    actions.set_valign(gtk::Align::Center);
+    let primary = gtk::Button::with_label("Install");
+    primary.add_css_class("pill-button");
+    actions.append(&primary);
+    hero.append(&actions);
+    app_box.append(&hero);
+    app_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    let description = gtk::Label::new(None);
+    description.set_xalign(0.0);
+    description.set_wrap(true);
+    description.set_selectable(true);
+    app_box.append(&description);
+    let tiles = grid(4);
+    tiles.set_margin_top(6);
+    app_box.append(&tiles);
+    let links = gtk::FlowBox::new();
+    links.set_selection_mode(gtk::SelectionMode::None);
+    links.set_homogeneous(false);
+    links.set_halign(gtk::Align::Start);
+    links.set_max_children_per_line(9);
+    app_box.append(&links);
+    let page = AppPage {
+        icon,
+        name,
+        subtitle,
+        chip,
+        primary,
+        note,
+        progress,
+        description,
+        tiles,
+        links,
+    };
+    (app_box, back, page)
+}
+
+/// A virtualized grid of cards over the results; activating one opens its
+/// app's page. Cards are only built and filled for rows on screen, so
+/// icons are only fetched for those.
+fn card_grid(inner: &Rc<Inner>) -> gtk::GridView {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
+            item.set_child(Some(&AppCard::new().root));
+        }
+    });
+    let weak = Rc::downgrade(inner);
+    factory.connect_bind(move |_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let (Some(inner), Some(app), Some(card)) = (
+            weak.upgrade(),
+            item.item().as_ref().and_then(app_of),
+            item.child()
+                .and_downcast::<gtk::Box>()
+                .as_ref()
+                .and_then(AppCard::find),
+        ) else {
+            return;
+        };
+        fill_card(&inner, &card, &app);
+    });
+    let view = gtk::GridView::new(
+        Some(gtk::NoSelection::new(Some(inner.results.clone()))),
+        Some(factory),
+    );
+    view.set_min_columns(1);
+    view.set_max_columns(3);
+    view.set_single_click_activate(true);
+    view.add_css_class("store-grid");
+    let weak = Rc::downgrade(inner);
+    view.connect_activate(move |view, position| {
+        let (Some(inner), Some(app)) = (
+            weak.upgrade(),
+            view.model()
+                .and_then(|m| m.item(position))
+                .as_ref()
+                .and_then(app_of),
+        ) else {
+            return;
+        };
+        show_app(&inner, &app);
+    });
+    view
+}
+
+fn fill_card(inner: &Rc<Inner>, card: &AppCard, app: &HubApp) {
+    card.name.set_text(&app.name);
+    card.developer.set_text(&card_subtitle(app));
+    card.summary.set_text(&app.description);
+    card.chip.set_visible(installed_for(inner, app).is_some());
+    card.root.set_tooltip_text(
+        app.github
+            .as_ref()
+            .map(|(owner, repo)| format!("{owner}/{repo}"))
+            .as_deref(),
+    );
+    show_icon(inner, app, &card.icon);
+}
+
 impl HubView {
     pub fn downgrade(&self) -> WeakHubView {
         WeakHubView(Rc::downgrade(&self.inner))
@@ -218,47 +432,80 @@ impl HubView {
     ) -> Self {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 8);
         let entry = gtk::SearchEntry::new();
-        entry.set_placeholder_text(Some("Search AppImageHub"));
+        entry.set_placeholder_text(Some("Search AppImageHub…"));
+        entry.add_css_class("discover-search");
+        entry.set_hexpand(true);
         widget.append(&entry);
+
+        let stack = gtk::Stack::new();
+        stack.set_transition_type(gtk::StackTransitionType::Crossfade);
+        stack.set_hhomogeneous(false);
+        stack.set_vhomogeneous(false);
+        stack.set_vexpand(true);
+        stack.add_css_class("discover");
+        widget.append(&stack);
+
+        let results_page = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        results_page.add_css_class("discover-clamp");
+        let results_title = heading("");
+        results_page.append(&results_title);
         let status = gtk::Label::new(None);
         status.set_xalign(0.0);
         status.set_wrap(true);
         status.add_css_class("dim-label");
-        widget.append(&status);
-        let list = gtk::ListBox::new();
-        list.set_selection_mode(gtk::SelectionMode::None);
-        list.add_css_class("boxed-list");
-        let scroller = gtk::ScrolledWindow::new();
-        scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        scroller.set_vexpand(true);
-        scroller.set_child(Some(&list));
-        widget.append(&scroller);
+        results_page.append(&status);
+
+        let (app_box, back, page) = build_app_page();
+        stack.add_named(&clamped_page(&app_box), Some("app"));
+
         let inner = Rc::new(Inner {
             widget,
             entry,
+            stack,
+            results_title,
             status,
-            list,
+            results: gio::ListStore::new::<glib::BoxedAnyObject>(),
+            page,
+            current: RefCell::default(),
             apps: RefCell::default(),
             integrated: RefCell::default(),
             attempted: Cell::new(false),
             loading: Cell::new(false),
             refresh_error: RefCell::default(),
             jobs: RefCell::default(),
+            follow_generation: Cell::new(0),
             icons: RefCell::new(IconQueue::new(ICON_FETCHES)),
             textures: RefCell::default(),
             failed_icons: RefCell::default(),
             on_installed: Box::new(on_installed),
             on_open: Box::new(on_open),
         });
+        // The grid needs `inner` for binding and activation.
+        results_page.append(&scrolled(&card_grid(&inner)));
+        inner.stack.add_named(&results_page, Some("results"));
+        inner.stack.set_visible_child_name("results");
         {
             let weak = Rc::downgrade(&inner);
             inner.entry.connect_search_changed(move |_| {
                 if let Some(inner) = weak.upgrade() {
-                    render(&inner);
+                    update_results(&inner);
+                    inner.stack.set_visible_child_name("results");
+                }
+            });
+            let weak = Rc::downgrade(&inner);
+            back.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.stack.set_visible_child_name("results");
+                }
+            });
+            let weak = Rc::downgrade(&inner);
+            inner.page.primary.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    primary_clicked(&inner);
                 }
             });
         }
-        render(&inner);
+        update_results(&inner);
         Self { inner }
     }
 
@@ -284,7 +531,7 @@ impl HubView {
         inner.attempted.set(true);
         inner.loading.set(true);
         inner.refresh_error.replace(None);
-        render(inner);
+        update_results(inner);
         let weak = Rc::downgrade(inner);
         run_async(load_cached, move |cached| {
             let Some(inner) = weak.upgrade() else { return };
@@ -301,10 +548,10 @@ impl HubView {
             };
             if !stale {
                 inner.loading.set(false);
-                render(&inner);
+                update_results(&inner);
                 return;
             }
-            render(&inner);
+            update_results(&inner);
             let weak = Rc::downgrade(&inner);
             run_async(appimage_hub::fetch_feed, move |result| {
                 let Some(inner) = weak.upgrade() else { return };
@@ -318,7 +565,7 @@ impl HubView {
                         inner.refresh_error.replace(Some(e));
                     }
                 }
-                render(&inner);
+                update_results(&inner);
             });
         });
     }
@@ -327,7 +574,7 @@ impl HubView {
     pub fn set_integrated(&self, apps: Vec<AppImageApp>) {
         reconcile_installed(&mut self.inner.jobs.borrow_mut(), &apps);
         self.inner.integrated.replace(apps);
-        render(&self.inner);
+        refresh(&self.inner);
     }
 }
 
@@ -343,7 +590,21 @@ fn count_text(shown: usize, total: usize) -> String {
     }
 }
 
-fn status_text(inner: &Inner, shown: usize, total: usize, query: &str) -> String {
+/// The results heading: what the grid below shows.
+fn results_heading(have_apps: bool, shown: usize, total: usize, query: &str) -> String {
+    if !have_apps {
+        "AppImageHub".to_string()
+    } else if query.trim().is_empty() {
+        "Type to search AppImageHub".to_string()
+    } else if total == 0 {
+        "No AppImages match this search".to_string()
+    } else {
+        count_text(shown, total)
+    }
+}
+
+/// The note under the heading: loading, failures, and the musl caveat.
+fn status_text(inner: &Inner) -> String {
     let mut lines = Vec::new();
     let have_apps = !inner.apps.borrow().is_empty();
     if inner.loading.get() && !have_apps {
@@ -360,35 +621,41 @@ fn status_text(inner: &Inner, shown: usize, total: usize, query: &str) -> String
             )
         });
     }
-    if have_apps {
-        if query.trim().is_empty() {
-            lines.push("Type to search AppImageHub.".to_string());
-        } else if total == 0 {
-            lines.push("No AppImages match.".to_string());
-        } else {
-            lines.push(count_text(shown, total));
-        }
-    }
     if cfg!(target_env = "musl") {
         lines.push("Most AppImages need glibc and may not run on this system.".to_string());
     }
     lines.join("\n")
 }
 
-fn render(inner: &Rc<Inner>) {
-    while let Some(row) = inner.list.first_child() {
-        inner.list.remove(&row);
-    }
+/// Searches the catalogue again and refills the grid.
+fn update_results(inner: &Rc<Inner>) {
     let apps = inner.apps.borrow().clone();
     let query = inner.entry.text();
     let (found, total) = search(&apps, &query, RESULT_LIMIT);
-    inner
-        .status
-        .set_text(&status_text(inner, found.len(), total, &query));
-    for app in found {
-        inner.list.append(&row(inner, app));
+    inner.results_title.set_text(&results_heading(
+        !apps.is_empty(),
+        found.len(),
+        total,
+        &query,
+    ));
+    let status = status_text(inner);
+    inner.status.set_text(&status);
+    inner.status.set_visible(!status.is_empty());
+    let items: Vec<glib::BoxedAnyObject> = found
+        .into_iter()
+        .map(|app| glib::BoxedAnyObject::new(app.clone()))
+        .collect();
+    inner.results.splice(0, inner.results.n_items(), &items);
+}
+
+/// Brings the cards and the app page up to date with install state.
+fn refresh(inner: &Rc<Inner>) {
+    // Rebinding every card re-reads its "Installed" chip.
+    let n = inner.results.n_items();
+    inner.results.items_changed(0, n, n);
+    if inner.current.borrow().is_some() {
+        fill_app(inner);
     }
-    pump_icons(inner);
 }
 
 /// The integrated app a result stands for: one updating from its
@@ -402,9 +669,16 @@ fn installed_for(inner: &Inner, app: &HubApp) -> Option<AppImageApp> {
 }
 
 /// Shows `app`'s icon in `image`: at once when loaded before, otherwise
-/// once the icon queue gets to it.
-fn request_icon(inner: &Inner, app: &HubApp, image: &gtk::Image) {
-    let Some(key) = app.icon.clone() else { return };
+/// once the icon queue gets to it. Cards are recycled for other apps, so
+/// the image is tagged with the icon it waits for (its widget name), and a
+/// late icon only lands on an image still waiting for it.
+fn show_icon(inner: &Rc<Inner>, app: &HubApp, image: &gtk::Image) {
+    image.set_icon_name(Some(FALLBACK_ICON));
+    let key = app.icon.clone().unwrap_or_default();
+    image.set_widget_name(&key);
+    if key.is_empty() {
+        return;
+    }
     if let Some(texture) = inner.textures.borrow().get(&key) {
         image.set_paintable(Some(texture));
         return;
@@ -413,6 +687,12 @@ fn request_icon(inner: &Inner, app: &HubApp, image: &gtk::Image) {
         return;
     }
     inner.icons.borrow_mut().request(key, image.downgrade());
+    pump_icons(inner);
+}
+
+/// Whether `image` still waits for the icon `key`.
+fn waits_for(image: &gtk::Image, key: &str) -> bool {
+    image.widget_name() == key
 }
 
 /// Starts icon downloads while the queue has free slots.
@@ -421,7 +701,7 @@ fn pump_icons(inner: &Rc<Inner>) {
         let next = inner
             .icons
             .borrow_mut()
-            .next(&|image: &glib::WeakRef<gtk::Image>| image.upgrade().is_some());
+            .next_with(|key, image| image.upgrade().is_some_and(|image| waits_for(&image, key)));
         let Some(key) = next else { return };
         let weak = Rc::downgrade(inner);
         let icon = key.clone();
@@ -446,7 +726,9 @@ fn pump_icons(inner: &Rc<Inner>) {
                 match result.and_then(|r| r) {
                     Ok(texture) => {
                         for image in waiters.iter().filter_map(glib::WeakRef::upgrade) {
-                            image.set_paintable(Some(&texture));
+                            if waits_for(&image, &key) {
+                                image.set_paintable(Some(&texture));
+                            }
                         }
                         let mut textures = inner.textures.borrow_mut();
                         if textures.len() >= ICON_CACHE {
@@ -464,95 +746,95 @@ fn pump_icons(inner: &Rc<Inner>) {
     }
 }
 
-fn row(inner: &Rc<Inner>, app: &HubApp) -> gtk::Widget {
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    row.set_margin_top(6);
-    row.set_margin_bottom(6);
-    row.set_margin_start(8);
-    row.set_margin_end(8);
-
-    let icon = gtk::Image::from_icon_name("application-x-executable");
-    icon.set_pixel_size(48);
-    row.append(&icon);
-    request_icon(inner, app, &icon);
-
-    let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    text.set_hexpand(true);
-    let name = gtk::Label::new(Some(&app.name));
-    name.set_xalign(0.0);
-    name.add_css_class("heading");
-    text.append(&name);
-    let description = gtk::Label::new(Some(&app.description));
-    description.set_xalign(0.0);
-    description.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    description.set_single_line_mode(true);
-    text.append(&description);
-    if !app.categories.is_empty() {
-        let categories = gtk::Label::new(Some(&app.categories.join(", ")));
-        categories.set_xalign(0.0);
-        categories.add_css_class("dim-label");
-        categories.add_css_class("caption");
-        text.append(&categories);
+fn show_app(inner: &Rc<Inner>, app: &HubApp) {
+    inner.current.replace(Some(app.clone()));
+    fill_app(inner);
+    inner.stack.set_visible_child_name("app");
+    if let Some(scroller) = inner
+        .stack
+        .child_by_name("app")
+        .and_downcast::<gtk::ScrolledWindow>()
+    {
+        scroller.vadjustment().set_value(0.0);
     }
-    let note = gtk::Label::new(None);
-    note.set_xalign(0.0);
-    note.set_wrap(true);
-    note.add_css_class("caption");
-    note.set_visible(false);
-    text.append(&note);
-    let progress = gtk::ProgressBar::new();
-    progress.set_visible(false);
-    text.append(&progress);
-    row.append(&text);
-
-    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    buttons.set_valign(gtk::Align::Center);
-    let action = row_action(app, installed_for(inner, app).is_some());
-    if action != RowAction::LinkOnly {
-        let button = gtk::Button::with_label(if action == RowAction::Open {
-            "Open"
-        } else {
-            "Install"
-        });
-        if action == RowAction::Install {
-            button.add_css_class("suggested-action");
-        }
-        buttons.append(&button);
-        // Weak: the button's own handler must not keep the row alive.
-        let parts = RowParts::new(&button, &note, &progress);
-        if action == RowAction::Install {
-            show_job(inner, app, &parts);
-        }
-        let weak = Rc::downgrade(inner);
-        let app = app.clone();
-        button.connect_clicked(move |_| {
-            let Some(inner) = weak.upgrade() else { return };
-            if action == RowAction::Open {
-                if let Some(installed) = installed_for(&inner, &app) {
-                    (inner.on_open)(&installed);
-                }
-            } else {
-                start_install(&inner, &app, &parts);
-            }
-        });
-    }
-    if let Some(url) = &app.project_url {
-        let link = gtk::Button::from_icon_name("web-browser-symbolic");
-        link.set_tooltip_text(Some(url));
-        let url = url.clone();
-        link.connect_clicked(move |button| {
-            let parent = button.root().and_downcast::<gtk::Window>();
-            gtk::UriLauncher::new(&url).launch(parent.as_ref(), gio::Cancellable::NONE, |_| {});
-        });
-        buttons.append(&link);
-    }
-    row.append(&buttons);
-    row.upcast()
 }
 
-/// A result row's install widgets, held weakly: whatever holds these
-/// (the row's own button handler, a running install) never keeps a row
-/// alive after a re-render removes it.
+fn page_parts(inner: &Inner) -> RowParts {
+    RowParts::new(&inner.page.primary, &inner.page.note, &inner.page.progress)
+}
+
+/// Fills the app page for the current app, including its install state.
+fn fill_app(inner: &Rc<Inner>) {
+    let Some(app) = inner.current.borrow().clone() else {
+        return;
+    };
+    let page = &inner.page;
+    show_icon(inner, &app, &page.icon);
+    page.name.set_text(&app.name);
+    page.subtitle.set_text(&card_subtitle(&app));
+    let installed = installed_for(inner, &app).is_some();
+    page.chip
+        .set_text(if installed { "Installed" } else { "Available" });
+    for class in ["chip-ok", "chip-accent"] {
+        page.chip.remove_css_class(class);
+    }
+    page.chip
+        .add_css_class(if installed { "chip-ok" } else { "chip-accent" });
+    let action = row_action(&app, installed);
+    page.primary.set_visible(action != RowAction::LinkOnly);
+    page.primary.set_sensitive(true);
+    page.primary.remove_css_class("suggested-action");
+    page.primary.set_label(if action == RowAction::Open {
+        "Open"
+    } else {
+        "Install"
+    });
+    if action == RowAction::Install {
+        page.primary.add_css_class("suggested-action");
+    }
+    page.note.set_visible(false);
+    page.progress.set_visible(false);
+    if action == RowAction::Install {
+        show_job(inner, &app, &page_parts(inner));
+    }
+    page.description.set_text(&app.description);
+    page.description.set_visible(!app.description.is_empty());
+
+    clear_flow(&page.tiles);
+    for (icon, value, caption) in detail_tiles(&app) {
+        page.tiles.insert(&tile(icon, &value, caption), -1);
+    }
+    clear_flow(&page.links);
+    let mut links = Vec::new();
+    if let Some(url) = &app.project_url {
+        links.push((url.clone(), "Website"));
+    }
+    if let Some((owner, repo)) = &app.github {
+        links.push((format!("https://github.com/{owner}/{repo}"), "GitHub"));
+    }
+    for (url, label) in &links {
+        page.links.insert(&link_or_text(url, label), -1);
+    }
+    page.links.set_visible(!links.is_empty());
+}
+
+fn primary_clicked(inner: &Rc<Inner>) {
+    let Some(app) = inner.current.borrow().clone() else {
+        return;
+    };
+    match row_action(&app, installed_for(inner, &app).is_some()) {
+        RowAction::Open => {
+            if let Some(installed) = installed_for(inner, &app) {
+                (inner.on_open)(&installed);
+            }
+        }
+        RowAction::Install => start_install(inner, &app, &page_parts(inner)),
+        RowAction::LinkOnly => {}
+    }
+}
+
+/// The app page's install widgets, held weakly so a running install never
+/// keeps the view alive.
 #[derive(Clone)]
 struct RowParts {
     button: glib::WeakRef<gtk::Button>,
@@ -622,8 +904,8 @@ impl RowParts {
     }
 }
 
-/// Shows `app`'s install job, if any, on a freshly built row, and keeps a
-/// running one's progress current.
+/// Shows `app`'s install job, if any, on the app page, and keeps a running
+/// one's progress current.
 fn show_job(inner: &Rc<Inner>, app: &HubApp, parts: &RowParts) {
     let Some(key) = repo_key(app) else { return };
     let running = match inner.jobs.borrow().get(&key) {
@@ -643,10 +925,24 @@ fn show_job(inner: &Rc<Inner>, app: &HubApp, parts: &RowParts) {
     }
 }
 
-/// Polls `progress` into the row until the row goes away or this job is no
-/// longer the repository's running one.
+/// Polls `progress` into the app page while the page shows this install's
+/// app and the install runs.
 fn follow(inner: &Rc<Inner>, key: &str, parts: &RowParts, progress: Progress) {
+    let shown = |inner: &Inner| {
+        inner
+            .current
+            .borrow()
+            .as_ref()
+            .and_then(repo_key)
+            .as_deref()
+            == Some(key)
+    };
+    if !shown(inner) {
+        return;
+    }
     parts.show_progress(progress.lock().ok().and_then(|p| *p));
+    let generation = inner.follow_generation.get() + 1;
+    inner.follow_generation.set(generation);
     let weak = Rc::downgrade(inner);
     let key = key.to_owned();
     let parts = parts.clone();
@@ -654,11 +950,18 @@ fn follow(inner: &Rc<Inner>, key: &str, parts: &RowParts, progress: Progress) {
         let Some(inner) = weak.upgrade() else {
             return glib::ControlFlow::Break;
         };
-        let current = matches!(
+        let running = matches!(
             inner.jobs.borrow().get(&key),
             Some(Job::Running(running)) if Arc::ptr_eq(running, &progress)
         );
-        if !current || parts.is_gone() {
+        let shown = inner
+            .current
+            .borrow()
+            .as_ref()
+            .and_then(repo_key)
+            .as_deref()
+            == Some(key.as_str());
+        if !running || !shown || parts.is_gone() || inner.follow_generation.get() != generation {
             return glib::ControlFlow::Break;
         }
         parts.show_progress(progress.lock().ok().and_then(|p| *p));
@@ -691,7 +994,7 @@ fn finish(inner: &Weak<Inner>, key: &str, result: Result<Option<AppImageApp>, St
             false
         }
     };
-    render(&inner);
+    refresh(&inner);
     if installed {
         (inner.on_installed)();
     }
@@ -1050,38 +1353,71 @@ mod tests {
         assert!(queue.request("b".into(), Rc::downgrade(&alive)));
     }
 
-    /// The first button labelled `label` under `widget`.
-    fn find_button(widget: &gtk::Widget, label: &str) -> Option<gtk::Button> {
-        if let Some(button) = widget.downcast_ref::<gtk::Button>() {
-            if button.label().as_deref() == Some(label) {
-                return Some(button.clone());
-            }
-        }
-        let mut child = widget.first_child();
-        while let Some(c) = child {
-            if let Some(found) = find_button(&c, label) {
-                return Some(found);
-            }
-            child = c.next_sibling();
-        }
-        None
+    #[test]
+    fn cards_name_the_categories_or_the_repository() {
+        let mut app = hub(Some(("me", "app")));
+        assert_eq!(card_subtitle(&app), "me/app");
+        app.categories = vec!["Graphics".into(), "Utility".into()];
+        assert_eq!(card_subtitle(&app), "Graphics, Utility");
+        assert_eq!(card_subtitle(&hub(None)), "AppImageHub");
+    }
+
+    #[test]
+    fn the_app_page_tiles_show_source_license_and_category() {
+        let mut app = hub(Some(("me", "app")));
+        assert_eq!(
+            detail_tiles(&app),
+            vec![(
+                "network-server-symbolic",
+                "GitHub · me/app".to_string(),
+                "Source"
+            )]
+        );
+        app.license = Some("MIT".into());
+        app.categories = vec!["Graphics".into(), "Utility".into()];
+        assert_eq!(
+            detail_tiles(&app),
+            vec![
+                (
+                    "network-server-symbolic",
+                    "GitHub · me/app".to_string(),
+                    "Source"
+                ),
+                ("emblem-documents-symbolic", "MIT".to_string(), "License"),
+                ("view-grid-symbolic", "Graphics".to_string(), "Category"),
+            ]
+        );
+        assert_eq!(
+            detail_tiles(&hub(None))[0],
+            (
+                "network-server-symbolic",
+                "AppImageHub".to_string(),
+                "Source"
+            )
+        );
     }
 
     #[test]
     #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
-    fn re_rendering_and_dropping_the_view_free_its_rows() {
+    fn results_are_cards_that_open_an_app_page_and_the_view_is_freed() {
         crate::ui::run_on_gtk_thread(|| {
             let view = HubView::new(|| {}, |_| {});
             view.inner
                 .apps
                 .replace(Rc::new(vec![hub(Some(("me", "app")))]));
             view.inner.entry.set_text("app");
-            render(&view.inner);
-            let button = find_button(view.widget(), "Install").expect("an Install button");
-            let weak_button = button.downgrade();
-            drop(button);
-            render(&view.inner);
-            assert!(weak_button.upgrade().is_none(), "the old row was not freed");
+            update_results(&view.inner);
+            assert_eq!(view.inner.results.n_items(), 1);
+            assert_eq!(view.inner.results_title.text(), "1 result");
+            let app = view.inner.apps.borrow()[0].clone();
+            show_app(&view.inner, &app);
+            assert_eq!(
+                view.inner.stack.visible_child_name().as_deref(),
+                Some("app")
+            );
+            assert_eq!(view.inner.page.name.text(), "App");
+            assert_eq!(view.inner.page.primary.label().as_deref(), Some("Install"));
+            assert_eq!(view.inner.page.chip.text(), "Available");
             let weak_view = view.downgrade();
             let weak_widget = view.widget().downgrade();
             drop(view);
@@ -1090,6 +1426,66 @@ mod tests {
                 weak_widget.upgrade().is_none(),
                 "the view's widget was not freed"
             );
+        });
+    }
+
+    /// Writes PNGs of the Find view to `CAERUS_SCREENSHOT_DIR` from the
+    /// saved AppImageHub catalogue, for a visual check.
+    #[test]
+    #[ignore = "requires a GTK display and a saved AppImageHub catalogue; run with --ignored"]
+    fn screenshot_hub() {
+        let Some(dir) = std::env::var_os("CAERUS_SCREENSHOT_DIR") else {
+            return;
+        };
+        let (Cached::Fresh(apps) | Cached::Stale(apps)) = load_cached() else {
+            return;
+        };
+        crate::ui::run_on_gtk_thread(move || {
+            let view = HubView::new(|| {}, |_| {});
+            view.inner.apps.replace(Rc::new(apps));
+            view.inner.attempted.set(true);
+            let window = gtk::Window::new();
+            let css = gtk::CssProvider::new();
+            css.load_from_string(include_str!("style.css"));
+            gtk::style_context_add_provider_for_display(
+                &WidgetExt::display(&window),
+                &css,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+            window.set_default_size(1100, 820);
+            window.set_child(Some(view.widget()));
+            window.present();
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let shoot = |name: &str| {
+                let context = glib::MainContext::default();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+                while std::time::Instant::now() < deadline {
+                    while context.pending() {
+                        context.iteration(false);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let snapshot = gtk::Snapshot::new();
+                gtk::WidgetPaintable::new(Some(&window)).snapshot(
+                    &snapshot,
+                    f64::from(window.width()),
+                    f64::from(window.height()),
+                );
+                window
+                    .renderer()
+                    .unwrap()
+                    .render_texture(snapshot.to_node().unwrap(), None)
+                    .save_to_png(dir.join(format!("appimagehub-{name}.png")))
+                    .unwrap();
+            };
+            view.inner.entry.set_text("image");
+            update_results(&view.inner);
+            shoot("search");
+            let first = app_of(&view.inner.results.item(0).unwrap()).unwrap();
+            show_app(&view.inner, &first);
+            shoot("app");
+            window.destroy();
         });
     }
 
