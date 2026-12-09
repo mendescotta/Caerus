@@ -123,21 +123,37 @@ pub fn glob_matches(pattern: &str, name: &str) -> bool {
 /// `glob`. Several matches are refused rather than resolved by their order in
 /// the release: a release listing more than one architecture would otherwise
 /// pick whichever came first.
+///
+/// When `glob` matches several assets of release `tag`, the one whose own
+/// name with the tag's version turned into `*` is exactly `glob` is picked,
+/// if only one is: `App-*.AppImage` then picks `App-1.1.AppImage` over
+/// `App-1.1-portable.AppImage` (whose pattern is `App-*-portable.AppImage`).
 pub fn find_matching_asset<'a>(
     assets: &'a [(String, String)],
     glob: &str,
+    tag: &str,
 ) -> Result<&'a (String, String), String> {
-    let mut matches = assets.iter().filter(|(name, _)| glob_matches(glob, name));
-    let first = matches
-        .next()
-        .ok_or_else(|| format!("no release asset matches pattern {glob}"))?;
-    if matches.next().is_some() {
-        return Err(format!(
-            "more than one release asset matches pattern {glob}; \
-             the update information must name exactly one"
-        ));
+    let matches: Vec<_> = assets
+        .iter()
+        .filter(|(name, _)| glob_matches(glob, name))
+        .collect();
+    match matches.as_slice() {
+        [] => Err(format!("no release asset matches pattern {glob}")),
+        [only] => Ok(only),
+        several => {
+            use crate::backend::appimage_hub::fallback_pattern;
+            let mut exact = several
+                .iter()
+                .filter(|(name, _)| fallback_pattern(name, tag) == glob);
+            match (exact.next(), exact.next()) {
+                (Some(only), None) => Ok(only),
+                _ => Err(format!(
+                    "more than one release asset matches pattern {glob}; \
+                     the update information must name exactly one"
+                )),
+            }
+        }
     }
-    Ok(first)
 }
 
 #[cfg(test)]
@@ -210,7 +226,7 @@ mod tests {
             ("App-1.0-x86_64.AppImage".to_string(), "url2".to_string()),
         ];
         assert_eq!(
-            find_matching_asset(&assets, "App-*-x86_64.AppImage")
+            find_matching_asset(&assets, "App-*-x86_64.AppImage", "v1.0")
                 .unwrap()
                 .1,
             "url2"
@@ -219,7 +235,27 @@ mod tests {
             ("App-1.0-x86_64.AppImage".to_string(), "a".to_string()),
             ("App-1.0-aarch64.AppImage".to_string(), "b".to_string()),
         ];
-        assert!(find_matching_asset(&two, "App-*.AppImage").is_err());
-        assert!(find_matching_asset(&two, "Other-*.AppImage").is_err());
+        assert!(find_matching_asset(&two, "App-*.AppImage", "v1.0").is_err());
+        assert!(find_matching_asset(&two, "Other-*.AppImage", "v1.0").is_err());
+    }
+
+    #[test]
+    fn several_matches_resolve_to_the_asset_shaped_like_the_pattern() {
+        let named = |names: &[&str]| -> Vec<(String, String)> {
+            names
+                .iter()
+                .map(|n| ((*n).to_string(), format!("https://x/{n}")))
+                .collect()
+        };
+        let release = named(&["App-1.1.AppImage", "App-1.1-portable.AppImage"]);
+        assert_eq!(
+            find_matching_asset(&release, "App-*.AppImage", "v1.1")
+                .unwrap()
+                .0,
+            "App-1.1.AppImage"
+        );
+        // A pattern neither asset is shaped like stays ambiguous.
+        let both = named(&["App-1.1.AppImage", "App-1.1.AppImage.zsync"]);
+        assert!(find_matching_asset(&both, "App-*", "v1.1").is_err());
     }
 }

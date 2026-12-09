@@ -239,7 +239,7 @@ pub fn fetch_release(owner: &str, repo: &str, tag: &str) -> Result<Vec<ReleaseAs
 /// otherwise accept a later release's only asset even when that is built for
 /// another machine (`App-2.0-aarch64.AppImage`), so assets naming a different
 /// architecture are dropped. A pattern that names one is left as written.
-fn compatible_assets(
+pub(crate) fn compatible_assets(
     assets: Vec<(String, String)>,
     asset_glob: &str,
     arch: &str,
@@ -252,6 +252,26 @@ fn compatible_assets(
         .into_iter()
         .filter(|(name, _)| !names_other_arch(name, arch))
         .collect()
+}
+
+/// Whether an update check on `arch` with `glob` would pick exactly
+/// `asset_name` among `release_assets`, the asset names of release `tag`.
+pub fn picks_exactly(
+    glob: &str,
+    asset_name: &str,
+    release_assets: &[&str],
+    tag: &str,
+    arch: &str,
+) -> bool {
+    let assets = compatible_assets(
+        release_assets
+            .iter()
+            .map(|name| ((*name).to_owned(), String::new()))
+            .collect(),
+        glob,
+        arch,
+    );
+    find_matching_asset(&assets, glob, tag).is_ok_and(|(name, _)| name == asset_name)
 }
 
 fn check_github(
@@ -271,7 +291,7 @@ fn check_github(
         asset_glob,
         std::env::consts::ARCH,
     );
-    let (asset_name, download_url) = match find_matching_asset(&assets, asset_glob) {
+    let (asset_name, download_url) = match find_matching_asset(&assets, asset_glob, &tag_name) {
         Ok(found) => found,
         Err(e) => return UpdateCheck::CheckFailed(e),
     };
@@ -688,7 +708,7 @@ printf '{"tag_name":"continuous","assets":[{"id":7,"updated_at":"2026-01-01T00:0
             "App-*.AppImage",
             "x86_64",
         );
-        assert!(find_matching_asset(&other, "App-*.AppImage").is_err());
+        assert!(find_matching_asset(&other, "App-*.AppImage", "v2.0").is_err());
         // This arch's build and an unmarked one stay candidates.
         assert_eq!(
             names(compatible_assets(
