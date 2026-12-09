@@ -349,7 +349,7 @@ fn percent_encode(value: &str) -> String {
     out
 }
 
-fn valid_github_name(name: &str) -> bool {
+pub(crate) fn valid_github_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 100
         && name != "."
