@@ -26,9 +26,14 @@ pub fn ref_id(reference: &str) -> &str {
 // Assumption, unverified on this host (no configured remotes to run a real
 // install against): Flatpak's `-v` output logs one line per app shaped like
 // "Installing <ref>/<arch>/<branch> from <remote>" (and "Updating"/
-// "Uninstalling"), and "Changes complete." on success. Confirm and adjust
-// against real `flatpak install/update/uninstall -v` output once a machine
-// with configured remotes is available.
+// "Uninstalling"). Confirm and adjust against real
+// `flatpak install/update/uninstall -v` output once a machine with
+// configured remotes is available.
+//
+// Completion text ("Changes complete.", "Updates complete.", …) is not read
+// as success: Flatpak 1.18 prints it before checking whether an operation
+// failed, and then exits unsuccessfully. `flatpak_session` reports success
+// from the child's exit status instead.
 pub fn parse_line(line: &str) -> Option<Event> {
     let line = line.trim();
     // `Installing 1/2… 45%` is progress output, not a ref named `1/2…`: no
@@ -52,20 +57,8 @@ pub fn parse_line(line: &str) -> Option<Event> {
             stage: stage.into(),
         });
     }
-    if COMPLETE.contains(&line) {
-        return Some(Event::Finished(true));
-    }
     None
 }
-
-/// The lines Flatpak ends a successful transaction with: `-v` output prints
-/// the first, the progress output one per verb.
-const COMPLETE: [&str; 4] = [
-    "Changes complete.",
-    "Installation complete.",
-    "Updates complete.",
-    "Uninstall complete.",
-];
 
 /// More operations than one transaction plausibly has: a larger number is
 /// not Flatpak's progress output.
@@ -85,8 +78,10 @@ pub struct Observation {
 /// transaction's refs (`1.  org.example.App  stable  i  flathub  < 1 MB`)
 /// and then redraws one line per operation, `Installing 2/3… ▊  45%` (no
 /// `k/n` when there is only one). Each redraw becomes the whole
-/// transaction's `Progress`, each new operation a `Package` event for its
-/// ref, and the end of the previous one that ref's `Completed`.
+/// transaction's `Progress` and each new operation a `Package` event for its
+/// ref. Moving on to the next operation is not taken as the previous one's
+/// success (Flatpak can continue past a failed related ref): the rows are
+/// finished by the child's exit status.
 #[derive(Debug, Default)]
 pub struct Tracker {
     /// The table's refs by operation number (index 0 is operation 1).
@@ -117,13 +112,6 @@ impl Tracker {
         let mut events = Vec::new();
         let new_op = self.op != Some(op);
         if new_op {
-            if let Some(name) = self.op.and_then(|done| self.name(done)) {
-                events.push(Event::Package {
-                    name,
-                    version: String::new(),
-                    stage: "Completed".into(),
-                });
-            }
             if let Some(name) = self.name(op) {
                 events.push(Event::Package {
                     name,
@@ -261,7 +249,6 @@ mod tests {
                 Event::Progress(8),
                 Event::Progress(11),
                 Event::Progress(100),
-                Event::Finished(true),
             ]
         );
         // The table, the first draw and the end are logged; redraws are not.
@@ -277,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn several_operations_share_the_bar_and_complete_in_turn() {
+    fn several_operations_share_the_bar_without_claiming_success() {
         let mut tracker = Tracker::default();
         let seen = observe_all(
             &mut tracker,
@@ -301,11 +288,9 @@ mod tests {
             [
                 package("org.example.Platform", "Installing"),
                 Event::Progress(25),
-                package("org.example.Platform", "Completed"),
                 package("org.example.App", "Installing"),
                 Event::Progress(50),
                 Event::Progress(100),
-                Event::Finished(true),
             ]
         );
     }
@@ -350,9 +335,16 @@ mod tests {
     }
 
     #[test]
-    fn every_completion_line_finishes_the_transaction() {
-        for line in COMPLETE {
-            assert_eq!(parse_line(line), Some(Event::Finished(true)));
+    fn completion_lines_do_not_claim_success() {
+        // Flatpak prints these even when an operation failed; only the exit
+        // status decides.
+        for line in [
+            "Changes complete.",
+            "Installation complete.",
+            "Updates complete.",
+            "Uninstall complete.",
+        ] {
+            assert_eq!(parse_line(line), None);
         }
     }
 

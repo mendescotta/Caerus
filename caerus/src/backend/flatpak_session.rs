@@ -4,6 +4,7 @@
 //! cost that doesn't exist for unprivileged flatpak calls).
 use crate::backend::flatpak_args;
 use crate::backend::flatpak_progress;
+use crate::backend::progress::Event;
 pub use crate::backend::session::FlatpakScope;
 use crate::backend::session::Session;
 use crate::backend::transaction::DisconnectReason;
@@ -42,6 +43,8 @@ fn argv_for(verb: &str, rest: &str, scope: FlatpakScope) -> Option<Vec<String>> 
 
 enum WorkerMsg {
     Line(String),
+    /// One command's child exited successfully: its rows are done.
+    CommandSucceeded,
     Done(bool),
 }
 
@@ -116,8 +119,7 @@ fn run_command(commands: &[String], scope: FlatpakScope, tx: &mpsc::Sender<Worke
             return false;
         };
         // `flatpak::command` pins the locale: `parse_line` only recognizes
-        // the English "Installing"/"Updating"/"Uninstalling"/"Changes
-        // complete." text.
+        // the English "Installing"/"Updating"/"Uninstalling" text.
         let child = crate::backend::flatpak::command()
             .args(&argv)
             // Progress output: `flatpak_progress::Tracker` reads its redraws.
@@ -162,6 +164,9 @@ fn run_command(commands: &[String], scope: FlatpakScope, tx: &mpsc::Sender<Worke
         if !status.success() {
             return false;
         }
+        // Success comes from the exit status, never from Flatpak's
+        // "… complete." text, which it prints after a failure too.
+        let _ = tx.send(WorkerMsg::CommandSucceeded);
     }
     true
 }
@@ -231,6 +236,12 @@ impl Session for FlatpakSession {
                     let log_line = format!("LOG {line}");
                     for cb in &log_cbs {
                         cb(&log_line);
+                    }
+                }
+                Ok(WorkerMsg::CommandSucceeded) => {
+                    let encoded = Event::Finished(true).encode();
+                    for cb in &log_cbs {
+                        cb(&encoded);
                     }
                 }
                 Ok(WorkerMsg::Done(ok)) => {
@@ -477,6 +488,7 @@ mod tests {
             events.borrow().first(),
             Some(Event::Package { .. })
         ));
+        assert_eq!(events.borrow().last(), Some(&Event::Finished(true)));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
