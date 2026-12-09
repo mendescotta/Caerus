@@ -299,13 +299,14 @@ fn is_hidden(contents: &str) -> bool {
         .any(|key| main_group_value(contents, key).is_some_and(|v| v.trim() == "true"))
 }
 
-/// Points the hidden launcher `handler`, which starts `old`, at `new`: its
-/// `Exec=` and `TryExec=` lines name the new file instead. Written to a
-/// file beside it and renamed over it.
-fn repoint_handler(handler: &Path, old: &Path, new: &Path) -> Result<(), String> {
+/// The program the hidden launcher `handler` names that leads to `old`,
+/// read while `old` is still there: the program can be a link to it from
+/// a folder the scan does not look in, which stops leading anywhere once
+/// `old` is moved.
+fn handler_program(handler: &Path, old: &Path) -> Result<String, String> {
     let contents = std::fs::read_to_string(handler)
         .map_err(|e| format!("could not read {}: {e}", handler.display()))?;
-    let program = launcher_program(&contents)
+    launcher_program(&contents)
         .filter(|p| leads_to(Path::new(p), old))
         .ok_or_else(|| {
             format!(
@@ -313,7 +314,21 @@ fn repoint_handler(handler: &Path, old: &Path, new: &Path) -> Result<(), String>
                 handler.display(),
                 old.display()
             )
-        })?;
+        })
+}
+
+/// Points the hidden launcher `handler`, which started `program` (from
+/// `handler_program`), at `new`: its `Exec=` and `TryExec=` lines name the
+/// new file instead. Written to a file beside it and renamed over it.
+fn repoint_handler(handler: &Path, program: &str, new: &Path) -> Result<(), String> {
+    let contents = std::fs::read_to_string(handler)
+        .map_err(|e| format!("could not read {}: {e}", handler.display()))?;
+    if launcher_program(&contents).as_deref() != Some(program) {
+        return Err(format!(
+            "left {} alone: it no longer starts {program}",
+            handler.display()
+        ));
+    }
     // Inside double quotes only `"`, `` ` ``, `$` and `\` need escaping;
     // unquoted, the desktop-entry spec reserves more.
     let quoted = contents.contains(&format!("\"{program}\""));
@@ -338,9 +353,9 @@ fn repoint_handler(handler: &Path, old: &Path, new: &Path) -> Result<(), String>
         .lines()
         .map(|line| {
             let key = line.split_once('=').map(|(k, _)| k.trim());
-            if matches!(key, Some("Exec" | "TryExec")) && line.contains(&program) {
+            if matches!(key, Some("Exec" | "TryExec")) && line.contains(program) {
                 changed = true;
-                line.replace(&program, new_text)
+                line.replace(program, new_text)
             } else {
                 line.to_string()
             }
@@ -389,15 +404,26 @@ pub fn adopt(found: &ForeignAppImage, allow_runtime: bool) -> Result<Adopted, St
             found.name
         ));
     }
-    let app = integrate_with_consent(&found.path, allow_runtime)?;
     let mut warnings = Vec::new();
+    let handlers: Vec<(&PathBuf, String)> = found
+        .handlers
+        .iter()
+        .filter_map(|handler| match handler_program(handler, &found.path) {
+            Ok(program) => Some((handler, program)),
+            Err(e) => {
+                warnings.push(e);
+                None
+            }
+        })
+        .collect();
+    let app = integrate_with_consent(&found.path, allow_runtime)?;
     for link in &found.links {
         if let Err(e) = repoint_link(link, &found.path, &app.appimage_path) {
             warnings.push(e);
         }
     }
-    for handler in &found.handlers {
-        if let Err(e) = repoint_handler(handler, &found.path, &app.appimage_path) {
+    for (handler, program) in handlers {
+        if let Err(e) = repoint_handler(handler, &program, &app.appimage_path) {
             warnings.push(e);
         }
     }
@@ -842,12 +868,34 @@ mod tests {
             ),
         )
         .unwrap();
-        repoint_handler(&handler, &old.canonicalize().unwrap(), &new).unwrap();
+        let old_real = old.canonicalize().unwrap();
+        let program = handler_program(&handler, &old_real).unwrap();
+        repoint_handler(&handler, &program, &new).unwrap();
         let text = std::fs::read_to_string(&handler).unwrap();
         assert!(text.contains(&format!("Exec=\"{}\" %u", new.display())));
         assert!(text.contains("MimeType=x-scheme-handler/app"));
         // It no longer starts the old file: left alone.
-        assert!(repoint_handler(&handler, &old.canonicalize().unwrap(), &new).is_err());
+        assert!(handler_program(&handler, &old_real).is_err());
+        assert!(repoint_handler(&handler, &program, &new).is_err());
+
+        // Started through a link the scan does not see: the link is read
+        // before the move, and the handler still follows the file.
+        let alias = root.join("bin/app");
+        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&old, &alias).unwrap();
+        std::fs::write(
+            &handler,
+            format!(
+                "[Desktop Entry]\nNoDisplay=true\nExec=\"{}\" %u\n",
+                alias.display()
+            ),
+        )
+        .unwrap();
+        let program = handler_program(&handler, &old_real).unwrap();
+        std::fs::rename(&old, root.join("moved.AppImage")).unwrap();
+        repoint_handler(&handler, &program, &new).unwrap();
+        let text = std::fs::read_to_string(&handler).unwrap();
+        assert!(text.contains(&format!("Exec=\"{}\" %u", new.display())));
         let _ = std::fs::remove_dir_all(&root);
     }
 
