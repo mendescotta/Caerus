@@ -4,7 +4,11 @@
 // Used by the Find view (`ui::appimage_hub_view`), added in a later commit.
 #![allow(dead_code)]
 
-use crate::backend::appimage_update::valid_github_name;
+use crate::backend::appimage::AppImageApp;
+use crate::backend::appimage_update::{valid_github_name, ReleaseAsset};
+use crate::backend::appimage_update_source::{
+    format_update_source, parse_update_source, UpdateSource,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
@@ -343,6 +347,98 @@ pub fn cached_icon(app: &HubApp) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Architecture names in asset file names, by `std::env::consts::ARCH`.
+const ARCH_WORDS: &[(&str, &[&str])] = &[
+    ("x86_64", &["x86_64", "amd64", "x64"]),
+    ("aarch64", &["aarch64", "arm64"]),
+    ("arm", &["armhf", "armv7l"]),
+    ("x86", &["i386", "i686"]),
+];
+
+/// Whether `word` occurs in `text` as a word of its own: not preceded or
+/// followed by a letter or digit.
+fn contains_word(text: &str, word: &str) -> bool {
+    text.match_indices(word)
+        .any(|(start, _)| is_word_at(text, start, start + word.len()))
+}
+
+/// Whether `text[start..end]` is not preceded or followed by a letter or
+/// digit.
+fn is_word_at(text: &str, start: usize, end: usize) -> bool {
+    let before = text[..start].chars().next_back();
+    let after = text[end..].chars().next();
+    !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+}
+
+/// The release's AppImages that can run on `arch`: those naming it, and
+/// those naming no architecture at all.
+pub fn candidate_assets<'a>(assets: &'a [ReleaseAsset], arch: &str) -> Vec<&'a ReleaseAsset> {
+    assets
+        .iter()
+        .filter(|asset| {
+            let name = asset.name.to_ascii_lowercase();
+            if !name.ends_with(".appimage") {
+                return false;
+            }
+            let named: Vec<&str> = ARCH_WORDS
+                .iter()
+                .filter(|(_, words)| words.iter().any(|word| contains_word(&name, word)))
+                .map(|(arch, _)| *arch)
+                .collect();
+            named.is_empty() || named.contains(&arch)
+        })
+        .collect()
+}
+
+/// A pattern for later releases of `asset_name`: each whole-word occurrence
+/// of the tag's version (the tag without a leading `v`) becomes `*`.
+pub fn fallback_pattern(asset_name: &str, tag: &str) -> String {
+    let version = tag
+        .strip_prefix(['v', 'V'])
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(tag);
+    if version.is_empty() {
+        return asset_name.to_owned();
+    }
+    let mut out = String::new();
+    let mut copied = 0;
+    for (start, _) in asset_name.match_indices(version) {
+        let end = start + version.len();
+        if start < copied || !is_word_at(asset_name, start, end) {
+            continue;
+        }
+        out.push_str(&asset_name[copied..start]);
+        out.push('*');
+        copied = end;
+    }
+    out.push_str(&asset_name[copied..]);
+    out
+}
+
+/// The update source recorded for an app installed from the hub.
+pub fn fallback_source(owner: &str, repo: &str, asset_name: &str, tag: &str) -> String {
+    format_update_source(&UpdateSource::GitHub {
+        owner: owner.to_owned(),
+        repo: repo.to_owned(),
+        tag: "latest".to_owned(),
+        asset_glob: fallback_pattern(asset_name, tag),
+    })
+}
+
+/// Whether one of the `integrated` apps updates from `app`'s repository.
+pub fn is_installed(app: &HubApp, integrated: &[AppImageApp]) -> bool {
+    let Some((owner, repo)) = &app.github else {
+        return false;
+    };
+    integrated.iter().any(|installed| {
+        matches!(
+            parse_update_source(&installed.update_source),
+            UpdateSource::GitHub { owner: o, repo: r, .. }
+                if o.eq_ignore_ascii_case(owner) && r.eq_ignore_ascii_case(repo)
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,5 +609,112 @@ mod tests {
         assert!(apps.len() > 1000, "{}", apps.len());
         assert!(dir.join("caerus").join(FEED_FILE).is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn asset(name: &str) -> ReleaseAsset {
+        ReleaseAsset {
+            name: name.into(),
+            release: crate::backend::appimage_update::Release {
+                tag: "v1".into(),
+                download_url: format!("https://example.com/{name}"),
+                revision: String::new(),
+                sha256: None,
+                size: None,
+            },
+        }
+    }
+
+    fn names<'a>(assets: &[&'a ReleaseAsset]) -> Vec<&'a str> {
+        assets.iter().map(|a| a.name.as_str()).collect()
+    }
+
+    #[test]
+    fn candidates_keep_this_arch_and_unmarked_appimages() {
+        let assets: Vec<_> = [
+            "A-x86_64.AppImage",
+            "A-amd64.appimage",
+            "A-aarch64.AppImage",
+            "A.AppImage",
+            "A.AppImage.zsync",
+            "A-x86_64.tar.gz",
+        ]
+        .map(asset)
+        .into();
+        assert_eq!(
+            names(&candidate_assets(&assets, "x86_64")),
+            ["A-x86_64.AppImage", "A-amd64.appimage", "A.AppImage"]
+        );
+        assert_eq!(
+            names(&candidate_assets(&assets, "aarch64")),
+            ["A-aarch64.AppImage", "A.AppImage"]
+        );
+        // `x64` is a word of its own, not a part of `x86_64`.
+        let x64: Vec<_> = ["A-x64.AppImage", "A-ARM64.AppImage"].map(asset).into();
+        assert_eq!(names(&candidate_assets(&x64, "x86_64")), ["A-x64.AppImage"]);
+        assert_eq!(
+            names(&candidate_assets(&x64, "aarch64")),
+            ["A-ARM64.AppImage"]
+        );
+    }
+
+    #[test]
+    fn only_other_arch_assets_leave_no_candidates() {
+        let assets = vec![asset("A-aarch64.AppImage")];
+        assert!(candidate_assets(&assets, "x86_64").is_empty());
+    }
+
+    #[test]
+    fn fallback_pattern_replaces_the_tag_version() {
+        use crate::backend::appimage_update_source::glob_matches;
+        assert_eq!(
+            fallback_pattern("App-1.2.3-x86_64.AppImage", "v1.2.3"),
+            "App-*-x86_64.AppImage"
+        );
+        let twice = fallback_pattern("App-1.2.3-1.2.3.AppImage", "1.2.3");
+        assert_eq!(twice, "App-*-*.AppImage");
+        assert!(glob_matches(&twice, "App-1.2.3-1.2.3.AppImage"));
+        assert_eq!(
+            fallback_pattern("App.AppImage", "continuous"),
+            "App.AppImage"
+        );
+        assert_eq!(fallback_pattern("App-1.AppImage", ""), "App-1.AppImage");
+        // A short version only replaces whole words, never digits inside one.
+        assert_eq!(
+            fallback_pattern("App-6-x86_64.AppImage", "v6"),
+            "App-*-x86_64.AppImage"
+        );
+    }
+
+    #[test]
+    fn fallback_source_is_a_github_source() {
+        use crate::backend::appimage_update_source::{parse_update_source, UpdateSource};
+        assert_eq!(
+            parse_update_source(&fallback_source("me", "app", "App-1.0.AppImage", "1.0")),
+            UpdateSource::GitHub {
+                owner: "me".into(),
+                repo: "app".into(),
+                tag: "latest".into(),
+                asset_glob: "App-*.AppImage".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn installed_matches_repo_case_insensitively() {
+        let integrated = vec![AppImageApp {
+            update_source: "github:Me/App@latest:x".into(),
+            ..Default::default()
+        }];
+        let hub = HubApp {
+            github: Some(("me".into(), "app".into())),
+            ..app("App", "", &[])
+        };
+        assert!(is_installed(&hub, &integrated));
+        assert!(!is_installed(&app("App", "", &[]), &integrated));
+        let other = HubApp {
+            github: Some(("me".into(), "other".into())),
+            ..app("Other", "", &[])
+        };
+        assert!(!is_installed(&other, &integrated));
     }
 }
