@@ -208,7 +208,6 @@ fn asset_release(
 }
 
 /// One downloadable asset of a release.
-#[allow(dead_code)] // Used by `appimage_hub`'s install (next commits).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseAsset {
     pub name: String,
@@ -219,7 +218,7 @@ pub struct ReleaseAsset {
 /// Every asset of `owner/repo`'s release `tag` (`latest` for the newest)
 /// that downloads over HTTPS, in the API's order. An asset with an unusable
 /// digest fails the whole lookup, as it fails an update check.
-#[allow(dead_code)] // Used by `appimage_hub`'s install (next commits).
+#[allow(dead_code)] // Used by the Find view (`ui::appimage_hub_view`).
 pub fn fetch_release(owner: &str, repo: &str, tag: &str) -> Result<Vec<ReleaseAsset>, String> {
     let (tag_name, raw_assets) = fetch_release_json(owner, repo, tag)?;
     let mut assets = Vec::new();

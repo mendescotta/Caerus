@@ -4,8 +4,12 @@
 // Used by the Find view (`ui::appimage_hub_view`), added in a later commit.
 #![allow(dead_code)]
 
-use crate::backend::appimage::AppImageApp;
-use crate::backend::appimage_update::{valid_github_name, ReleaseAsset};
+use crate::backend::appimage::{
+    extraction_runs_the_appimage, integrate_download, unique_scratch_dir, AppImageApp, ScratchGuard,
+};
+use crate::backend::appimage_update::{
+    download_verified, valid_github_name, ReleaseAsset, UpdateProgress,
+};
 use crate::backend::appimage_update_source::{
     format_update_source, parse_update_source, UpdateSource,
 };
@@ -439,6 +443,96 @@ pub fn is_installed(app: &HubApp, integrated: &[AppImageApp]) -> bool {
     })
 }
 
+/// A downloaded, verified hub AppImage that can only be read by running it.
+pub enum PreparedInstall {
+    Installed(AppImageApp),
+    NeedsRuntimeConsent(StagedInstall),
+}
+
+/// Keeps the verified download alive while the user decides.
+pub struct StagedInstall {
+    app_name: String,
+    asset: ReleaseAsset,
+    path: PathBuf,
+    source: String,
+    _scratch: ScratchGuard,
+}
+
+impl StagedInstall {
+    /// What the consent dialog says, in the update dialog's words.
+    pub fn detail(&self) -> String {
+        let integrity = if self.asset.release.sha256.is_some() {
+            "The download matched the release's published SHA-256 digest."
+        } else {
+            "This release has no published SHA-256 digest."
+        };
+        format!(
+            "Caerus needs to run the downloaded {} release of {} to read its menu entry and \
+             icon. It runs with your permissions and can access your files and the network.\n\n{}\n{}",
+            self.asset.release.tag, self.app_name, self.asset.release.download_url, integrity
+        )
+    }
+
+    pub fn install_with_runtime_consent(self) -> Result<AppImageApp, String> {
+        integrate_download(
+            &self.path,
+            &self.source,
+            &self.asset.release.tag,
+            &self.asset.release.revision,
+            true,
+        )
+    }
+}
+
+/// The asset's own file name, so the installed app is named after it. GitHub
+/// asset names have no `/`, but the API's answer is not trusted for that.
+fn download_name(asset: &ReleaseAsset) -> Result<String, String> {
+    let name = asset.name.rsplit('/').next().unwrap_or_default();
+    if name.is_empty() || name == "." || name == ".." || name.contains('\0') {
+        return Err(format!("refusing the release asset name {:?}", asset.name));
+    }
+    Ok(name.to_owned())
+}
+
+/// Downloads `asset` of `app`'s latest release, checks its digest, and
+/// integrates it when that needs nothing to run; otherwise returns it
+/// staged so the caller can ask before running it.
+pub fn prepare_install(
+    app: &HubApp,
+    asset: &ReleaseAsset,
+    progress: &dyn Fn(UpdateProgress),
+) -> Result<PreparedInstall, String> {
+    let (owner, repo) = app
+        .github
+        .as_ref()
+        .ok_or("this app has no GitHub repository to install from")?;
+    let scratch = unique_scratch_dir("caerus-appimage-hub")
+        .map_err(|e| format!("could not create a scratch directory: {e}"))?;
+    let scratch = ScratchGuard(scratch);
+    let path = scratch.0.join(download_name(asset)?);
+    download_verified(&asset.release, &path, progress)?;
+    let source = fallback_source(owner, repo, &asset.name, &asset.release.tag);
+    if extraction_runs_the_appimage(&path) {
+        progress(UpdateProgress::AwaitingRuntimeConsent);
+        return Ok(PreparedInstall::NeedsRuntimeConsent(StagedInstall {
+            app_name: app.name.clone(),
+            asset: asset.clone(),
+            path,
+            source,
+            _scratch: scratch,
+        }));
+    }
+    progress(UpdateProgress::Installing);
+    integrate_download(
+        &path,
+        &source,
+        &asset.release.tag,
+        &asset.release.revision,
+        false,
+    )
+    .map(PreparedInstall::Installed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -716,5 +810,74 @@ mod tests {
             ..app("Other", "", &[])
         };
         assert!(!is_installed(&other, &integrated));
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME/XDG_CACHE_HOME; run with --ignored --test-threads=1"]
+    fn prepare_install_downloads_then_asks_before_running_the_appimage() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir("install");
+        let saved: Vec<_> = ["HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]
+            .into_iter()
+            .map(|key| (key, std::env::var_os(key)))
+            .collect();
+        std::env::set_var("HOME", root.join("home"));
+        std::env::set_var("XDG_DATA_HOME", root.join("home/.local/share"));
+        std::env::set_var("XDG_CACHE_HOME", root.join("home/.cache"));
+        // Runs only through its extraction runtime, so it needs consent.
+        let fixture = root.join("served/App-1.0-x86_64.AppImage");
+        std::fs::create_dir_all(fixture.parent().unwrap()).unwrap();
+        std::fs::write(
+            &fixture,
+            "#!/bin/sh\ncase \"$1\" in\n  --appimage-extract)\n    mkdir -p squashfs-root\n    printf '[Desktop Entry]\\nType=Application\\nName=Hub App\\nExec=AppRun\\n' > squashfs-root/app.desktop\n    ;;\n  *) exit 1 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut served = asset("App-1.0-x86_64.AppImage");
+        served.release.tag = "v1.0".into();
+        served.release.revision = "9@t".into();
+        served.release.download_url = format!("file://{}", fixture.display());
+        let hub = HubApp {
+            github: Some(("me".into(), "app".into())),
+            ..app("Hub App", "", &[])
+        };
+
+        let stages = std::cell::RefCell::new(Vec::new());
+        let prepared = prepare_install(&hub, &served, &|p| stages.borrow_mut().push(p));
+        let result = match prepared {
+            Ok(PreparedInstall::NeedsRuntimeConsent(staged)) => {
+                assert!(staged.detail().contains("Hub App"));
+                assert!(staged.detail().contains("no published SHA-256 digest"));
+                staged.install_with_runtime_consent()
+            }
+            Ok(PreparedInstall::Installed(_)) => Err("installed without consent".into()),
+            Err(e) => Err(e),
+        };
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let installed = result.unwrap();
+        assert_eq!(installed.name, "Hub App");
+        assert_eq!(
+            installed.update_source,
+            "github:me/app@latest:App-*-x86_64.AppImage"
+        );
+        assert_eq!(installed.version, "v1.0");
+        assert_eq!(installed.revision, "9@t");
+        // Named after the release asset, not after the scratch download.
+        assert!(installed
+            .appimage_path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("app-1-0-x86-64"));
+        assert!(stages
+            .borrow()
+            .contains(&crate::backend::appimage_update::UpdateProgress::AwaitingRuntimeConsent));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

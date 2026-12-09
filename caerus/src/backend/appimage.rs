@@ -1160,6 +1160,26 @@ fn integrate_file(
     keep_source: bool,
     allow_runtime: bool,
 ) -> Result<AppImageApp, String> {
+    integrate_as(source_path, keep_source, allow_runtime, "", "", "")
+}
+
+/// The update source to record for the AppImage at `path`: its embedded
+/// update information when it has some, `fallback` otherwise.
+fn update_source_for(path: &Path, fallback: &str) -> String {
+    read_upd_info_from_path(path).map_or_else(
+        || fallback.to_owned(),
+        |raw| format_update_source(&embedded_info_to_source(&raw)),
+    )
+}
+
+fn integrate_as(
+    source_path: &Path,
+    keep_source: bool,
+    allow_runtime: bool,
+    fallback_source: &str,
+    version: &str,
+    revision: &str,
+) -> Result<AppImageApp, String> {
     let file_name = source_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1168,21 +1188,40 @@ fn integrate_file(
     let extracted = extract(source_path, allow_runtime)?;
     let extension = safe_extension(source_path);
     let id = allocate_id(&file_name, &extension);
-    let update_source = read_upd_info_from_path(source_path)
-        .map(|raw| format_update_source(&embedded_info_to_source(&raw)))
-        .unwrap_or_default();
+    let update_source = update_source_for(source_path, fallback_source);
     install(
         source_path,
         &extracted,
         &InstallTarget {
             id: &id,
             update_source: &update_source,
-            version: "",
-            revision: "",
+            version,
+            revision,
             launch: &LaunchOptions::default(),
             keep_source,
             replacing: None,
         },
+    )
+}
+
+/// Integrates a file Caerus downloaded itself (an AppImageHub install),
+/// moving it into place. `version` and `revision` are the release tag and
+/// asset revision it came from, as after an update.
+pub fn integrate_download(
+    path: &Path,
+    fallback_source: &str,
+    version: &str,
+    revision: &str,
+    allow_runtime: bool,
+) -> Result<AppImageApp, String> {
+    let _lock = writer_lock()?;
+    integrate_as(
+        path,
+        false,
+        allow_runtime,
+        fallback_source,
+        version,
+        revision,
     )
 }
 
@@ -1824,6 +1863,54 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o111, 0o111);
+    }
+
+    #[test]
+    #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+    fn integrate_download_records_the_fallback_source_and_version() {
+        let env = TestEnv::new("integrate-download");
+        let path = env.source_dir().join("App-1.0.AppImage");
+        write_fixture_appimage(&path, DESKTOP_WITH_ICON);
+        let app = integrate_download(
+            &path,
+            "github:me/app@latest:App-*.AppImage",
+            "v1.0",
+            "7@x",
+            true,
+        )
+        .unwrap();
+        assert_eq!(app.update_source, "github:me/app@latest:App-*.AppImage");
+        assert_eq!(app.version, "v1.0");
+        assert_eq!(app.revision, "7@x");
+        assert_eq!(app.name, "Fixture App");
+        assert!(
+            !path.exists(),
+            "the download is moved into place, not copied"
+        );
+        assert!(app.appimage_path.is_file());
+    }
+
+    #[test]
+    fn integrate_download_prefers_embedded_update_info() {
+        let elf = crate::backend::appimage_elf::tests::build_test_elf64_le(&[(
+            ".upd_info",
+            b"gh-releases-zsync|a|b|latest|B-*.AppImage.zsync\0\0",
+        )]);
+        let path = std::env::temp_dir().join(format!(
+            "caerus-appimage-embedded-{}.AppImage",
+            std::process::id()
+        ));
+        std::fs::write(&path, elf).unwrap();
+        assert_eq!(
+            update_source_for(&path, "github:me/app@latest:App-*.AppImage"),
+            "github:a/b@latest:B-*.AppImage"
+        );
+        std::fs::write(&path, b"no ELF here").unwrap();
+        assert_eq!(
+            update_source_for(&path, "github:me/app@latest:App-*.AppImage"),
+            "github:me/app@latest:App-*.AppImage"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

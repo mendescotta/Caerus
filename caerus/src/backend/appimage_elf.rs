@@ -186,14 +186,14 @@ fn read_upd_info_from(source: &mut impl Source) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Hand-assembles a minimal valid ELF64 little-endian file: header,
     /// each named section's data, a `.shstrtab` section, and the section
     /// header table. Exists only so these tests are self-contained, with
     /// no fixture files committed to the repo.
-    fn build_test_elf64_le(sections: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(crate) fn build_test_elf64_le(sections: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = vec![0u8; 64]; // ELF64 header, filled in below
 
         // Section data, in order, immediately after the header.
