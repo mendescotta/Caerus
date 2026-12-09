@@ -269,6 +269,21 @@ pub(crate) fn arm_write_gate() -> (std::sync::mpsc::Receiver<()>, std::sync::mps
     (reached_rx, release_tx)
 }
 
+/// Tests only: `flush` sends on this once, right after its barrier is queued
+/// and just before it starts waiting.
+#[cfg(test)]
+static TEST_FLUSH_SIGNAL: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
+/// Arms a one-shot signal for the next `flush`; the receiver fires when that
+/// flush has queued its barrier and is about to wait for it.
+#[cfg(test)]
+pub(crate) fn arm_flush_signal() -> std::sync::mpsc::Receiver<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    *TEST_FLUSH_SIGNAL.lock().unwrap() = Some(tx);
+    rx
+}
+
 fn write_job((path, contents, done): Job) {
     #[cfg(test)]
     {
@@ -341,6 +356,10 @@ pub fn save_queued(table: &str, layout: &Layout) {
 pub fn flush() {
     let (tx, rx) = std::sync::mpsc::channel();
     if let Some(Ok(())) = writer().map(|w| w.send(Msg::Barrier(tx))) {
+        #[cfg(test)]
+        if let Some(signal) = TEST_FLUSH_SIGNAL.lock().unwrap().take() {
+            let _ = signal.send(());
+        }
         let _ = rx.recv();
     }
 }
@@ -570,12 +589,24 @@ mod tests {
             .expect("the writer reaches the gate");
         // The worker is held at the gate: nothing has landed yet.
         assert_eq!(load("f"), Layout::default());
+        let waiting = arm_flush_signal();
+        let returned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = returned.clone();
         let releaser = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            // Dropping `release` on a timeout also lets the writer go.
+            let started = waiting
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok();
+            let still_waiting = !seen.load(std::sync::atomic::Ordering::SeqCst);
             let _ = release.send(());
+            started && still_waiting
         });
         flush();
-        releaser.join().unwrap();
+        returned.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            releaser.join().unwrap(),
+            "flush must still be waiting while the writer is held"
+        );
         assert_eq!(load("f"), layout);
         set_test_dir(None);
         std::fs::remove_dir_all(&dir).unwrap();

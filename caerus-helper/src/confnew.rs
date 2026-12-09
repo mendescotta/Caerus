@@ -32,11 +32,15 @@
 //!
 //! Two races are closed after the last check: right before the publish the
 //! base is hard-linked to a private name (this bumps its ctime, so ctime is
-//! left out of that compare), and after the rename the pinned inode is compared
+//! left out of that compare; if the link cannot be made nothing is installed
+//! and the base and pending file are left as they were), and after the rename the pinned inode is compared
 //! with the reviewed one; if it was edited meanwhile it is kept as
 //! `<base>.caerus-displaced` and reported. The pending file is likewise
 //! renamed to a private name and verified before it is deleted; a mismatch
-//! is never deleted.
+//! is never deleted. An atomic replacement of the base made between the pin
+//! and the rename cannot be detected without `renameat2(RENAME_EXCHANGE)`,
+//! which std does not expose (and the helper may not use libc or `unsafe`), so
+//! concurrent root writers during the operation are out of scope.
 //!
 //! The reviewed identities are re-checked after the copy, right before the
 //! publish and right before the pending file is deleted, and the previous
@@ -61,6 +65,9 @@ pub struct Environment {
     /// Tests only: make the publishing rename fail.
     #[cfg(test)]
     fail_publish: bool,
+    /// Tests only: make the hard link that pins the base fail.
+    #[cfg(test)]
+    fail_pin: bool,
     /// Tests only: runs at the named step, to change files "concurrently".
     #[cfg(test)]
     hook: Option<Box<dyn Fn(Stage)>>,
@@ -91,6 +98,8 @@ impl Environment {
             file_uid: 0,
             #[cfg(test)]
             fail_publish: false,
+            #[cfg(test)]
+            fail_pin: false,
             #[cfg(test)]
             hook: None,
         }
@@ -427,6 +436,16 @@ fn keep_displaced(private: &Path, base: &Path) -> io::Result<PathBuf> {
     Err(last)
 }
 
+fn pin_base(env: &Environment, base: &Path, link: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if env.fail_pin {
+        return Err(io::Error::other("injected pin failure"));
+    }
+    #[cfg(not(test))]
+    let _ = env;
+    fs::hard_link(base, link)
+}
+
 fn publish(env: &Environment, from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(test)]
     if env.fail_publish {
@@ -492,15 +511,24 @@ pub fn accept(
     env.at(Stage::AfterFinalCheck);
     // Pin the inode about to be displaced under a private name (a hard link
     // bumps its ctime, which is why that is left out of the later compare).
-    let mut notes = Vec::new();
+    // Without the pin an edit made during the install could not be detected,
+    // so a failure here refuses to install; `guard` removes the staged file
+    // and the backup's guard drops the temporary copy on the way out.
+    // An atomic replacement of the base made after the pin and before the
+    // rename cannot be detected without renameat2(RENAME_EXCHANGE), which std
+    // does not expose, and the helper may not use libc or unsafe. Concurrent
+    // root writers during the operation are therefore out of scope.
     let mut pinned = None;
     if backup.is_some() {
         let link = sibling(&target.base, "old");
-        match fs::hard_link(&target.base, &link) {
+        match pin_base(env, &target.base, &link) {
             Ok(()) => pinned = Some(Temp(Some(link))),
-            Err(e) => notes.push(format!(
-                "could not pin the previous file ({e}); an edit made during the install could not be detected"
-            )),
+            Err(e) => {
+                return Err(format!(
+                    "cannot pin {} before replacing it: {e}; nothing was changed",
+                    target.base.display()
+                ));
+            }
         }
     }
     publish(env, &staging, &target.base)
@@ -566,7 +594,7 @@ pub fn accept(
             problems.join("; ")
         ));
     }
-    let mut line = match old {
+    let line = match old {
         Some(old) => format!(
             "installed {} as {}; previous file kept as {}",
             target.pending.display(),
@@ -579,10 +607,6 @@ pub fn accept(
             target.base.display()
         ),
     };
-    for note in notes {
-        line.push_str("; note: ");
-        line.push_str(&note);
-    }
     Ok(line)
 }
 
@@ -633,6 +657,7 @@ mod tests {
                 dir_uid: uid,
                 file_uid: uid,
                 fail_publish: false,
+                fail_pin: false,
                 hook: None,
             }
         }
@@ -772,6 +797,36 @@ mod tests {
             // No staging or temporary backup file is left behind.
             assert_eq!(fx.leftovers("etc"), Vec::<String>::new());
         }
+    }
+
+    #[test]
+    fn a_failed_pin_refuses_to_install_and_changes_nothing() {
+        let fx = Fixture::new("pinfail");
+        fx.write("etc/a.conf", "mine\n", 0o600);
+        fx.write("etc/a.conf.new-1_1", "theirs\n", 0o644);
+        fx.write("etc/a.conf.caerus-old", "older\n", 0o600);
+        let ids = [
+            fx.id("etc/a.conf"),
+            fx.id("etc/a.conf.new-1_1"),
+            fx.id("etc/a.conf.caerus-old"),
+        ];
+        let mut env = fx.env();
+        env.fail_pin = true;
+        let err = fx
+            .accept(&env, "/etc/a.conf.new-1_1", Some("etc/a.conf"))
+            .unwrap_err();
+        assert!(
+            err.contains("cannot pin") && err.contains("nothing was changed"),
+            "{err}"
+        );
+        assert_eq!(fx.read("etc/a.conf"), "mine\n");
+        assert_eq!(fx.read("etc/a.conf.new-1_1"), "theirs\n");
+        assert_eq!(fx.read("etc/a.conf.caerus-old"), "older\n");
+        // No link was made, so even the ctime-sensitive identity is unchanged.
+        assert_eq!(fx.id("etc/a.conf"), ids[0]);
+        assert_eq!(fx.id("etc/a.conf.new-1_1"), ids[1]);
+        assert_eq!(fx.id("etc/a.conf.caerus-old"), ids[2]);
+        assert_eq!(fx.leftovers("etc"), Vec::<String>::new());
     }
 
     #[test]
