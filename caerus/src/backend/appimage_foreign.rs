@@ -40,16 +40,16 @@ pub struct ForeignAppImage {
     /// application in `mimeapps.list`; the default has to be chosen again
     /// after taking it over.
     pub is_default_app: bool,
+    /// It already sits in `~/Applications`, so taking it over leaves it
+    /// there. Worked out by the scan, so `plan` touches no files.
+    pub in_destination: bool,
 }
 
 impl ForeignAppImage {
     /// What taking it over changes, one line per file, for the confirmation.
     pub fn plan(&self) -> Vec<String> {
         let home_apps = home_applications_dir();
-        let already_there = self.path.parent().is_some_and(|dir| {
-            dir == home_apps || home_apps.canonicalize().ok().as_deref() == Some(dir)
-        });
-        let mut lines = vec![if already_there {
+        let mut lines = vec![if self.in_destination {
             format!(
                 "Give {} a Caerus launcher (it may be renamed)",
                 self.path.display()
@@ -92,6 +92,8 @@ impl ForeignAppImage {
 
 /// Where to look.
 pub struct Places {
+    /// Where taking an AppImage over puts it (`~/Applications`).
+    pub destination: PathBuf,
     /// The launchers' directory (`$XDG_DATA_HOME/applications`).
     pub applications: PathBuf,
     /// Folders whose AppImages (and links to AppImages) are listed, not
@@ -121,6 +123,7 @@ impl Places {
             .collect();
         mimeapps.push(data_home().join("applications/mimeapps.list"));
         Self {
+            destination: home_applications_dir(),
             applications,
             folders,
             mimeapps,
@@ -141,6 +144,11 @@ pub fn scan_user() -> Vec<ForeignAppImage> {
 /// of the AppImages Caerus manages), by name.
 pub fn scan(places: &Places, managed: &[PathBuf]) -> Vec<ForeignAppImage> {
     let mut found: BTreeMap<PathBuf, ForeignAppImage> = BTreeMap::new();
+    let destination = places.destination.canonicalize().ok();
+    let in_destination = |real: &Path| {
+        real.parent()
+            .is_some_and(|dir| dir == places.destination || destination.as_deref() == Some(dir))
+    };
     // The AppImage `path` leads to, added to `found`, unless Caerus manages
     // it or it is not an AppImage.
     let entry = |found: &mut BTreeMap<PathBuf, ForeignAppImage>, path: &Path| {
@@ -152,6 +160,7 @@ pub fn scan(places: &Places, managed: &[PathBuf]) -> Vec<ForeignAppImage> {
             found
                 .entry(real.clone())
                 .or_insert_with(|| ForeignAppImage {
+                    in_destination: in_destination(&real),
                     path: real,
                     ..ForeignAppImage::default()
                 })
@@ -675,6 +684,7 @@ mod tests {
         .unwrap();
 
         let places = Places {
+            destination: home_apps.clone(),
             applications,
             folders: vec![
                 home_apps.clone(),
@@ -711,6 +721,7 @@ mod tests {
         assert!(!tiled.is_default_app);
         let loose = &found[1];
         assert!(loose.launchers.is_empty() && loose.links.is_empty());
+        assert!(lady.in_destination && !loose.in_destination && !tiled.in_destination);
         assert_eq!(loose.plan().len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
