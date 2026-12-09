@@ -234,6 +234,26 @@ pub fn fetch_release(owner: &str, repo: &str, tag: &str) -> Result<Vec<ReleaseAs
     Ok(assets)
 }
 
+/// The release assets an update may pick on `arch`. A pattern that names no
+/// architecture (`App-*.AppImage`, generated from an unmarked asset) would
+/// otherwise accept a later release's only asset even when that is built for
+/// another machine (`App-2.0-aarch64.AppImage`), so assets naming a different
+/// architecture are dropped. A pattern that names one is left as written.
+fn compatible_assets(
+    assets: Vec<(String, String)>,
+    asset_glob: &str,
+    arch: &str,
+) -> Vec<(String, String)> {
+    use crate::backend::appimage_hub::{names_an_arch, names_other_arch};
+    if names_an_arch(asset_glob) {
+        return assets;
+    }
+    assets
+        .into_iter()
+        .filter(|(name, _)| !names_other_arch(name, arch))
+        .collect()
+}
+
 fn check_github(
     owner: &str,
     repo: &str,
@@ -246,7 +266,11 @@ fn check_github(
         Ok(found) => found,
         Err(e) => return UpdateCheck::CheckFailed(e),
     };
-    let assets: Vec<(String, String)> = raw_assets.iter().filter_map(asset_name_url).collect();
+    let assets = compatible_assets(
+        raw_assets.iter().filter_map(asset_name_url).collect(),
+        asset_glob,
+        std::env::consts::ARCH,
+    );
     let (asset_name, download_url) = match find_matching_asset(&assets, asset_glob) {
         Ok(found) => found,
         Err(e) => return UpdateCheck::CheckFailed(e),
@@ -645,6 +669,52 @@ printf '{"tag_name":"continuous","assets":[{"id":7,"updated_at":"2026-01-01T00:0
             check_update(&rolling_app("")),
             UpdateCheck::VersionUnknown(_)
         ));
+    }
+
+    #[test]
+    fn an_unmarked_pattern_skips_assets_built_for_another_arch() {
+        let assets = |names: &[&str]| -> Vec<(String, String)> {
+            names
+                .iter()
+                .map(|n| (n.to_string(), format!("https://e/{n}")))
+                .collect()
+        };
+        let names = |found: Vec<(String, String)>| -> Vec<String> {
+            found.into_iter().map(|(n, _)| n).collect()
+        };
+        // Only another arch's build: nothing to update to.
+        let other = compatible_assets(
+            assets(&["App-2.0-aarch64.AppImage"]),
+            "App-*.AppImage",
+            "x86_64",
+        );
+        assert!(find_matching_asset(&other, "App-*.AppImage").is_err());
+        // This arch's build and an unmarked one stay candidates.
+        assert_eq!(
+            names(compatible_assets(
+                assets(&["App-2.0-aarch64.AppImage", "App-2.0-x86_64.AppImage"]),
+                "App-*.AppImage",
+                "x86_64",
+            )),
+            ["App-2.0-x86_64.AppImage"]
+        );
+        assert_eq!(
+            names(compatible_assets(
+                assets(&["App-2.0.AppImage"]),
+                "App-*.AppImage",
+                "x86_64",
+            )),
+            ["App-2.0.AppImage"]
+        );
+        // A pattern naming an architecture is followed as written.
+        assert_eq!(
+            names(compatible_assets(
+                assets(&["App-2.0-aarch64.AppImage"]),
+                "App-*-aarch64.AppImage",
+                "x86_64",
+            )),
+            ["App-2.0-aarch64.AppImage"]
+        );
     }
 
     fn release(tag: &str, download_url: &str) -> Release {

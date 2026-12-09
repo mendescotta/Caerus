@@ -452,22 +452,36 @@ fn is_word_at(text: &str, start: usize, end: usize) -> bool {
     !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
 }
 
+/// The architectures (`std::env::consts::ARCH` names) `name` mentions.
+fn named_arches(name: &str) -> Vec<&'static str> {
+    let name = name.to_ascii_lowercase();
+    ARCH_WORDS
+        .iter()
+        .filter(|(_, words)| words.iter().any(|word| contains_word(&name, word)))
+        .map(|(arch, _)| *arch)
+        .collect()
+}
+
+/// Whether `name` names an architecture, but not `arch`: a file built for
+/// another machine.
+pub fn names_other_arch(name: &str, arch: &str) -> bool {
+    let named = named_arches(name);
+    !named.is_empty() && !named.contains(&arch)
+}
+
+/// Whether `name` names any architecture.
+pub fn names_an_arch(name: &str) -> bool {
+    !named_arches(name).is_empty()
+}
+
 /// The release's AppImages that can run on `arch`: those naming it, and
 /// those naming no architecture at all.
 pub fn candidate_assets<'a>(assets: &'a [ReleaseAsset], arch: &str) -> Vec<&'a ReleaseAsset> {
     assets
         .iter()
         .filter(|asset| {
-            let name = asset.name.to_ascii_lowercase();
-            if !name.ends_with(".appimage") {
-                return false;
-            }
-            let named: Vec<&str> = ARCH_WORDS
-                .iter()
-                .filter(|(_, words)| words.iter().any(|word| contains_word(&name, word)))
-                .map(|(arch, _)| *arch)
-                .collect();
-            named.is_empty() || named.contains(&arch)
+            asset.name.to_ascii_lowercase().ends_with(".appimage")
+                && !names_other_arch(&asset.name, arch)
         })
         .collect()
 }
