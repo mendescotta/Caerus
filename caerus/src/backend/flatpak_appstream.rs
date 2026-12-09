@@ -197,16 +197,16 @@ struct Component {
 /// Keeps the newest release seen: catalogs usually list releases newest
 /// first, but not every metainfo file does.
 fn note_release(c: &mut Component, tag: &BytesStart) {
-    let time = attr(tag, b"timestamp")
+    let time = attr(tag, "timestamp")
         .and_then(|t| t.parse().ok())
         .unwrap_or(0);
     if c.meta.release_version.is_empty() || time > c.meta.release_time {
-        c.meta.release_version = attr(tag, b"version").unwrap_or_default();
+        c.meta.release_version = attr(tag, "version").unwrap_or_default();
         c.meta.release_time = time;
     }
 }
 
-fn attr(tag: &BytesStart, name: &[u8]) -> Option<String> {
+fn attr(tag: &BytesStart, name: &str) -> Option<String> {
     tag.attributes()
         .flatten()
         .find(|a| a.key.as_ref() == name)
@@ -222,11 +222,14 @@ pub fn parse(xml: &[u8], dir: &Path) -> Catalogue {
 
 /// Like [`parse`], also reporting the XML error that cut the parse short.
 pub fn parse_checked(xml: &[u8], dir: &Path) -> (Catalogue, Option<String>) {
-    let mut reader = Reader::from_reader(xml);
+    // quick-xml rejects the whole input over one invalid UTF-8 byte; a
+    // stray byte in one component must not cost every other one.
+    let xml = String::from_utf8_lossy(xml);
+    let mut reader = Reader::from_str(&xml);
     reader.config_mut().trim_text(false);
     let mut catalogue = Catalogue::new();
     let mut buf = Vec::new();
-    let mut stack: Vec<Vec<u8>> = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
     let mut current: Option<Component> = None;
     let mut text_kind = Text::None;
     // The stack depth of the element `text_kind` is collecting for.
@@ -246,8 +249,8 @@ pub fn parse_checked(xml: &[u8], dir: &Path) -> (Catalogue, Option<String>) {
         };
         match event {
             Event::Start(tag) => {
-                let name = tag.name().as_ref().to_vec();
-                if translated_depth.is_none() && attr(&tag, b"xml:lang").is_some() {
+                let name = tag.name().as_ref().to_owned();
+                if translated_depth.is_none() && attr(&tag, "xml:lang").is_some() {
                     translated_depth = Some(stack.len());
                 }
                 let ancestor = |n: usize| {
@@ -255,40 +258,39 @@ pub fn parse_checked(xml: &[u8], dir: &Path) -> (Catalogue, Option<String>) {
                         .len()
                         .checked_sub(n)
                         .and_then(|i| stack.get(i))
-                        .map(Vec::as_slice)
+                        .map(String::as_str)
                 };
                 let (parent, grandparent, great) = (ancestor(1), ancestor(2), ancestor(3));
-                if name == b"component" {
+                if name == "component" {
                     current = Some(Component::default());
                 } else if let (Some(c), None) = (current.as_mut(), translated_depth) {
-                    let top = parent == Some(b"component");
+                    let top = parent == Some("component");
                     // The app's own description, not a release's notes.
-                    let in_description = grandparent == Some(b"component");
-                    let kind = match (parent, name.as_slice()) {
-                        (Some(b"component"), b"id") => Text::Id,
-                        (Some(b"component"), b"name") => Text::Name,
-                        (Some(b"component"), b"summary") => Text::Summary,
-                        (Some(b"component"), b"project_license") => Text::License,
-                        (Some(b"component"), b"developer_name") => Text::Developer,
-                        (Some(b"developer"), b"name") if in_description => Text::Developer,
-                        (Some(b"categories"), b"category") if in_description => Text::Category,
-                        (Some(b"description"), b"p") if in_description => Text::Paragraph,
-                        (Some(b"ul" | b"ol"), b"li")
-                            if grandparent == Some(b"description")
-                                && great == Some(b"component") =>
+                    let in_description = grandparent == Some("component");
+                    let kind = match (parent, name.as_str()) {
+                        (Some("component"), "id") => Text::Id,
+                        (Some("component"), "name") => Text::Name,
+                        (Some("component"), "summary") => Text::Summary,
+                        (Some("component"), "project_license") => Text::License,
+                        (Some("component"), "developer_name") => Text::Developer,
+                        (Some("developer"), "name") if in_description => Text::Developer,
+                        (Some("categories"), "category") if in_description => Text::Category,
+                        (Some("description"), "p") if in_description => Text::Paragraph,
+                        (Some("ul" | "ol"), "li")
+                            if grandparent == Some("description") && great == Some("component") =>
                         {
                             Text::ListItem
                         }
-                        (_, b"url") if top => attr(&tag, b"type")
+                        (_, "url") if top => attr(&tag, "type")
                             .as_deref()
                             .and_then(LinkKind::from_type)
                             .map_or(Text::None, Text::Url),
-                        (_, b"icon")
+                        (_, "icon")
                             if top
-                                && attr(&tag, b"type").as_deref() == Some("cached")
-                                && attr(&tag, b"scale").is_none() =>
+                                && attr(&tag, "type").as_deref() == Some("cached")
+                                && attr(&tag, "scale").is_none() =>
                         {
-                            c.pending_icon_size = attr(&tag, b"height")
+                            c.pending_icon_size = attr(&tag, "height")
                                 .and_then(|h| h.parse().ok())
                                 .unwrap_or(0);
                             Text::Icon
@@ -302,7 +304,7 @@ pub fn parse_checked(xml: &[u8], dir: &Path) -> (Catalogue, Option<String>) {
                         text_depth = stack.len();
                         text.clear();
                     }
-                    if name == b"release" {
+                    if name == "release" {
                         note_release(c, &tag);
                     }
                 }
@@ -310,26 +312,20 @@ pub fn parse_checked(xml: &[u8], dir: &Path) -> (Catalogue, Option<String>) {
             }
             Event::Empty(tag) => {
                 if let (Some(c), None) = (current.as_mut(), translated_depth) {
-                    if tag.name().as_ref() == b"release" {
+                    if tag.name().as_ref() == "release" {
                         note_release(c, &tag);
                     }
                 }
             }
             Event::Text(t) if text_kind != Text::None && translated_depth.is_none() => {
-                // An entity XML doesn't define (`&nbsp;`) keeps the raw
-                // text rather than losing the whole chunk.
-                match t.decode() {
-                    Ok(t) => text.push_str(&t),
-                    Err(_) => text.push_str(&String::from_utf8_lossy(&t)),
-                }
+                text.push_str(&t);
             }
-            // quick-xml 0.41 reports `&amp;` and `&#38;` as their own events.
+            // quick-xml reports `&amp;` and `&#38;` as their own events.
             Event::GeneralRef(r) if text_kind != Text::None && translated_depth.is_none() => {
                 if let Ok(Some(c)) = r.resolve_char_ref() {
                     text.push(c);
                 } else {
-                    let name = r.decode().unwrap_or_default();
-                    match name.as_ref() {
+                    match r.as_ref() {
                         "amp" => text.push('&'),
                         "lt" => text.push('<'),
                         "gt" => text.push('>'),
@@ -345,7 +341,7 @@ pub fn parse_checked(xml: &[u8], dir: &Path) -> (Catalogue, Option<String>) {
                 }
             }
             Event::CData(t) if text_kind != Text::None && translated_depth.is_none() => {
-                text.push_str(&String::from_utf8_lossy(&t));
+                text.push_str(&t);
             }
             Event::End(tag) => {
                 stack.pop();
@@ -354,7 +350,7 @@ pub fn parse_checked(xml: &[u8], dir: &Path) -> (Catalogue, Option<String>) {
                     continue;
                 }
                 let name = tag.name();
-                if name.as_ref() == b"component" {
+                if name.as_ref() == "component" {
                     if let Some(c) = current.take() {
                         finish(c, dir, &mut catalogue);
                     }
@@ -671,6 +667,19 @@ mod tests {
             Path::new("/nonexistent"),
         );
         assert!(error.is_some());
+    }
+
+    #[test]
+    fn an_invalid_utf8_byte_costs_only_its_own_text() {
+        let mut xml = b"<components><component><id>a</id><name>X".to_vec();
+        xml.push(0xff);
+        xml.extend_from_slice(
+            b"Y</name></component><component><id>b</id></component></components>",
+        );
+        let (catalogue, error) = parse_checked(&xml, Path::new("/nonexistent"));
+        assert_eq!(error, None);
+        assert_eq!(catalogue["a"].name, "X\u{fffd}Y");
+        assert!(catalogue.contains_key("b"));
     }
 
     /// Reads this machine's real Flathub AppStream data, if it has any.
