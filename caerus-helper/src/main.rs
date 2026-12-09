@@ -1,11 +1,21 @@
 #![forbid(unsafe_code)]
 mod apk_guard;
+#[path = "../../shared/apk_key.rs"]
+mod apk_key;
+mod apk_repo;
+#[allow(dead_code)] // the index matching is for the GUI
+#[path = "../../shared/apk_repo.rs"]
+mod apk_repo_line;
+mod confnew;
+#[path = "../../shared/confnew.rs"]
+mod confnew_names;
 #[path = "../../shared/flatpak_args.rs"]
 mod flatpak_args;
 #[path = "../../shared/proc_ids.rs"]
 mod proc_ids;
 #[path = "../../shared/progress.rs"]
 mod progress;
+mod restarts;
 mod reviewed;
 
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -241,7 +251,7 @@ fn handle_flatpak(verb: &str, rest: &str) -> bool {
 
 fn run_pkg_command(verb: &str, pkgs: &[String], err_msg: &str) {
     if uses_apk() && pkgs.iter().any(|name| !valid_apk_package_name(name)) {
-        respond_ok_or(false, "invalid APK package name");
+        refuse("invalid APK package name");
         return;
     }
     let base = if uses_apk() {
@@ -251,11 +261,11 @@ fn run_pkg_command(verb: &str, pkgs: &[String], err_msg: &str) {
     };
     let Some(base) = base else {
         if uses_apk() {
-            respond_ok_or(false, "operation is not supported by the APK backend");
+            refuse("operation is not supported by the APK backend");
             return;
         }
         eprintln!("caerus-helper: unknown verb: {verb}");
-        respond_ok_or(false, err_msg);
+        refuse(err_msg);
         return;
     };
     let mut argv: Vec<&str> = base.to_vec();
@@ -316,7 +326,48 @@ fn same_plan(expected: &str, actual_output: &str) -> bool {
     plan_entries(actual_output).is_some_and(|actual| expected == actual)
 }
 
+/// Library/kernel snapshot taken before the running install/remove command.
+static RESTART_SNAPSHOT: std::sync::Mutex<Option<restarts::Snapshot>> = std::sync::Mutex::new(None);
+
+fn take_restart_snapshot(verb: &str) {
+    let snapshot = restarts::is_tracked_verb(verb).then(|| {
+        restarts::take_snapshot(&restarts::Environment::system(), restarts::Limits::DEFAULT)
+    });
+    *RESTART_SNAPSHOT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+}
+
+/// Report-only: names what needs a restart. Never restarts anything.
+///
+/// `ran` is true once the command's tool has run, whatever its exit code: a
+/// failed or interrupted transaction may already have replaced libraries.
+/// False only discards a snapshot nothing reported.
+fn report_restarts_if_pending(ran: bool) {
+    let snapshot = RESTART_SNAPSHOT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let (true, Some(snapshot)) = (ran, snapshot) {
+        let report = restarts::compare(
+            &restarts::Environment::system(),
+            snapshot,
+            restarts::Limits::DEFAULT,
+        );
+        for restart in report.events() {
+            reply(&progress::Event::Restart(restart).encode());
+        }
+    }
+}
+
+/// Refuses a command before its tool runs: nothing to compare restarts for.
+fn refuse(err_msg: &str) {
+    report_restarts_if_pending(false);
+    respond_ok_or(false, err_msg);
+}
+
 fn respond_ok_or(success: bool, err_msg: &str) {
+    report_restarts_if_pending(true);
     reply(&progress::Event::Finished(success).encode());
     if success {
         println!("OK");
@@ -405,6 +456,11 @@ fn stage(dest: &std::path::Path, contents: &str, create_new: bool) -> Result<Sta
         file.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o7777))
             .map_err(fail)?;
         std::os::unix::fs::fchown(&file, Some(meta.uid()), Some(meta.gid())).map_err(fail)?;
+    } else {
+        // A restrictive umask must not leave a new list unreadable (0600) for
+        // the GUI and unprivileged tools: set the mode explicitly.
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))
+            .map_err(fail)?;
     }
     file.write_all(contents.as_bytes()).map_err(fail)?;
     file.sync_all().map_err(fail)?;
@@ -761,6 +817,20 @@ fn reply(line: &str) {
     let _ = io::stdout().flush();
 }
 
+/// Like [`respond_result`], first relaying warnings (something was published
+/// but could not be fully flushed) as log lines.
+fn respond_with_warnings(result: Result<Vec<String>, String>) {
+    match result {
+        Ok(warnings) => {
+            for warning in warnings {
+                reply(&format!("LOG warning: {warning}"));
+            }
+            respond_result(Ok(()));
+        }
+        Err(e) => respond_result(Err(e)),
+    }
+}
+
 fn respond_result(result: Result<(), String>) {
     match result {
         Ok(()) => respond_ok_or(true, ""),
@@ -779,6 +849,8 @@ fn handle_upgrade() {
     }
     let code = run_command(&["xbps-install", "-y", "-u"]);
     if code == Some(EBUSY) {
+        // xbps and its libraries were already replaced.
+        report_restarts_if_pending(true);
         reply("ERROR xbps updated itself; run Full System Upgrade again to preview the remaining updates");
         return;
     }
@@ -799,6 +871,27 @@ fn handle_vkpurge(rest: &str) {
     }
 }
 
+fn handle_confnew(verb: &str, rest: &str) {
+    let flavor = if uses_apk() {
+        confnew_names::Flavor::Apk
+    } else {
+        confnew_names::Flavor::Xbps
+    };
+    let env = confnew::Environment::system();
+    let result = if verb == "CONFNEW_ACCEPT" {
+        confnew_names::parse_accept_args(rest)
+            .map_err(str::to_string)
+            .and_then(|(path, pending, base)| {
+                confnew::accept(&env, path, flavor, &pending, base.as_ref())
+            })
+    } else {
+        confnew_names::parse_discard_args(rest)
+            .map_err(str::to_string)
+            .and_then(|(path, pending)| confnew::discard(&env, path, flavor, &pending))
+    };
+    respond_result(result.map(|message| println!("LOG {message}")));
+}
+
 fn handle_alternative(rest: &str) {
     let parts: Vec<&str> = rest.split_whitespace().collect();
     if parts.len() != 2 {
@@ -812,13 +905,29 @@ fn handle_alternative(rest: &str) {
 }
 
 fn handle_repo(verb: &str, url: &str) -> bool {
-    if uses_apk() {
-        reply("ERROR repository editing is not supported by the APK backend");
-        return true;
-    }
     let url = url.trim();
     if url.is_empty() {
         reply("ERROR no url specified");
+        return true;
+    }
+    if uses_apk() {
+        match verb {
+            "ADDREPO" | "REMOVEREPO" => match apk_repo_line::parse_line(url) {
+                Some((format, url)) if verb == "ADDREPO" => {
+                    respond_with_warnings(apk_repo::add_repo(format, &url));
+                }
+                Some((format, url)) => {
+                    respond_with_warnings(apk_repo::remove_repo(format, &url));
+                }
+                None => reply("ERROR expected a repository URL, optionally prefixed with v3"),
+            },
+            "ENABLEREPO" | "DISABLEREPO" => {
+                reply(
+                    "ERROR enabling or disabling repositories is not supported by the APK backend",
+                );
+            }
+            _ => return false,
+        }
         return true;
     }
     match verb {
@@ -882,7 +991,12 @@ fn handle_line(line: &str) {
     }
     match verb {
         "VKPURGE" => handle_vkpurge(rest),
+        "CONFNEW_ACCEPT" | "CONFNEW_DISCARD" => handle_confnew(verb, rest),
         "ALTERNATIVE" => handle_alternative(rest),
+        "APK_ADDREPO" if uses_apk() => respond_with_warnings(apk_repo::add_repo_command(rest)),
+        "APK_ADDREPO" => reply("ERROR APK_ADDREPO is only supported by the APK backend"),
+        "APK_ADDKEY" if uses_apk() => respond_with_warnings(apk_repo::add_key_command(rest)),
+        "APK_ADDKEY" => reply("ERROR APK_ADDKEY is only supported by the APK backend"),
         "SYNC_TRUST" if uses_apk() => {
             reply("ERROR repository key pinning is not supported by the APK backend");
         }
@@ -890,6 +1004,18 @@ fn handle_line(line: &str) {
         _ if handle_flatpak(verb, rest) => {}
         _ if handle_repo(verb, rest) => {}
         _ => reply(&format!("ERROR unknown command: {line}")),
+    }
+}
+
+/// The command text of a received line. The line reader already removed the
+/// terminator; only the CONFNEW verbs keep any trailing whitespace, so a path
+/// ending in a tab or space is rejected (control-character and argument
+/// checks) instead of being silently rewritten.
+fn protocol_line(line: &str) -> &str {
+    if line.starts_with("CONFNEW_") {
+        line
+    } else {
+        line.trim_end()
     }
 }
 
@@ -906,7 +1032,7 @@ fn main() {
     let stdin = io::stdin();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
-        let line = line.trim_end();
+        let line = protocol_line(&line);
 
         if line == "QUIT" {
             reply("OK");
@@ -918,13 +1044,21 @@ fn main() {
         }
         let (line, expected) = split_expect(line);
         let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
+        // Key content is not a package name: report only the leading words
+        // (format, URL, file name).
+        let names = match verb {
+            "APK_ADDKEY" => split_pkgnames(rest).into_iter().take(1).collect(),
+            "APK_ADDREPO" => split_pkgnames(rest).into_iter().take(3).collect(),
+            _ => split_pkgnames(rest),
+        };
         let event = progress::Event::Command {
             verb: verb.into(),
-            names: split_pkgnames(rest),
+            names,
         }
         .encode();
         debug_assert!(progress::Event::parse(&event).is_some());
         reply(&event);
+        take_restart_snapshot(verb);
         if let Some(expected) = expected {
             respond_result(reviewed::run(
                 backend(),
@@ -932,9 +1066,12 @@ fn main() {
                 &split_pkgnames(rest),
                 expected,
             ));
+            report_restarts_if_pending(false);
             continue;
         }
         handle_line(line);
+        // A command that never reached respond_ok_or leaves nothing pending.
+        report_restarts_if_pending(false);
     }
 }
 
@@ -971,6 +1108,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn only_confnew_lines_keep_trailing_whitespace() {
+        assert_eq!(protocol_line("INSTALL foo \t"), "INSTALL foo");
+        assert_eq!(
+            protocol_line("CONFNEW_DISCARD /etc/a.new-1_1\t"),
+            "CONFNEW_DISCARD /etc/a.new-1_1\t"
+        );
+        assert!(has_control_char(protocol_line(
+            "CONFNEW_DISCARD /etc/a.new-1_1 1:2:3:4\t"
+        )));
+        assert!(confnew_names::parse_discard_args("/etc/a.new-1_1 1:2:3:4 ").is_err());
     }
 
     #[test]

@@ -81,8 +81,13 @@ pub fn close_button(outer: &gtk::Box, dlg: &gtk::Window, margin_top: i32) -> gtk
     close_btn.set_halign(gtk::Align::End);
     close_btn.set_margin_top(margin_top);
     outer.append(&close_btn);
-    let dlg = dlg.clone();
-    close_btn.connect_clicked(move |_| dlg.destroy());
+    // Weak: a handler on a child that owns its window would keep it alive.
+    let dlg = dlg.downgrade();
+    close_btn.connect_clicked(move |_| {
+        if let Some(dlg) = dlg.upgrade() {
+            dlg.destroy();
+        }
+    });
     close_btn
 }
 
@@ -131,12 +136,19 @@ pub fn expect_item_child<T: IsA<gtk::Widget>>(item: &gtk::ListItem) -> Option<T>
     child
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: make `run_async` behave as if no thread could be started.
+    static TEST_REFUSE_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Runs `work` on a worker thread and hands its result to `on_done` back
 /// on the main thread. `on_done` always runs exactly once: if the thread
 /// can't be started, or panics (dropping its sender without a reply), it
 /// gets `Err` instead of being skipped. Callers typically disable a button
 /// until `on_done` runs, so a skipped completion would leave it disabled
-/// forever.
+/// forever. `on_done` is never called before `run_async` returns, so the
+/// caller may hold borrows while calling it.
 pub fn run_async<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     on_done: impl FnOnce(Result<T, String>) + 'static,
@@ -145,13 +157,22 @@ pub fn run_async<T: Send + 'static>(
     // `Builder::spawn`, not `thread::spawn`: this runs on GTK callbacks,
     // where a panic from OS thread-creation refusal would unwind across
     // the C call boundary.
-    if std::thread::Builder::new()
-        .spawn(move || {
-            let _ = tx.send(work());
-        })
-        .is_err()
+    #[cfg(test)]
+    let spawn_refused = TEST_REFUSE_SPAWN.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let spawn_refused = false;
+    if spawn_refused
+        || std::thread::Builder::new()
+            .spawn(move || {
+                let _ = tx.send(work());
+            })
+            .is_err()
     {
-        on_done(Err("could not start a worker thread".to_string()));
+        // From the main loop, never inline: the caller may still hold a
+        // `RefCell` borrow (or other state) that `on_done` takes again.
+        glib::idle_add_local_once(move || {
+            on_done(Err("could not start a worker thread".to_string()));
+        });
         return;
     }
     let mut on_done = Some(on_done);
@@ -187,4 +208,43 @@ pub fn label_cell(item: &gtk::ListItem) {
     label.set_xalign(0.0);
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     item.set_child(Some(&label));
+}
+
+#[cfg(test)]
+mod run_async_tests {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn a_refused_thread_reports_the_error_from_the_main_loop_not_inline() {
+        crate::ui::run_on_gtk_thread(|| {
+            let context = glib::MainContext::default();
+            TEST_REFUSE_SPAWN.with(|c| c.set(true));
+            let borrowed = Rc::new(RefCell::new(0));
+            let seen = Rc::new(RefCell::new(None));
+            {
+                // The caller holds a mutable borrow, as theme.rs does with its state.
+                let _held = borrowed.borrow_mut();
+                let (b, s) = (borrowed.clone(), seen.clone());
+                run_async(
+                    || 1,
+                    move |r| {
+                        *b.borrow_mut() += 1; // would panic if run inline
+                        *s.borrow_mut() = Some(r.is_err());
+                    },
+                );
+                assert!(seen.borrow().is_none(), "completion ran inline");
+            }
+            TEST_REFUSE_SPAWN.with(|c| c.set(false));
+            for _ in 0..100 {
+                if seen.borrow().is_some() {
+                    break;
+                }
+                context.iteration(false);
+            }
+            assert_eq!(*seen.borrow(), Some(true));
+            assert_eq!(*borrowed.borrow(), 1);
+        });
+    }
 }

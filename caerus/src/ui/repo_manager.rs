@@ -4,7 +4,19 @@ use gtk::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-fn confirm_add_repo(parent: Option<&gtk::Window>, url: &str, cb: impl Fn(bool) + 'static) {
+/// The signing key picked for the repository being added (APK builds).
+#[cfg(feature = "apk")]
+type PickedKey = Rc<RefCell<Option<crate::backend::apk_key::ApkKey>>>;
+
+/// `(file name, fingerprint)` of a key to show in the confirmation.
+type KeyShown<'a> = Option<(&'a str, &'a str)>;
+
+fn confirm_add_repo(
+    parent: Option<&gtk::Window>,
+    url: &str,
+    key: KeyShown<'_>,
+    cb: impl Fn(bool) + 'static,
+) {
     let cb: Rc<dyn Fn(bool)> = Rc::new(cb);
     let (dlg, outer) = modal_window("Add Repository?", parent, false, (420, -1), 10);
 
@@ -26,8 +38,29 @@ fn confirm_add_repo(parent: Option<&gtk::Window>, url: &str, cb: impl Fn(bool) +
     url_label.add_css_class("dim-label");
     outer.append(&url_label);
 
+    if let Some((filename, fingerprint)) = key {
+        let note = gtk::Label::new(Some(
+            "This signing key will also be trusted by APK for every package it \
+             verifies. Only continue if the fingerprint matches the one \
+             published by the repository's maintainer.",
+        ));
+        note.set_xalign(0.0);
+        note.set_wrap(true);
+        outer.append(&note);
+        let details = gtk::Label::new(Some(&format!("{filename}\nSHA-256: {fingerprint}")));
+        details.set_xalign(0.0);
+        details.set_wrap(true);
+        details.set_selectable(true);
+        details.add_css_class("dim-label");
+        outer.append(&details);
+    }
+
     let (btn_box, cancel_btn) = cancel_button_row(4);
-    let add_btn = gtk::Button::with_label("Add Repository");
+    let add_btn = gtk::Button::with_label(if key.is_some() {
+        "Trust Key and Add Repository"
+    } else {
+        "Add Repository"
+    });
     add_btn.add_css_class("suggested-action");
     btn_box.append(&add_btn);
     outer.append(&btn_box);
@@ -61,6 +94,7 @@ fn confirm_add_repo(parent: Option<&gtk::Window>, url: &str, cb: impl Fn(bool) +
     present_focused(&dlg, &cancel_btn);
 }
 
+#[cfg_attr(feature = "apk", allow(dead_code))] // XBPS-only key pinning
 fn fingerprint_from_log(line: &str) -> Option<String> {
     let (_, rest) = line.split_once("Fingerprint:")?;
     let fp = rest.trim().to_ascii_lowercase();
@@ -69,6 +103,7 @@ fn fingerprint_from_log(line: &str) -> Option<String> {
     valid.then_some(fp)
 }
 
+#[cfg_attr(feature = "apk", allow(dead_code))]
 fn trust_key_and_sync(inner: &Rc<Inner>, entry: &gtk::Entry, url: &str, fingerprint: &str) {
     let inner2 = inner.clone();
     let entry2 = entry.clone();
@@ -94,6 +129,7 @@ fn trust_key_and_sync(inner: &Rc<Inner>, entry: &gtk::Entry, url: &str, fingerpr
     });
 }
 
+#[cfg_attr(feature = "apk", allow(dead_code))]
 fn confirm_trust_key(
     parent: Option<&gtk::Window>,
     url: &str,
@@ -212,6 +248,20 @@ fn confirm_remove_repo(parent: Option<&gtk::Window>, url: &str, cb: impl Fn(bool
 }
 
 pub(crate) fn configured_repo_urls() -> std::collections::HashSet<String> {
+    // APK: the identifiers apk itself resolved stay in the set (package
+    // origins use them), together with the Caerus-owned base URLs.
+    #[cfg(feature = "apk")]
+    if let Some(resolved) = resolved_apk_repositories() {
+        use crate::backend::apk_repo_line::parse_line;
+        let mut urls: std::collections::HashSet<String> = resolved.into_iter().collect();
+        urls.extend(
+            apk_owned_repos()
+                .iter()
+                .filter_map(|l| parse_line(l))
+                .map(|(_, url)| url),
+        );
+        return urls;
+    }
     scan_configured_repos()
         .into_iter()
         .map(|(url, _, _)| url)
@@ -222,21 +272,19 @@ fn scan_configured_repos() -> Vec<(String, bool, bool)> {
     if is_apk_backend() {
         #[cfg(feature = "apk")]
         if let Some(repositories) = resolved_apk_repositories() {
-            return repositories
-                .into_iter()
-                .map(|url| (url, false, true))
-                .collect();
+            return merge_apk_repos(repositories, &apk_owned_repos(), &apk_system_repo_lines());
         }
         let mut repos = std::collections::BTreeMap::new();
-        for (path, vendor) in apk_repository_files() {
-            let Ok(contents) = std::fs::read_to_string(path) else {
+        for (path, _) in apk_repository_files() {
+            let Ok(contents) = std::fs::read_to_string(&path) else {
                 continue;
             };
+            let ours = path.as_path() == apk_owned_file();
             for line in contents.lines().map(str::trim) {
                 if line.is_empty() || line.starts_with('#') || line.contains('$') {
                     continue;
                 }
-                repos.entry(line.to_owned()).or_insert((!vendor, true));
+                repos.entry(line.to_owned()).or_insert((ours, true));
             }
         }
         return repos
@@ -245,6 +293,77 @@ fn scan_configured_repos() -> Vec<(String, bool, bool)> {
             .collect();
     }
     scan_configured_repos_in("/etc/xbps.d", "/usr/share/xbps.d")
+}
+
+fn apk_owned_file() -> &'static std::path::Path {
+    std::path::Path::new("/etc/apk/repositories.d/caerus.list")
+}
+
+/// Repository lines of the Caerus-owned list (the only ones Caerus edits).
+#[cfg_attr(not(feature = "apk"), allow(dead_code))]
+fn apk_owned_lines(contents: &str) -> Vec<String> {
+    contents
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg_attr(not(feature = "apk"), allow(dead_code))]
+fn apk_owned_repos() -> Vec<String> {
+    std::fs::read_to_string(apk_owned_file())
+        .map(|text| apk_owned_lines(&text))
+        .unwrap_or_default()
+}
+
+/// Resolved APK repositories (read-only, from the system) plus the
+/// Caerus-owned lines (removable). `apk query --fields repositories` prints
+/// each v2/v3 repository's BASE URL (database.c `url_printable`, v3.0.0), so
+/// a resolved entry is hidden only on an unambiguous match: exactly one owned
+/// entry has that base URL and no other configured file names it (the same
+/// base could also be a v2 source of the system next to our v3 one). Whole
+/// URLs are compared after trimming trailing slashes, never a prefix.
+#[cfg(feature = "apk")]
+fn merge_apk_repos(
+    resolved: impl IntoIterator<Item = String>,
+    owned: &[String],
+    system: &[String],
+) -> Vec<(String, bool, bool)> {
+    use crate::backend::apk_repo_line::{line, parse_line, same_base};
+    let owned: Vec<_> = owned.iter().filter_map(|l| parse_line(l)).collect();
+    let system: Vec<_> = system.iter().filter_map(|l| parse_line(l)).collect();
+    let mut rows: Vec<(String, bool, bool)> = resolved
+        .into_iter()
+        .filter(|base| {
+            let ours = owned.iter().filter(|(_, url)| same_base(base, url)).count();
+            let others = system
+                .iter()
+                .filter(|(_, url)| same_base(base, url))
+                .count();
+            !(ours == 1 && others == 0)
+        })
+        .map(|url| (url, false, true))
+        .collect();
+    rows.extend(
+        owned
+            .iter()
+            .map(|(format, url)| (line(*format, url), true, true)),
+    );
+    rows.sort();
+    rows.dedup_by(|a, b| a.0 == b.0);
+    rows
+}
+
+/// Repository lines of every configured file except the Caerus-owned one.
+#[cfg(feature = "apk")]
+fn apk_system_repo_lines() -> Vec<String> {
+    apk_repository_files()
+        .into_iter()
+        .filter(|(path, _)| path.as_path() != apk_owned_file())
+        .filter_map(|(path, _)| std::fs::read_to_string(path).ok())
+        .flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
+        .collect()
 }
 
 fn scan_configured_repos_in(etc_dir: &str, vendor_dir: &str) -> Vec<(String, bool, bool)> {
@@ -368,6 +487,8 @@ fn apk_repository_files() -> Vec<(std::path::PathBuf, bool)> {
                     .filter_map(Result::ok)
                     .map(|entry| entry.path())
                     .filter(|entry| entry.is_file())
+                    // apk reads only `*.list` there (not our lock file).
+                    .filter(|entry| entry.extension().is_some_and(|e| e == "list"))
                     .map(|entry| (entry, vendor)),
             );
         }
@@ -429,6 +550,9 @@ fn populate(inner: &Rc<Inner>, repos: Vec<(String, bool, bool)>) {
         }
 
         if is_apk_backend() {
+            if in_etc {
+                row_box.append(&remove_button(inner, &url));
+            }
             inner.repos_list.append(&repo_row(row_box));
             continue;
         }
@@ -473,33 +597,7 @@ fn populate(inner: &Rc<Inner>, repos: Vec<(String, bool, bool)>) {
         row_box.append(&switch);
 
         if in_etc {
-            let btn = gtk::Button::from_icon_name("user-trash-symbolic");
-            btn.set_tooltip_text(Some("Remove this repository"));
-            btn.add_css_class("flat");
-            let inner = inner.clone();
-            let url = url.clone();
-            btn.connect_clicked(move |_| {
-                let inner2 = inner.clone();
-                let url2 = url.clone();
-                confirm_remove_repo(Some(&inner.dlg), &url, move |confirmed| {
-                    if !confirmed {
-                        return;
-                    }
-                    let inner3 = inner2.clone();
-                    let commands = vec![format!("REMOVEREPO {}", url2), "SYNC".to_string()];
-                    crate::ui::apply_dialog::run_recorded(
-                        Some(&inner2.dlg),
-                        &inner2.session,
-                        &commands,
-                        "Removing Repository",
-                        move |_success| {
-                            refresh(&inner3);
-                            (inner3.on_changed)();
-                        },
-                    );
-                });
-            });
-            row_box.append(&btn);
+            row_box.append(&remove_button(inner, &url));
         }
 
         let row = gtk::ListBoxRow::new();
@@ -510,12 +608,269 @@ fn populate(inner: &Rc<Inner>, repos: Vec<(String, bool, bool)>) {
     }
 }
 
+fn remove_button(inner: &Rc<Inner>, url: &str) -> gtk::Button {
+    let btn = gtk::Button::from_icon_name("user-trash-symbolic");
+    btn.set_tooltip_text(Some("Remove this repository"));
+    btn.add_css_class("flat");
+    let inner = inner.clone();
+    let url = url.to_owned();
+    btn.connect_clicked(move |_| {
+        let inner2 = inner.clone();
+        let url2 = url.clone();
+        confirm_remove_repo(Some(&inner.dlg), &url, move |confirmed| {
+            if !confirmed {
+                return;
+            }
+            let inner3 = inner2.clone();
+            let commands = vec![format!("REMOVEREPO {}", url2), "SYNC".to_string()];
+            crate::ui::apply_dialog::run_recorded(
+                Some(&inner2.dlg),
+                &inner2.session,
+                &commands,
+                "Removing Repository",
+                move |_success| {
+                    refresh(&inner3);
+                    (inner3.on_changed)();
+                },
+            );
+        });
+    });
+    btn
+}
+
 fn repo_row(row_box: gtk::Box) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     row.set_selectable(false);
     row.set_activatable(false);
     row.set_child(Some(&row_box));
     row
+}
+
+/// The APK-only parts of the add form: index format and optional signing key.
+#[cfg(feature = "apk")]
+#[derive(Clone)]
+struct ApkAddForm {
+    format: gtk::DropDown,
+    picked: PickedKey,
+    status: gtk::Label,
+    clear: gtk::Button,
+    row: gtk::Box,
+    /// Bumped by every pick and every reset, so a read that finishes after
+    /// either is discarded.
+    read_seq: Rc<std::cell::Cell<u32>>,
+    /// True while a picked key is still being read; Add waits for it so the
+    /// repository is never added without the key the user just chose.
+    reading: Rc<std::cell::Cell<bool>>,
+}
+
+#[cfg(feature = "apk")]
+impl ApkAddForm {
+    fn new(dlg: &gtk::Window) -> Self {
+        use crate::backend::apk_key::{read_key, ApkKey};
+        let format = gtk::DropDown::from_strings(&["APKINDEX (v2, default)", "Packages.adb (v3)"]);
+        format.set_tooltip_text(Some(
+            "Which index the repository publishes: APKINDEX.tar.gz (v2) or Packages.adb (v3)",
+        ));
+        let picked: Rc<RefCell<Option<ApkKey>>> = Rc::new(RefCell::new(None));
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let title = gtk::Label::new(Some("Signing key (optional)"));
+        let status = gtk::Label::new(Some("None"));
+        status.set_xalign(0.0);
+        status.set_hexpand(true);
+        status.set_wrap(true);
+        status.set_selectable(true);
+        status.add_css_class("dim-label");
+        let choose = gtk::Button::with_label("Choose\u{2026}");
+        let clear = gtk::Button::with_label("Clear");
+        clear.set_sensitive(false);
+        row.append(&title);
+        row.append(&status);
+        row.append(&choose);
+        row.append(&clear);
+        let form = Self {
+            format,
+            picked,
+            status,
+            clear,
+            row,
+            read_seq: Rc::default(),
+            reading: Rc::default(),
+        };
+        {
+            let form = form.clone();
+            form.clear
+                .clone()
+                .connect_clicked(move |_| form.reset_key());
+        }
+        {
+            let form = form.clone();
+            let dlg = dlg.clone();
+            choose.connect_clicked(move |_| {
+                let dialog = gtk::FileDialog::new();
+                dialog.set_title("Repository signing key");
+                let filter = gtk::FileFilter::new();
+                for suffix in ["pub", "pem"] {
+                    filter.add_suffix(suffix);
+                }
+                filter.set_name(Some("Public keys (.rsa.pub, .pub, .pem)"));
+                let filters = gio::ListStore::new::<gtk::FileFilter>();
+                filters.append(&filter);
+                dialog.set_filters(Some(&filters));
+                let form = form.clone();
+                dialog.open(Some(&dlg), gio::Cancellable::NONE, move |result| {
+                    let Ok(file) = result else { return };
+                    let Some(path) = file.path() else { return };
+                    // The file is read as the user (only its content reaches
+                    // the helper), on a worker so a stalled mount cannot
+                    // freeze the window. Only the latest pick may land.
+                    let seq = form.read_seq.get().wrapping_add(1);
+                    form.read_seq.set(seq);
+                    form.picked.borrow_mut().take();
+                    form.reading.set(true);
+                    // Clearing stays possible: it abandons the pending read.
+                    form.clear.set_sensitive(true);
+                    form.status.set_text("Reading key\u{2026}");
+                    form.status.remove_css_class("error");
+                    form.status.add_css_class("dim-label");
+                    let form = form.clone();
+                    crate::ui::dialog_util::run_async(
+                        move || read_key(&path),
+                        move |result| {
+                            if form.read_seq.get() != seq {
+                                return;
+                            }
+                            form.reading.set(false);
+                            match result {
+                                Ok(Ok(key)) => form.show_key(key),
+                                Ok(Err(e)) | Err(e) => form.show_key_error(&e),
+                            }
+                        },
+                    );
+                });
+            });
+        }
+        form
+    }
+
+    fn show_key(&self, key: crate::backend::apk_key::ApkKey) {
+        self.status
+            .set_text(&format!("{}\nSHA-256: {}", key.filename, key.fingerprint));
+        self.status.remove_css_class("error");
+        self.status.add_css_class("dim-label");
+        *self.picked.borrow_mut() = Some(key);
+        self.clear.set_sensitive(true);
+    }
+
+    fn show_key_error(&self, message: &str) {
+        self.picked.borrow_mut().take();
+        self.clear.set_sensitive(false);
+        self.status.set_text(message);
+        self.status.remove_css_class("dim-label");
+        self.status.add_css_class("error");
+    }
+
+    /// Forgets the key: the stored selection, the label and the button together.
+    fn reset_key(&self) {
+        self.read_seq.set(self.read_seq.get().wrapping_add(1));
+        self.reading.set(false);
+        self.picked.borrow_mut().take();
+        self.status.set_text("None");
+        self.status.remove_css_class("error");
+        self.status.add_css_class("dim-label");
+        self.clear.set_sensitive(false);
+    }
+
+    fn selected_format(&self) -> crate::backend::apk_key::RepoFormat {
+        use crate::backend::apk_key::RepoFormat;
+        if self.format.selected() == 1 {
+            RepoFormat::V3
+        } else {
+            RepoFormat::V2
+        }
+    }
+}
+
+/// Adds the repository (and key) as one helper operation, then syncs. A
+/// failed sync is reported separately: the repository and key stay.
+#[cfg(feature = "apk")]
+fn apk_add(inner: &Rc<Inner>, entry: &gtk::Entry, form: &ApkAddForm) {
+    use crate::backend::apk_key::add_repo_command;
+    use crate::backend::apk_repo_line::{check_url, line};
+    let url = entry.text().trim().to_string();
+    if url.is_empty() {
+        return;
+    }
+    if let Err(reason) = check_url(&url) {
+        gtk::AlertDialog::builder()
+            .message("Invalid repository URL")
+            .detail(reason)
+            .build()
+            .show(Some(&inner.dlg));
+        return;
+    }
+    if form.reading.get() {
+        gtk::AlertDialog::builder()
+            .message("Signing key still loading")
+            .detail("Wait for the key to finish loading, or clear it, then add the repository.")
+            .build()
+            .show(Some(&inner.dlg));
+        return;
+    }
+    let format = form.selected_format();
+    let key = form.picked.borrow().clone();
+    let shown = line(format, &url);
+    let confirm_key = key
+        .as_ref()
+        .map(|k| (k.filename.as_str(), k.fingerprint.as_str()));
+    let (inner, entry, form) = (inner.clone(), entry.clone(), form.clone());
+    let parent = inner.dlg.clone();
+    confirm_add_repo(Some(&parent), &shown, confirm_key, {
+        let key = key.clone();
+        move |confirmed| {
+            if !confirmed {
+                return;
+            }
+            let commands = vec![add_repo_command(format, &url, key.as_ref())];
+            let (inner, entry, form) = (inner.clone(), entry.clone(), form.clone());
+            crate::ui::apply_dialog::run_recorded_until_closed(
+                Some(&inner.dlg.clone()),
+                &inner.session.clone(),
+                &commands,
+                "Adding Repository",
+                String::new(),
+                move |success| {
+                    refresh(&inner);
+                    if !success {
+                        return;
+                    }
+                    form.reset_key();
+                    entry.set_text("");
+                    (inner.on_changed)();
+                    let inner = inner.clone();
+                    crate::ui::apply_dialog::run_recorded(
+                        Some(&inner.dlg.clone()),
+                        &inner.session.clone(),
+                        &["SYNC".to_string()],
+                        "Updating Repositories",
+                        move |synced| {
+                            refresh(&inner);
+                            (inner.on_changed)();
+                            if !synced {
+                                gtk::AlertDialog::builder()
+                                    .message("The repository was added, but updating failed")
+                                    .detail(
+                                        "The repository (and its signing key, if any) stay \
+                                         configured. See the log, then use Sync or remove it.",
+                                    )
+                                    .build()
+                                    .show(Some(&inner.dlg));
+                            }
+                        },
+                    );
+                },
+            );
+        }
+    });
 }
 
 pub fn show(
@@ -544,17 +899,21 @@ pub fn show(
     add_row.append(&entry);
     add_row.append(&add_btn);
     outer.append(&add_row);
-    if is_apk_backend() {
-        entry.set_sensitive(false);
-        add_btn.set_sensitive(false);
-        let note = gtk::Label::new(Some("APK repositories are shown for inspection. Editing sources is unavailable with this backend."));
+    #[cfg(feature = "apk")]
+    let apk_form = ApkAddForm::new(&dlg);
+    #[cfg(feature = "apk")]
+    {
+        add_row.insert_child_after(&apk_form.format, Some(&entry));
+        outer.append(&apk_form.row);
+        let note = gtk::Label::new(Some(
+            "APK repositories added here are kept in a Caerus-managed list \
+             (/etc/apk/repositories.d/caerus.list, apk-tools 3 / Alpine 3.23 and newer). \
+             Others are shown for inspection only.",
+        ));
         note.set_xalign(0.0);
         note.set_wrap(true);
+        note.add_css_class("dim-label");
         outer.append(&note);
-        add_btn.set_tooltip_text(Some("Repository editing is unavailable with APK"));
-        entry.set_tooltip_text(Some(
-            "Repository editing is not supported by the APK backend",
-        ));
     }
 
     close_button(&outer, &dlg, 4);
@@ -568,6 +927,13 @@ pub fn show(
         on_changed: Box::new(on_changed),
     });
 
+    #[cfg(feature = "apk")]
+    {
+        let inner = inner.clone();
+        let entry = entry.clone();
+        add_btn.connect_clicked(move |_| apk_add(&inner, &entry, &apk_form));
+    }
+    #[cfg(not(feature = "apk"))]
     {
         let inner = inner.clone();
         let entry = entry.clone();
@@ -579,7 +945,7 @@ pub fn show(
             let inner2 = inner.clone();
             let entry2 = entry.clone();
             let url_for_run = url.clone();
-            confirm_add_repo(Some(&inner.dlg), &url, move |confirmed| {
+            confirm_add_repo(Some(&inner.dlg), &url, None, move |confirmed| {
                 if !confirmed {
                     return;
                 }
@@ -706,6 +1072,72 @@ mod tests {
         );
 
         assert_eq!(repos, vec![(url.to_string(), false, true)]);
+    }
+
+    #[test]
+    fn apk_owned_lines_skip_comments_and_blanks() {
+        assert_eq!(
+            apk_owned_lines("# Managed\n\n  https://a/x  \nhttps://b/y\n"),
+            ["https://a/x", "https://b/y"]
+        );
+    }
+
+    // `apk query --fields repositories` prints base URLs (database.c, v3.0.0).
+    #[cfg(feature = "apk")]
+    #[test]
+    fn apk_merge_hides_only_an_unambiguous_owned_match() {
+        let base = |u: &str| u.to_string();
+        let rows = merge_apk_repos(
+            [base("https://a/x"), base("https://sys/main")],
+            &[base("v2 https://a/x/")],
+            &[],
+        );
+        assert_eq!(
+            rows,
+            [
+                ("https://sys/main".to_string(), false, true),
+                ("v2 https://a/x/".to_string(), true, true),
+            ]
+        );
+    }
+
+    #[cfg(feature = "apk")]
+    #[test]
+    fn apk_merge_keeps_a_system_v2_source_next_to_our_v3_at_the_same_url() {
+        let base = |u: &str| u.to_string();
+        let rows = merge_apk_repos(
+            [base("https://h/main")],
+            &[base("v3 https://h/main")],
+            &[base("https://h/main")],
+        );
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.contains(&("https://h/main".to_string(), false, true)));
+        assert!(rows.contains(&("v3 https://h/main".to_string(), true, true)));
+        // Both formats owned at one base: ambiguous as well.
+        let rows = merge_apk_repos(
+            [base("https://h/main")],
+            &[base("v2 https://h/main"), base("v3 https://h/main")],
+            &[],
+        );
+        assert_eq!(rows.len(), 3, "{rows:?}");
+    }
+
+    #[cfg(feature = "apk")]
+    #[test]
+    fn apk_merge_never_hides_a_repository_that_shares_a_prefix() {
+        let base = |u: &str| u.to_string();
+        let rows = merge_apk_repos(
+            [
+                base("https://example.org/main-debug"),
+                base("https://example.org/main"),
+            ],
+            &[base("v2 https://example.org/main")],
+            &[],
+        );
+        let urls: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        assert!(urls.contains(&"https://example.org/main-debug"));
+        assert!(urls.contains(&"v2 https://example.org/main"));
+        assert!(!urls.contains(&"https://example.org/main"));
     }
 
     #[test]

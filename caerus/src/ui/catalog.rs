@@ -112,6 +112,7 @@ pub const CATALOG: &[CatalogApp] = &[
     app!("Web", "Falkon", "falkon.desktop", "falkon"),
     app!("Web", "GNOME Web", "epiphany.desktop", "epiphany"),
     app!("Web", "Dillo", "dillo.desktop", "dillo"),
+    app!("Web", "NetSurf", "netsurf.desktop", "netsurf"),
     app!("Web", "qutebrowser", "qutebrowser.desktop", "qutebrowser"),
     app!("Web", "Links", "links.desktop", "links"),
     app!("Web", "w3m", "w3m.desktop", "w3m"),
@@ -2320,7 +2321,7 @@ const CLASSIFY_RULES: &[(&str, &[&str])] = &[
     ("Web", &["web browser"]),
     (
         "Mail & communication",
-        &["email client", "mail client", "chat client"],
+        &["mail client", "email client", "chat client"],
     ),
     (
         "News & podcasts",
@@ -2396,24 +2397,20 @@ const GENERIC_APP_PHRASES: &[&str] = &[
 /// rebuilding padded strings per phrase, since `classify` runs on every
 /// uncatalogued package in a repository load.
 fn contains_phrase(words: &[String], phrase: &str) -> bool {
-    let phrase_words: Vec<&str> = phrase.split(' ').collect();
-    if phrase_words.is_empty() || phrase_words.len() > words.len() {
-        return false;
-    }
+    let phrase_words = phrase.split(' ');
     words
-        .windows(phrase_words.len())
-        .any(|window| window.iter().zip(&phrase_words).all(|(w, p)| w == p))
+        .windows(phrase_words.clone().count())
+        .any(|window| window.iter().map(String::as_str).eq(phrase_words.clone()))
 }
 
 /// Classify only explicit descriptions of end-user software. These phrases are
 /// intentionally specific: package metadata alone cannot prove eligibility.
 fn classify(pkg: &Package) -> Option<&'static str> {
     let name = pkg.name.to_ascii_lowercase();
-    // Hyphens are dropped (not treated as word separators) so a hyphenated
-    // spelling like "e-mail client" still matches the rule "email client".
+    // Compound hyphens are word boundaries. "E-mail client" still matches
+    // the whole-word "mail client" rule.
     let words: Vec<_> = pkg
         .short_desc
-        .replace('-', "")
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|word| !word.is_empty())
         .map(str::to_ascii_lowercase)
@@ -2503,6 +2500,9 @@ mod tests {
             package("libexample", "A web browser library"),
             package("librewolf", "a web browser"),
             package("newmail", "An e-mail client for X"),
+            package("netsurf", "Free, open source web browser written in C"),
+            package("notes", "A note-taking application"),
+            package("symbols", "Debug-symbols for a graphical application"),
             Package {
                 version_available: None,
                 ..package("old-browser", "web browser")
@@ -2521,6 +2521,11 @@ mod tests {
         assert_eq!(category("new-gui"), Some("Uncategorized"));
         assert_eq!(category("new-plugin"), None);
         assert_eq!(category("libexample"), None);
+        assert_eq!(category("notes"), Some("Notes & planning"));
+        assert_eq!(category("symbols"), None);
+        assert!(found
+            .iter()
+            .any(|(app, pkg)| pkg.name == "netsurf" && app.desktop == "netsurf.desktop"));
         assert_eq!(
             category("librewolf"),
             Some("Web"),

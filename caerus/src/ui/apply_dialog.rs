@@ -476,6 +476,7 @@ fn run_inner(
         })
     };
     let active = Rc::new(RefCell::new(HashSet::<String>::new()));
+    let restarts: Rc<RefCell<Vec<progress::Restart>>> = Rc::default();
     let apply_event: Rc<dyn Fn(Event)> = {
         let rows = rows.clone();
         let active = active.clone();
@@ -484,6 +485,7 @@ fn run_inner(
         let refresh_overall = refresh_overall.clone();
         let phase_index = phase_index.clone();
         let plan = plan.clone();
+        let restarts = restarts.clone();
         Rc::new(move |event| {
             debug_assert!(Event::parse(&event.encode()).is_some());
             match event {
@@ -534,6 +536,7 @@ fn run_inner(
                     phase.set_text(&stage);
                     phase_index.set(stage_phase.max(phase_index.get()));
                 }
+                Event::Restart(item) => restarts.borrow_mut().push(item),
                 Event::Finished(success) => {
                     for name in active.borrow().iter() {
                         if let Some(row) = rows.borrow_mut().get_mut(name) {
@@ -664,6 +667,14 @@ fn run_inner(
             };
             status.set_text(message);
             status.update_property(&[gtk::accessible::Property::Description(message)]);
+            // A restart notice keeps the dialog open: closing it would lose it.
+            // It is shown after a failure too: earlier commands of the batch,
+            // or the failed one before it stopped, may have replaced libraries.
+            let mut has_restart_notice = false;
+            if let Some(notice) = crate::ui::restart_card::build(&restarts.borrow()) {
+                outer.insert_child_after(&notice, Some(&card));
+                has_restart_notice = true;
+            }
             close.set_sensitive(true);
             close.grab_focus();
             if !success {
@@ -695,7 +706,7 @@ fn run_inner(
             } else {
                 done_cb(success);
             }
-            if success && AUTO_CLOSE_ON_SUCCESS.get() {
+            if success && AUTO_CLOSE_ON_SUCCESS.get() && !has_restart_notice {
                 close.emit_clicked();
             }
         }),
@@ -803,13 +814,9 @@ done
     )
     .unwrap();
     std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let path = std::env::var_os("PATH");
     let data = std::env::var_os("XDG_DATA_HOME");
-    let override_path = std::env::var_os("CAERUS_HELPER_PATH");
-    std::env::set_var("PATH", &root);
-    std::env::set_var("CAERUS_HELPER_PATH", &helper);
     std::env::set_var("XDG_DATA_HOME", root.join("data"));
-    let transaction = Transaction::new();
+    let transaction = Transaction::with_fixture(launcher, helper);
     let session: Rc<dyn Session> = Rc::new(transaction.clone());
     let finished = Rc::new(Cell::new(None));
     let result = finished.clone();
@@ -847,16 +854,10 @@ done
             }
         }
     }
-    for (key, value) in [
-        ("PATH", path),
-        ("XDG_DATA_HOME", data),
-        ("CAERUS_HELPER_PATH", override_path),
-    ] {
-        if let Some(value) = value {
-            std::env::set_var(key, value);
-        } else {
-            std::env::remove_var(key);
-        }
+    if let Some(data) = data {
+        std::env::set_var("XDG_DATA_HOME", data);
+    } else {
+        std::env::remove_var("XDG_DATA_HOME");
     }
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(finished.get(), Some(false));

@@ -1,5 +1,22 @@
+use std::cell::Cell;
 use std::env;
 use std::path::PathBuf;
+use std::rc::Rc;
+
+#[derive(Debug)]
+struct HandleFields(Rc<Cell<bool>>);
+
+impl bindgen::callbacks::ParseCallbacks for HandleFields {
+    fn field_visibility(
+        &self,
+        field: bindgen::callbacks::FieldInfo<'_>,
+    ) -> Option<bindgen::FieldVisibilityKind> {
+        if field.type_name == "xbps_handle" && field.field_name == "lock_fd" {
+            self.0.set(true);
+        }
+        None
+    }
+}
 
 fn compiler_include_dirs() -> Vec<String> {
     let mut dirs = Vec::new();
@@ -28,9 +45,13 @@ fn main() {
              xbps-install -S libxbps-devel",
         );
 
+    let has_lock_fd = Rc::new(Cell::new(false));
     let make = |extra_include: Option<&str>| {
+        has_lock_fd.set(false);
         let mut builder = bindgen::Builder::default()
             .header("wrapper.h")
+            .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
+            .parse_callbacks(Box::new(HandleFields(has_lock_fd.clone())))
             .clang_arg("-D_GNU_SOURCE")
             .allowlist_function("xbps_.*")
             .allowlist_type("xbps_.*")
@@ -66,6 +87,11 @@ fn main() {
     bindings
         .write_to_file(out_path.join("bindings.rs"))
         .expect("failed to write xbps-sys bindings.rs");
+
+    println!("cargo:rustc-check-cfg=cfg(xbps_has_lock_fd)");
+    if has_lock_fd.get() {
+        println!("cargo:rustc-cfg=xbps_has_lock_fd");
+    }
 
     for path in &lib.link_paths {
         println!("cargo:rustc-link-search=native={}", path.display());

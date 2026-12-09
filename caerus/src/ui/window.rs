@@ -12,7 +12,7 @@ use crate::ui::updates_page::UpgradeRequest;
 use gio::prelude::*;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 struct WindowState {
@@ -66,11 +66,18 @@ struct WindowState {
     auto_close_on_success: std::cell::Cell<bool>,
     color_scheme: Cell<ColorScheme>,
     theme: Cell<BuiltinTheme>,
+    desktop_accent: Cell<bool>,
     flatpak_scope: Rc<Cell<crate::backend::flatpak_session::FlatpakScope>>,
     action_busy: Cell<bool>,
     /// A repository SYNC is in flight. Marks stay editable, but nothing may
     /// preview or run a transaction against the index it is about to replace.
     syncing: Cell<bool>,
+    /// Debounce state for package database changes made outside Caerus.
+    db_changes: crate::backend::db_watch::ChangeTracker,
+    /// The Pending Changes review dialog is open; an external reload waits.
+    review_open: Cell<bool>,
+    review_dialog: RefCell<Option<glib::WeakRef<gtk::Window>>>,
+    db_watch: RefCell<Option<crate::backend::db_watch::DbWatch>>,
 }
 
 struct WindowGeometry {
@@ -87,6 +94,7 @@ struct WindowGeometry {
     discovery_visible: bool,
     color_scheme: ColorScheme,
     theme: BuiltinTheme,
+    desktop_accent: bool,
     flatpak_scope: crate::backend::flatpak_session::FlatpakScope,
 }
 
@@ -108,6 +116,7 @@ impl Default for WindowGeometry {
             discovery_visible: true,
             color_scheme: ColorScheme::System,
             theme: BuiltinTheme::System,
+            desktop_accent: true,
             flatpak_scope: crate::backend::flatpak_session::FlatpakScope::User,
         }
     }
@@ -168,6 +177,12 @@ impl WindowGeometry {
                 "theme" => {
                     if let Some(theme) = BuiltinTheme::parse(value) {
                         geometry.theme = theme;
+                    }
+                    continue;
+                }
+                "desktop_accent" => {
+                    if let Ok(b) = value.parse::<i32>() {
+                        geometry.desktop_accent = b != 0;
                     }
                     continue;
                 }
@@ -257,9 +272,10 @@ impl WindowGeometry {
             i32::from(self.stale_repos_visible)
         ));
         contents.push_str(&format!(
-            "color_scheme={}\ntheme={}\n",
+            "color_scheme={}\ntheme={}\ndesktop_accent={}\n",
             self.color_scheme.key(),
-            self.theme.key()
+            self.theme.key(),
+            i32::from(self.desktop_accent)
         ));
         contents.push_str(&format!("flatpak_scope={}\n", self.flatpak_scope.key()));
         contents
@@ -271,7 +287,11 @@ impl WindowGeometry {
 }
 
 pub fn build_window(app: &gtk::Application) -> gtk::ApplicationWindow {
+    // Taken before the initial package load starts, so a database write
+    // after that snapshot is recognised once the monitor is attached.
+    let snapshot_started = std::time::SystemTime::now();
     let state = build_window_state(app, WindowGeometry::load(), PackageStore::new(), true);
+    start_db_watch(&state, snapshot_started);
     let window = state.window.clone();
     let handler = Rc::new(Cell::new(None));
     let connection = handler.clone();
@@ -297,7 +317,11 @@ fn build_window_state(
     window.set_default_size(geometry.width, geometry.height);
 
     install_css(&window);
-    theme::apply(geometry.color_scheme, geometry.theme);
+    theme::apply(
+        geometry.color_scheme,
+        geometry.theme,
+        geometry.desktop_accent,
+    );
     theme::style_toplevel(&window);
     ensure_icon_theme_fallback(&window);
 
@@ -539,9 +563,14 @@ fn build_window_state(
         auto_close_on_success: std::cell::Cell::new(geometry.auto_close_on_success),
         color_scheme: Cell::new(geometry.color_scheme),
         theme: Cell::new(geometry.theme),
+        desktop_accent: Cell::new(geometry.desktop_accent),
         flatpak_scope,
         action_busy: Cell::new(false),
         syncing: Cell::new(false),
+        db_changes: crate::backend::db_watch::ChangeTracker::default(),
+        review_open: Cell::new(false),
+        review_dialog: RefCell::new(None),
+        db_watch: RefCell::new(None),
     });
 
     {
@@ -778,6 +807,14 @@ fn appearance_dropdown(
     dropdown_row(label, &dropdown)
 }
 
+fn apply_appearance(state: &WindowState) {
+    theme::apply(
+        state.color_scheme.get(),
+        state.theme.get(),
+        state.desktop_accent.get(),
+    );
+}
+
 fn dropdown_row(label: &str, dropdown: &gtk::DropDown) -> gtk::Box {
     dropdown.update_property(&[gtk::accessible::Property::Label(label)]);
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -1001,9 +1038,23 @@ fn populate_menu_popover(state: &Rc<WindowState>) {
             move |index| {
                 let Some(state) = weak.upgrade() else { return };
                 state.theme.set(BuiltinTheme::from_index(index));
-                theme::apply(state.color_scheme.get(), state.theme.get());
+                apply_appearance(&state);
             },
         ));
+        let (accent_row, sw_accent) = switch_row("Use desktop accent colour", None);
+        accent_row.set_tooltip_text(Some(
+            "With the Caerus theme, take the accent colour from the desktop (your GTK 4 \
+             colours or the system accent setting) instead of the built-in green. Colours \
+             that would be hard to read are adjusted or ignored.",
+        ));
+        sw_accent.set_active(state.desktop_accent.get());
+        let weak = Rc::downgrade(state);
+        sw_accent.connect_active_notify(move |sw| {
+            let Some(state) = weak.upgrade() else { return };
+            state.desktop_accent.set(sw.is_active());
+            apply_appearance(&state);
+        });
+        settings.append(&accent_row);
     }
     {
         let labels: Vec<&str> = ColorScheme::ALL.iter().map(|s| s.label()).collect();
@@ -1016,7 +1067,7 @@ fn populate_menu_popover(state: &Rc<WindowState>) {
             move |index| {
                 let Some(state) = weak.upgrade() else { return };
                 state.color_scheme.set(ColorScheme::from_index(index));
-                theme::apply(state.color_scheme.get(), state.theme.get());
+                apply_appearance(&state);
             },
         ));
     }
@@ -1285,6 +1336,8 @@ fn wire_up(state: &Rc<WindowState>) {
         store.connect_load_finished(move |n| {
             let Some(state) = state.upgrade() else { return };
             set_loading(&state, false);
+            close_review_after_reload(&state);
+            resume_db_check(&state);
             if crate::startup::enabled() {
                 crate::startup::trace(format_args!(
                     "loading completed: {n} packages, {} visible",
@@ -1336,6 +1389,8 @@ fn wire_up(state: &Rc<WindowState>) {
         store.connect_load_error(move |msg| {
             let Some(state) = state.upgrade() else { return };
             set_loading(&state, false);
+            close_review_after_reload(&state);
+            resume_db_check(&state);
             state.workflows.load_error(msg);
             state.pkg_list.set_error(msg);
             show_toast(&state, &format!("Error loading packages: {msg}"));
@@ -1647,9 +1702,11 @@ fn wire_up(state: &Rc<WindowState>) {
                 discovery_visible: state.workflows.discover_button.get_visible(),
                 color_scheme: state.color_scheme.get(),
                 theme: state.theme.get(),
+                desktop_accent: state.desktop_accent.get(),
                 flatpak_scope: state.flatpak_scope.get(),
             }
             .save();
+            state.pkg_list.flush_column_layout();
             state.session.shutdown();
             glib::Propagation::Proceed
         });
@@ -1736,6 +1793,9 @@ fn set_action_busy(state: &Rc<WindowState>, busy: bool) {
     state.workflows.stack.set_sensitive(!busy);
     state.filter_row.set_sensitive(!busy);
     state.pending_bar.set_sensitive(!busy);
+    if !busy {
+        resume_db_check(state);
+    }
 }
 
 /// A reload replaces every list item without a selection-changed signal, so
@@ -1748,6 +1808,102 @@ fn refresh_selected_package(state: &Rc<WindowState>) {
     let current = state.store.package(&name);
     state.detail_pane.show_package(current.as_ref());
     *state.selected_pkg.borrow_mut() = current;
+}
+
+/// Watches the installed-package database for changes made outside Caerus
+/// (a terminal `xbps-install`/`apk add`) and reloads after a quiet period.
+fn start_db_watch(state: &Rc<WindowState>, snapshot_started: std::time::SystemTime) {
+    // Resolving the directory reads xbps.d files: do it off the GTK thread,
+    // then create the monitor on the main context.
+    let weak = Rc::downgrade(state);
+    crate::ui::dialog_util::run_async(crate::backend::db_watch::db_dir, move |dir| {
+        let (Some(state), Ok(dir)) = (weak.upgrade(), dir) else {
+            return;
+        };
+        let dir_for_check = dir.clone();
+        let weak = Rc::downgrade(&state);
+        let watch = crate::backend::db_watch::watch(&dir, move || {
+            let Some(state) = weak.upgrade() else { return };
+            let txn = crate::backend::db_watch::txn_activity();
+            if state
+                .db_changes
+                .on_event(crate::backend::db_watch::now_ms(), &txn)
+            {
+                arm_db_timer(&state, crate::backend::db_watch::QUIET_MS);
+            }
+        });
+        let attached = watch.is_some();
+        *state.db_watch.borrow_mut() = watch;
+        if attached {
+            // A write between the initial snapshot and now raised no event:
+            // compare the database file's timestamp and, if it is newer,
+            // take the normal external-change path once.
+            let weak = Rc::downgrade(&state);
+            crate::ui::dialog_util::run_async(
+                move || {
+                    crate::backend::db_watch::db_modified_since(&dir_for_check, snapshot_started)
+                },
+                move |changed| {
+                    let (Some(state), Ok(true)) = (weak.upgrade(), changed) else {
+                        return;
+                    };
+                    let txn = crate::backend::db_watch::txn_activity();
+                    if state
+                        .db_changes
+                        .on_event(crate::backend::db_watch::now_ms(), &txn)
+                    {
+                        arm_db_timer(&state, crate::backend::db_watch::QUIET_MS);
+                    }
+                },
+            );
+        }
+    });
+}
+
+fn arm_db_timer(state: &Rc<WindowState>, delay_ms: u64) {
+    if !state.db_changes.arm_timer() {
+        return;
+    }
+    let weak = Rc::downgrade(state);
+    glib::timeout_add_local_once(std::time::Duration::from_millis(delay_ms), move || {
+        let Some(state) = weak.upgrade() else { return };
+        state.db_changes.timer_fired();
+        check_external_db_change(&state);
+    });
+}
+
+/// Re-checks a kept external change once whatever deferred it (a reload,
+/// sync, preview, review dialog or a Caerus transaction) has ended.
+fn resume_db_check(state: &Rc<WindowState>) {
+    let weak = Rc::downgrade(state);
+    glib::idle_add_local_once(move || {
+        if let Some(state) = weak.upgrade() {
+            check_external_db_change(&state);
+        }
+    });
+}
+
+fn check_external_db_change(state: &Rc<WindowState>) {
+    use crate::backend::db_watch::{now_ms, txn_activity, Step};
+    let blocked = state.review_open.get() || actions_blocked(state);
+    match state.db_changes.step(now_ms(), &txn_activity(), blocked) {
+        Step::Wait(ms) => arm_db_timer(state, ms),
+        Step::Reload => {
+            let for_toast = state.clone();
+            state.store.load_async_with_result(move |result| {
+                if result.is_ok() {
+                    for_toast.db_changes.reload_succeeded();
+                    show_toast(
+                        &for_toast,
+                        "Package database changed outside Caerus \u{2014} reloaded",
+                    );
+                } else if for_toast.db_changes.reload_failed(now_ms()) {
+                    arm_db_timer(&for_toast, crate::backend::db_watch::QUIET_MS);
+                }
+            });
+        }
+        Step::Idle | Step::Defer | Step::Drop => {}
+    }
 }
 
 fn do_reload(state: &Rc<WindowState>) {
@@ -1773,6 +1929,7 @@ fn trigger_update(state: &Rc<WindowState>, sync_first: bool, silent: bool) {
             state.session.run_batch(commands, move |success| {
                 crate::backend::history::record(&commands_for_history, success);
                 state2.syncing.set(false);
+                resume_db_check(&state2);
                 state2.workflows.sync_finished(success);
                 if success {
                     show_toast(&state2, "Repositories synced. Loading package list\u{2026}");
@@ -1790,6 +1947,7 @@ fn trigger_update(state: &Rc<WindowState>, sync_first: bool, silent: bool) {
                 "Syncing Repositories",
                 move |success| {
                     state2.syncing.set(false);
+                    resume_db_check(&state2);
                     state2.workflows.sync_finished(success);
                     if !success {
                         show_toast(
@@ -2221,6 +2379,7 @@ fn on_full_upgrade_clicked(state: &Rc<WindowState>) {
         "Syncing Repositories",
         String::new(),
         move |success| {
+            state_after_sync.workflows.sync_finished(success);
             if !success {
                 set_action_busy(&state_after_sync, false);
                 show_toast(
@@ -2249,13 +2408,18 @@ fn on_full_upgrade_clicked(state: &Rc<WindowState>) {
 
 /// A subset from the Updates page. Selection maps onto package marks, so the
 /// pending-changes review and the dependency-aware preview apply unchanged:
-/// the upgrade marks become exactly the chosen packages (other marks stay).
+/// replace the upgrade selection while preserving other queued actions.
 fn on_upgrade_selected(state: &Rc<WindowState>, names: &[String]) {
     if actions_blocked(state) || names.is_empty() || !state.store.allows_mark(PkgMark::Upgrade) {
         return;
     }
-    let chosen: std::collections::HashSet<String> = names.iter().cloned().collect();
-    let stale: std::collections::HashSet<String> = state
+    let chosen = selected_upgrade_names(names, &state.store.state_and_mark_snapshot());
+    // Nothing left to upgrade (e.g. every selected package is queued for
+    // another action): keep the existing Upgrade marks rather than drop them.
+    if chosen.is_empty() {
+        return;
+    }
+    let stale: HashSet<String> = state
         .store
         .marked_names(PkgMark::Upgrade)
         .into_iter()
@@ -2266,6 +2430,21 @@ fn on_upgrade_selected(state: &Rc<WindowState>, names: &[String]) {
     state.detail_pane.refresh_actions();
     update_status_bar(state);
     show_pending_changes(state);
+}
+
+fn selected_upgrade_names(
+    names: &[String],
+    snapshot: &HashMap<String, (PkgState, PkgMark)>,
+) -> HashSet<String> {
+    names
+        .iter()
+        .filter(|name| {
+            snapshot.get(*name).is_some_and(|(state, mark)| {
+                *state == PkgState::Upgradable && matches!(mark, PkgMark::None | PkgMark::Upgrade)
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 fn preview_full_upgrade(state: &Rc<WindowState>) {
@@ -2666,6 +2845,12 @@ fn dispatch_action(state: &Rc<WindowState>, action: crate::ui::filter_sidebar::S
         SidebarAction::History => {
             crate::ui::history_dialog::show(Some(state.window.upcast_ref()));
         }
+        SidebarAction::ConfigFiles => {
+            crate::ui::config_files_dialog::show(
+                Some(state.window.upcast_ref()),
+                &state.session_dyn,
+            );
+        }
         SidebarAction::ManageRepos => {
             let state_for_reload = state.clone();
             crate::ui::repo_manager::show(
@@ -2998,8 +3183,45 @@ fn update_adaptive_layout(state: &Rc<WindowState>, width: i32) {
     }
 }
 
+/// The Pending Changes dialog is gone: resume any reload it deferred. The
+/// check runs from an idle callback because "Review transaction" destroys the
+/// dialog first and only then marks the window busy for its preview.
+fn review_closed(state: &Rc<WindowState>) {
+    if state.review_open.replace(false) {
+        *state.review_dialog.borrow_mut() = None;
+        resume_db_check(state);
+    }
+}
+
+/// A reload replaced the package list: an open Pending Changes dialog would
+/// show stale marks, so close it and say why.
+fn close_review_after_reload(state: &Rc<WindowState>) {
+    let dialog = state
+        .review_dialog
+        .borrow()
+        .as_ref()
+        .and_then(glib::WeakRef::upgrade);
+    if let Some(dialog) = dialog {
+        dialog.destroy();
+        show_toast(
+            state,
+            "Package list reloaded \u{2014} review pending changes again.",
+        );
+    }
+}
+
 fn show_pending_changes(state: &Rc<WindowState>) {
     use crate::ui::dialog_util::{modal_window, present_focused};
+    // The dialog lists the marks as they are now and "Review transaction"
+    // re-reads them, so nothing may replace the package list underneath it.
+    if actions_blocked(state) {
+        show_toast(state, BLOCKED_MESSAGE);
+        return;
+    }
+    if state.review_open.get() {
+        return;
+    }
+    state.review_open.set(true);
     let (dialog, content) = modal_window(
         "Pending Changes",
         Some(state.window.upcast_ref()),
@@ -3007,6 +3229,7 @@ fn show_pending_changes(state: &Rc<WindowState>) {
         (600, 460),
         12,
     );
+    *state.review_dialog.borrow_mut() = Some(dialog.downgrade());
     let note = gtk::Label::new(Some(if cfg!(feature = "apk") {
         "Review installs first, then upgrades, then removals. Remaining choices stay queued for the next review. The next screen includes dependency and version changes."
     } else {
@@ -3073,16 +3296,47 @@ fn show_pending_changes(state: &Rc<WindowState>) {
     actions.append(&review);
     content.append(&actions);
     {
-        let dialog = dialog.clone();
-        cancel.connect_clicked(move |_| dialog.close());
+        // Weak: the buttons are children of the dialog, so a strong
+        // reference would keep it (and `review_open`) alive forever.
+        let dialog = dialog.downgrade();
+        cancel.connect_clicked(move |_| {
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.close();
+            }
+        });
     }
     {
         let weak = Rc::downgrade(state);
-        let dialog = dialog.clone();
+        let dialog = dialog.downgrade();
         review.connect_clicked(move |_| {
-            dialog.destroy();
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.destroy();
+            }
             if let Some(state) = weak.upgrade() {
                 on_apply_clicked(&state);
+            }
+        });
+    }
+    // Every way the dialog can go away (buttons, Escape, the window close
+    // button, destroy) must release the reload deferral.
+    {
+        let weak = Rc::downgrade(state);
+        dialog.connect_close_request(move |_| {
+            if let Some(state) = weak.upgrade() {
+                review_closed(&state);
+            }
+            glib::Propagation::Proceed
+        });
+        let weak = Rc::downgrade(state);
+        dialog.connect_unmap(move |_| {
+            if let Some(state) = weak.upgrade() {
+                review_closed(&state);
+            }
+        });
+        let weak = Rc::downgrade(state);
+        dialog.connect_destroy(move |_| {
+            if let Some(state) = weak.upgrade() {
+                review_closed(&state);
             }
         });
     }
@@ -3142,6 +3396,121 @@ pub fn smoke_test_partial_inventory() {
     assert!(state.btn_mark_upgrades.is_sensitive());
     assert_eq!(store.count_marked(), 1);
     state.window.close();
+}
+
+/// See `pending_review_lifecycle`; runs inside the single-thread GTK smoke test.
+#[cfg(all(test, feature = "xbps"))]
+pub fn smoke_test_pending_review() {
+    let package = Package {
+        name: "candidate".into(),
+        state: PkgState::Installed,
+        version_installed: Some("1_1".into()),
+        ..Package::default()
+    };
+    let store = PackageStore::repeating_fixture(vec![package]);
+    let app = gtk::Application::new(
+        Some("org.voidlinux.caerus.PendingReviewTest"),
+        gio::ApplicationFlags::NON_UNIQUE,
+    );
+    app.register(gio::Cancellable::NONE).unwrap();
+    let state = build_window_state(&app, WindowGeometry::default(), store.clone(), false);
+    store.load_async();
+    while store.is_loading() {
+        glib::MainContext::default().iteration(true);
+    }
+    store.set_mark("candidate", PkgMark::Remove);
+    pending_review_lifecycle(&state, &store);
+    state.window.close();
+}
+
+/// Pending Changes must release its reload deferral however it goes away, a
+/// change kept meanwhile must reload afterwards, and the dialog cannot open
+/// over a load in flight.
+#[cfg(all(test, feature = "xbps"))]
+fn pending_review_lifecycle(state: &Rc<WindowState>, store: &PackageStore) {
+    let pump = || {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            while context.pending() {
+                context.iteration(false);
+            }
+            if !store.is_loading() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        while context.pending() {
+            context.iteration(false);
+        }
+    };
+    let loads = Rc::new(Cell::new(0u32));
+    {
+        let loads = loads.clone();
+        store.connect_load_started(move || loads.set(loads.get() + 1));
+    }
+    let txn = crate::backend::db_watch::txn_activity();
+    let old_change = || {
+        let long_ago = crate::backend::db_watch::now_ms().saturating_sub(60_000);
+        assert!(state.db_changes.on_event(long_ago, &txn));
+    };
+    let by_button = |name: &'static str| {
+        let dialog = state
+            .review_dialog
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .upgrade()
+            .unwrap();
+        let mut stack = vec![dialog.upcast::<gtk::Widget>()];
+        while let Some(widget) = stack.pop() {
+            if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+                if button.label().as_deref() == Some(name) {
+                    button.emit_clicked();
+                    return;
+                }
+            }
+            let mut child = widget.first_child();
+            while let Some(c) = child {
+                child = c.next_sibling();
+                stack.push(c);
+            }
+        }
+        panic!("no {name} button");
+    };
+    let dialog = || {
+        state
+            .review_dialog
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .upgrade()
+            .unwrap()
+    };
+    for name in ["close", "destroy", "Keep editing"] {
+        let before = loads.get();
+        old_change();
+        show_pending_changes(state);
+        assert!(state.review_open.get(), "{name}: dialog opens");
+        // The kept change must not reload under the open dialog.
+        check_external_db_change(state);
+        pump();
+        assert_eq!(loads.get(), before, "{name}: no reload while reviewing");
+        match name {
+            "close" => dialog().close(),
+            "destroy" => dialog().destroy(),
+            _ => by_button(name),
+        }
+        pump();
+        assert!(!state.review_open.get(), "{name}: deferral released");
+        assert_eq!(loads.get(), before + 1, "{name}: deferred reload runs");
+    }
+    // No dialog over a reload in flight.
+    store.load_async();
+    assert!(store.is_loading());
+    show_pending_changes(state);
+    assert!(!state.review_open.get());
+    pump();
 }
 
 /// Runs inside the existing single-thread GTK smoke test with an unprivileged
@@ -3603,6 +3972,32 @@ pub fn smoke_test_compact_layout() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn selected_upgrades_preserve_other_marks_and_ignore_old_rows() {
+        let snapshot = HashMap::from([
+            ("new".into(), (PkgState::Upgradable, PkgMark::None)),
+            ("already".into(), (PkgState::Upgradable, PkgMark::Upgrade)),
+            ("remove".into(), (PkgState::Upgradable, PkgMark::Remove)),
+            ("purge".into(), (PkgState::Upgradable, PkgMark::Purge)),
+            ("install".into(), (PkgState::Upgradable, PkgMark::Install)),
+            ("installed".into(), (PkgState::Installed, PkgMark::None)),
+        ]);
+        let names = [
+            "new",
+            "already",
+            "remove",
+            "purge",
+            "install",
+            "installed",
+            "gone",
+        ]
+        .map(str::to_string);
+        assert_eq!(
+            selected_upgrade_names(&names, &snapshot),
+            HashSet::from(["new".into(), "already".into()])
+        );
+    }
+
     fn three_step_flow() -> ApplyFlow {
         ApplyFlow {
             steps: apply_steps(
@@ -3717,8 +4112,10 @@ mod tests {
         assert_eq!(old.color_scheme, ColorScheme::System);
         assert_eq!(old.theme, BuiltinTheme::System);
 
+        assert!(old.desktop_accent, "the accent option defaults on");
         let mut current = WindowGeometry::default();
-        current.apply_contents("color_scheme=dark\ntheme=caerus\nwidth=1000\n");
+        current.apply_contents("color_scheme=dark\ntheme=caerus\ndesktop_accent=0\nwidth=1000\n");
+        assert!(!current.desktop_accent);
         assert_eq!(current.color_scheme, ColorScheme::Dark);
         assert_eq!(current.theme, BuiltinTheme::Caerus);
         assert_eq!(current.width, 1000);
@@ -3732,6 +4129,7 @@ mod tests {
         round.apply_contents(&current.contents());
         assert_eq!(round.color_scheme, ColorScheme::Dark);
         assert_eq!(round.theme, BuiltinTheme::Caerus);
+        assert!(!round.desktop_accent);
         assert_eq!(round.width, 1000);
         assert!(current.contents().contains("color_scheme=dark\n"));
     }

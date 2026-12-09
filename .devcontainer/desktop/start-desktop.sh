@@ -8,7 +8,15 @@ display=${DISPLAY:-:1}
 logdir=/tmp/caerus-desktop
 mkdir -p "$logdir"
 
-running() { pgrep -x "$1" >/dev/null 2>&1; }
+running() {
+	case "$1" in
+		websockify)
+			# The console script runs under Python, so match its arguments.
+			pgrep -f '(^|[[:space:]])([^[:space:]]*/)?websockify --web /opt/novnc 127[.]0[.]0[.]1:6080 localhost:5900$'
+			;;
+		*) pgrep -x "$1" ;;
+	esac >/dev/null 2>&1
+}
 
 running Xvfb || setsid Xvfb "$display" -screen 0 1440x900x24 -nolisten tcp \
 	>"$logdir/xvfb.log" 2>&1 &
