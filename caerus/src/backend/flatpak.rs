@@ -217,14 +217,26 @@ pub struct Catalogue {
     /// Every configured remote, including ones with no apps listed yet, so a
     /// cold (never refreshed) remote can still have its metadata fetched.
     pub remotes: Vec<String>,
+    /// Remotes that could not be listed because the installation holds no
+    /// cached summary for them. Flatpak deletes it when the installation's
+    /// last app is uninstalled; refreshing the remote downloads it again.
+    pub uncached: Vec<String>,
 }
+
+/// Flatpak's error when `remote-ls --cached` finds no summary on disk.
+const NO_CACHED_SUMMARY: &str = "No cached summary for remote";
 
 /// A load's catalogue, plus the remotes whose AppStream data is missing or
 /// stale and worth refreshing afterwards.
 fn load_apps(scope: FlatpakScope) -> (Result<Catalogue, String>, Vec<String>) {
     match load_apps_with(scope, query) {
         Ok(mut catalogue) => {
-            let stale = attach_appstream(&mut catalogue.apps, &catalogue.remotes, scope, query);
+            let mut stale = attach_appstream(&mut catalogue.apps, &catalogue.remotes, scope, query);
+            for remote in &catalogue.uncached {
+                if !stale.contains(remote) {
+                    stale.push(remote.clone());
+                }
+            }
             (Ok(catalogue), stale)
         }
         Err(e) => (Err(e), Vec::new()),
@@ -334,6 +346,7 @@ fn load_apps_with(
         String::new()
     });
     let mut available = Vec::new();
+    let mut uncached = Vec::new();
     let remote_names: Vec<String> = remotes
         .lines()
         .filter(|name| !name.is_empty())
@@ -350,7 +363,12 @@ fn load_apps_with(
             remote,
         ]) {
             Ok(output) => available.extend(parse_remote_ls(remote, &output)),
-            Err(e) => warnings.push(e),
+            Err(e) => {
+                if e.contains(NO_CACHED_SUMMARY) {
+                    uncached.push(remote.to_owned());
+                }
+                warnings.push(e);
+            }
         }
     }
     for warning in &warnings {
@@ -360,6 +378,7 @@ fn load_apps_with(
         apps: merge_apps(installed, available),
         warnings,
         remotes: remote_names,
+        uncached,
     })
 }
 
@@ -854,6 +873,23 @@ mod tests {
         let removals: Vec<_> = apps.iter().map(remove_command).collect();
         assert!(removals.contains(&"FLATPAK_REMOVE app/org.example.App/x86_64/stable".to_string()));
         assert!(removals.contains(&"FLATPAK_REMOVE app/org.example.App/aarch64/stable".to_string()));
+    }
+
+    #[test]
+    fn a_remote_without_a_cached_summary_is_marked_for_refresh() {
+        let catalogue = load_apps_with(FlatpakScope::User, |args| match args[0] {
+            "remotes" => Ok("flathub\nother\n".into()),
+            "remote-ls" if args.last() == Some(&"flathub") => Err(
+                "flatpak remote-ls failed: error: Unable to load summary from remote flathub: \
+                 No cached summary for remote 'flathub'"
+                    .into(),
+            ),
+            "remote-ls" => Err("flatpak remote-ls failed: unreachable".into()),
+            _ => Ok(String::new()),
+        })
+        .unwrap();
+        assert_eq!(catalogue.uncached, ["flathub"]);
+        assert_eq!(catalogue.warnings.len(), 2);
     }
 
     #[test]
