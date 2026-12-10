@@ -50,7 +50,7 @@ if [ -n "$apk_distro" ] && command -v apk >/dev/null 2>&1; then
     if [ "$DISTRO" = alpine ]; then
         BUILD_PKGS="gtk4.0-dev glib-dev pkgconf polkit build-base"
     else
-        BUILD_PKGS="gtk4-devel glib-devel pkgconf polkit"
+        BUILD_PKGS="gtk4-devel glib-devel pkgconf polkit clang"
     fi
     has_pkg() { apk info -e "$1" >/dev/null 2>&1; }
     pkg_install="apk add --interactive=no"
