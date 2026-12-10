@@ -416,7 +416,13 @@ fn repoint_handler(handler: &Path, program: &str, new: &Path) -> Result<(), Stri
         .and_then(|n| n.to_str())
         .unwrap_or("entry");
     let temp = handler.with_file_name(format!(".{name}.caerus-{}", std::process::id()));
+    // The new file keeps the handler's permissions (some are executable,
+    // which file managers ask for before trusting a launcher).
+    let permissions = std::fs::metadata(handler)
+        .map_err(|e| format!("could not read {}: {e}", handler.display()))?
+        .permissions();
     std::fs::write(&temp, text)
+        .and_then(|()| std::fs::set_permissions(&temp, permissions))
         .and_then(|()| std::fs::rename(&temp, handler))
         .map_err(|e| {
             let _ = std::fs::remove_file(&temp);
@@ -940,6 +946,7 @@ mod tests {
 
     #[test]
     fn a_hidden_handler_is_pointed_at_the_new_file() {
+        use std::os::unix::fs::PermissionsExt;
         let root = temp_dir("handler");
         let old = root.join("old.AppImage");
         let new = root.join("Applications/new.AppImage");
@@ -955,9 +962,12 @@ mod tests {
             ),
         )
         .unwrap();
+        std::fs::set_permissions(&handler, std::fs::Permissions::from_mode(0o750)).unwrap();
         let old_real = old.canonicalize().unwrap();
         let program = handler_program(&handler, &old_real).unwrap();
         repoint_handler(&handler, &program, &new).unwrap();
+        let mode = std::fs::metadata(&handler).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o750, "the handler keeps its permissions");
         let text = std::fs::read_to_string(&handler).unwrap();
         assert!(text.contains(&format!("Exec=\"{}\" %u", new.display())));
         assert!(text.contains("MimeType=x-scheme-handler/app"));
