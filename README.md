@@ -55,14 +55,21 @@ cargo build --release --locked -p caerus -p caerus-helper \
 Add `--features caerus/adwaita` for the libadwaita interface; it also needs
 `libadwaita-devel` (Void, Chimera) or `libadwaita-dev` (Alpine). Install with
 `./install.sh` as root (the `/usr` layout is required), or `./install.sh --user`
-for this user only; both accept `--uninstall`. Optional at runtime: `flatpak`,
-`squashfs-tools` (AppImage extraction) and `fwupd`.
+for this user only, which registers the binary in this checkout, so keep the
+build tree; both accept `--uninstall`. Optional at runtime: `flatpak`,
+`squashfs-tools` (AppImage extraction) and `fwupd`. The firmware page needs
+the `firmware` feature, which the Chimera and Alpine commands above (and
+`get-caerus.sh` there) leave out; add `caerus/firmware` to their features to
+build it.
 
 ## Development
 
 `tools/check-all.sh` runs the formatting, Clippy and test gates CI runs for
-every feature set; `--gtk` adds the display tests under a throwaway home. Each
-script in `tools/` starts with what it does and how to run it.
+every feature set; `--apk` checks only the APK sets (Chimera and Alpine have no
+libxbps for the XBPS ones) and `--gtk` adds the display tests under a throwaway
+home. It runs Cargo `--offline`: run `cargo fetch --locked` first, or set
+`CARGO_FLAGS=--locked`. Each script in `tools/` starts with what it does and
+how to run it.
 
 ## License
 
