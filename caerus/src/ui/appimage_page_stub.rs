@@ -17,4 +17,6 @@ impl AppImagePage {
     pub fn widget(&self) -> &gtk::Widget {
         self.widget.upcast_ref()
     }
+
+    pub fn set_narrow(&self, _narrow: bool) {}
 }

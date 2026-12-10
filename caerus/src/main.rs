@@ -23,11 +23,7 @@ fn main() -> glib::ExitCode {
     let app = gtk::Application::new(Some(APP_ID), gio::ApplicationFlags::default());
 
     app.connect_startup(|_app| {
-        gio::resources_register_include!("caerus-icons.gresource")
-            .expect("could not register embedded icons");
-        if let Some(display) = gtk::gdk::Display::default() {
-            gtk::IconTheme::for_display(&display).add_resource_path("/org/voidlinux/caerus/icons");
-        }
+        ui::register_embedded_icons().expect("could not register embedded icons");
         gtk::Window::set_default_icon_name(APP_ID);
     });
 

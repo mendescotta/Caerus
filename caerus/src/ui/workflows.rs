@@ -27,8 +27,6 @@ pub struct Workflows {
     updates: UpdatesPage,
     pub discovery: Discover,
     pub flatpak_page: Option<FlatpakPage>,
-    // Never read: held so the page lives as long as the window.
-    #[allow(dead_code)]
     pub appimage_page: AppImagePage,
     // Never read: held so the page lives as long as the window.
     #[allow(dead_code)]

@@ -27,6 +27,8 @@ pub struct HubApp {
     pub name: String,
     pub description: String,
     pub categories: Vec<String>,
+    /// The first author the feed names.
+    pub author: Option<String>,
     pub license: Option<String>,
     /// The first icon's path below the hub's `database/` directory.
     pub icon: Option<String>,
@@ -96,6 +98,10 @@ fn parse_app(item: &serde_json::Value) -> Option<HubApp> {
             .map(|html| plain_text(&html))
             .unwrap_or_default(),
         categories: strings("categories"),
+        author: item
+            .get("authors")
+            .and_then(|v| v.as_array())
+            .and_then(|authors| authors.iter().find_map(|a| text(a, "name"))),
         license: text(item, "license"),
         icon: strings("icons").into_iter().next(),
         github,
@@ -807,6 +813,7 @@ mod tests {
             name: name.into(),
             description: description.into(),
             categories: categories.iter().map(ToString::to_string).collect(),
+            author: None,
             license: None,
             icon: None,
             github: None,
@@ -819,6 +826,7 @@ mod tests {
         let apps = parse_feed(
             br#"{"items":[
                 {"name":"App","description":"An app","categories":["Utility"],"license":null,
+                 "authors":[{"url":"https://example.com"},{"name":" Ada "},{"name":"Bob"}],
                  "icons":["App/icons/a.png"],
                  "links":[{"type":"GitHub","url":"me/app"},{"type":"Download","url":"https://example.com/dl"}]},
                 {"name":"Plain","links":[{"type":"Download","url":"https://example.com/dl"}]},
@@ -837,6 +845,9 @@ mod tests {
         assert_eq!(apps[0].license, None);
         assert_eq!(apps[0].icon.as_deref(), Some("App/icons/a.png"));
         assert_eq!(apps[0].categories, ["Utility"]);
+        // The first author with a name.
+        assert_eq!(apps[0].author.as_deref(), Some("Ada"));
+        assert_eq!(apps[1].author, None);
         assert_eq!(apps[1].github, None);
         assert_eq!(
             apps[1].project_url.as_deref(),

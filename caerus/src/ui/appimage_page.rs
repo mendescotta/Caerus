@@ -6,6 +6,7 @@
 use crate::backend::appimage::{
     list_integrated, set_launch_options, AppImageApp, AppImageAppObject, AppImageStore,
 };
+use crate::backend::appimage_foreign::{adopt, scan_user, ForeignAppImage};
 use crate::backend::appimage_launch::LaunchOptions;
 use crate::backend::appimage_update::{
     check_update, prepare_update, PreparedUpdate, Release, UpdateCheck, UpdateProgress,
@@ -217,6 +218,12 @@ struct State {
     /// The card currently showing each app. Cards are rebuilt on every
     /// reload; work that finishes later reports to this one.
     cards: RefCell<HashMap<PathBuf, (AppImageApp, WeakCardParts)>>,
+    /// AppImages on this computer that Caerus does not manage.
+    foreign: RefCell<Vec<ForeignAppImage>>,
+    foreign_section: gtk::Box,
+    foreign_rows: gtk::ListBox,
+    /// "empty" or "list".
+    result_stack: gtk::Stack,
 }
 
 impl State {
@@ -224,19 +231,40 @@ impl State {
         let request = self.reload_request.get() + 1;
         self.reload_request.set(request);
         let state = Rc::downgrade(self);
-        run_async(list_integrated, move |result| {
-            let Some(state) = state.upgrade() else { return };
-            if state.reload_request.get() != request {
-                return;
-            }
-            match result {
-                Ok(apps) => {
-                    state.cards.borrow_mut().clear();
-                    state.store.replace_list(apps);
+        run_async(
+            || (list_integrated(), scan_user()),
+            move |result| {
+                let Some(state) = state.upgrade() else { return };
+                if state.reload_request.get() != request {
+                    return;
                 }
-                Err(message) => state.show_error(&message),
-            }
-        });
+                match result {
+                    Ok((apps, foreign)) => {
+                        // The managed apps still show when the scan fails.
+                        let foreign = foreign.unwrap_or_else(|message| {
+                            state.show_error(&format!(
+                                "Could not look for AppImages set up elsewhere: {message}"
+                            ));
+                            Vec::new()
+                        });
+                        state.foreign.replace(foreign);
+                        render_foreign(&state);
+                        state.cards.borrow_mut().clear();
+                        state.store.replace_list(apps);
+                        state.update_view();
+                    }
+                    Err(message) => state.show_error(&message),
+                }
+            },
+        );
+    }
+
+    /// The card grid and the "Not managed by Caerus" section, or the empty
+    /// page when both are empty.
+    fn update_view(&self) {
+        let any = self.store.list().n_items() > 0 || !self.foreign.borrow().is_empty();
+        self.result_stack
+            .set_visible_child_name(if any { "list" } else { "empty" });
     }
 
     fn show_status(&self, message: &str, error: bool) {
@@ -293,6 +321,167 @@ impl State {
             "{name} is still being updated or removed; try again when that finishes"
         ));
     }
+}
+
+/// Fills the "Not managed by Caerus" section.
+fn render_foreign(state: &Rc<State>) {
+    while let Some(row) = state.foreign_rows.first_child() {
+        state.foreign_rows.remove(&row);
+    }
+    let foreign = state.foreign.borrow();
+    for found in foreign.iter() {
+        state.foreign_rows.append(&foreign_row(state, found));
+    }
+    state.foreign_section.set_visible(!foreign.is_empty());
+}
+
+fn foreign_icon(found: &ForeignAppImage) -> gtk::Image {
+    let image = match found.icon.as_deref() {
+        // Loaded lazily, like the managed cards' icons: no decode or file
+        // check on the GTK thread, and a missing file shows GTK's fallback.
+        Some(icon) if Path::new(icon).is_absolute() => {
+            gtk::Image::from_gicon(&gio::FileIcon::new(&gio::File::for_path(icon)))
+        }
+        Some(icon)
+            if gtk::gdk::Display::default()
+                .is_some_and(|display| gtk::IconTheme::for_display(&display).has_icon(icon)) =>
+        {
+            gtk::Image::from_icon_name(icon)
+        }
+        _ => gtk::Image::from_icon_name("application-x-executable"),
+    };
+    image.set_pixel_size(40);
+    image
+}
+
+fn foreign_row(state: &Rc<State>, found: &ForeignAppImage) -> gtk::Widget {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    row.set_margin_start(10);
+    row.set_margin_end(10);
+    row.set_margin_top(8);
+    row.set_margin_bottom(8);
+    row.append(&foreign_icon(found));
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    text.set_hexpand(true);
+    text.set_valign(gtk::Align::Center);
+    let name = gtk::Label::new(Some(&found.name));
+    name.set_xalign(0.0);
+    name.add_css_class("heading");
+    text.append(&name);
+    let path = gtk::Label::new(Some(&found.path.display().to_string()));
+    path.set_xalign(0.0);
+    path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    path.add_css_class("dim-label");
+    path.add_css_class("caption");
+    path.set_tooltip_text(Some(&found.path.display().to_string()));
+    text.append(&path);
+    row.append(&text);
+    let manage = gtk::Button::with_label("Manage with Caerus");
+    manage.set_valign(gtk::Align::Center);
+    let weak = Rc::downgrade(state);
+    let found = found.clone();
+    manage.connect_clicked(move |button| {
+        if let Some(state) = weak.upgrade() {
+            confirm_adopt(&state, button, found.clone());
+        }
+    });
+    row.append(&manage);
+    row.upcast()
+}
+
+/// Asks before taking `found` over, listing every file it changes, then
+/// asks again if the AppImage has to be run to read its launcher.
+fn confirm_adopt(state: &Rc<State>, button: &gtk::Button, found: ForeignAppImage) {
+    let Some(parent) = button.root().and_downcast::<gtk::Window>() else {
+        return;
+    };
+    let plan: Vec<String> = found
+        .plan()
+        .iter()
+        .map(|line| format!("• {line}"))
+        .collect();
+    let ask = gtk::AlertDialog::builder()
+        .modal(true)
+        .message(format!("Manage {} with Caerus?", found.name))
+        .detail(format!(
+            "{}\n\nTrashed files can be restored from the trash.",
+            plan.join("\n")
+        ))
+        .buttons(["Cancel", "Manage"])
+        .cancel_button(0)
+        .default_button(0)
+        .build();
+    let weak = Rc::downgrade(state);
+    let button = button.clone();
+    let parent_ref = parent.downgrade();
+    ask.choose(Some(&parent), gio::Cancellable::NONE, move |choice| {
+        if choice.ok() != Some(1) {
+            return;
+        }
+        button.set_sensitive(false);
+        let path = found.path.clone();
+        run_async(
+            move || crate::backend::appimage::extraction_runs_the_appimage(&path),
+            move |needs_runtime| {
+                let needs_runtime = needs_runtime.unwrap_or(false);
+                if !needs_runtime {
+                    run_adopt(&weak, &button, found, false);
+                    return;
+                }
+                let Some(parent) = parent_ref.upgrade() else {
+                    button.set_sensitive(true);
+                    return;
+                };
+                let ask = gtk::AlertDialog::builder()
+                    .modal(true)
+                    .message("Run this AppImage to read its menu entry?")
+                    .detail(format!(
+                        "Caerus has to start {} to read its menu entry and icon. \
+                         The program runs with your permissions and can reach your \
+                         files and the network. Only continue if you trust where it came from.",
+                        found.path.display()
+                    ))
+                    .buttons(["Cancel", "Run and Continue"])
+                    .cancel_button(0)
+                    .default_button(0)
+                    .build();
+                ask.choose(Some(&parent), gio::Cancellable::NONE, move |choice| {
+                    if choice.ok() == Some(1) {
+                        run_adopt(&weak, &button, found, true);
+                    } else {
+                        button.set_sensitive(true);
+                    }
+                });
+            },
+        );
+    });
+}
+
+fn run_adopt(
+    state: &std::rc::Weak<State>,
+    button: &gtk::Button,
+    found: ForeignAppImage,
+    allow_runtime: bool,
+) {
+    let state = state.clone();
+    let button = button.clone();
+    run_async(
+        move || adopt(&found, allow_runtime),
+        move |result| {
+            button.set_sensitive(true);
+            let Some(state) = state.upgrade() else { return };
+            match result.and_then(|r| r) {
+                Ok(adopted) if adopted.warnings.is_empty() => state.clear_error(),
+                Ok(adopted) => state.show_error(&format!(
+                    "{} is managed by Caerus now, but: {}",
+                    adopted.app.name,
+                    adopted.warnings.join("; ")
+                )),
+                Err(e) => state.show_error(&e),
+            }
+            state.reload();
+        },
+    );
 }
 
 fn apps_of(list: &gio::ListStore) -> Vec<AppImageApp> {
@@ -1069,8 +1258,7 @@ struct Inner {
     // lives as long as the page; the cards only hold it weakly.
     #[allow(dead_code)]
     state: Rc<State>,
-    // Held like `state`: the view's own handlers only hold it weakly.
-    #[allow(dead_code)]
+    // Also keeps the view alive: its own handlers only hold it weakly.
     hub: HubView,
 }
 
@@ -1113,6 +1301,27 @@ impl AppImagePage {
         toolbar.append(&status_label);
         widget.append(&toolbar);
 
+        let result_stack = gtk::Stack::new();
+        result_stack.set_vexpand(true);
+        let foreign_section = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        foreign_section.set_margin_top(18);
+        foreign_section.set_visible(false);
+        let foreign_title = crate::ui::discover::heading("Not managed by Caerus");
+        foreign_section.append(&foreign_title);
+        let foreign_note = gtk::Label::new(Some(
+            "AppImages set up by another tool or by hand, found in ~/Applications, \
+             ~/AppImages, ~/.local/bin, ~/Downloads and your menu entries. \
+             Managing one with Caerus gives it updates and launch options.",
+        ));
+        foreign_note.set_xalign(0.0);
+        foreign_note.set_wrap(true);
+        foreign_note.add_css_class("dim-label");
+        foreign_section.append(&foreign_note);
+        let foreign_rows = gtk::ListBox::new();
+        foreign_rows.set_selection_mode(gtk::SelectionMode::None);
+        foreign_rows.add_css_class("boxed-list");
+        foreign_section.append(&foreign_rows);
+
         let state = Rc::new(State {
             store: store.clone(),
             status_label,
@@ -1120,6 +1329,10 @@ impl AppImagePage {
             busy: BusyIds::default(),
             checks: RefCell::default(),
             cards: RefCell::default(),
+            foreign: RefCell::default(),
+            foreign_section: foreign_section.clone(),
+            foreign_rows,
+            result_stack: result_stack.clone(),
         });
 
         {
@@ -1146,9 +1359,6 @@ impl AppImagePage {
             });
         }
 
-        let result_stack = gtk::Stack::new();
-        result_stack.set_vexpand(true);
-
         let empty = gtk::Box::new(gtk::Orientation::Vertical, 8);
         empty.set_vexpand(true);
         empty.set_valign(gtk::Align::Center);
@@ -1168,12 +1378,15 @@ impl AppImagePage {
                 }
             });
         }
+        let installed_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        installed_box.append(&cards);
+        installed_box.append(&foreign_section);
         let scroller = gtk::ScrolledWindow::new();
         scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        scroller.set_child(Some(&cards));
+        scroller.set_child(Some(&installed_box));
         result_stack.add_named(&scroller, Some("list"));
         let list = store.list();
-        result_stack.set_visible_child_name(if list.n_items() == 0 { "empty" } else { "list" });
+        state.update_view();
 
         let hub = {
             let state_for_install = Rc::downgrade(&state);
@@ -1239,16 +1452,11 @@ impl AppImagePage {
             // Weak: the list owns this handler, and result_stack owns the
             // FlowBox bound to the list — a strong capture would keep the
             // whole page alive after it's dropped.
-            let result_stack = result_stack.downgrade();
-            list.connect_items_changed(move |list, _, _, _| {
-                let Some(result_stack) = result_stack.upgrade() else {
-                    return;
-                };
-                result_stack.set_visible_child_name(if list.n_items() == 0 {
-                    "empty"
-                } else {
-                    "list"
-                });
+            let state = Rc::downgrade(&state);
+            list.connect_items_changed(move |_, _, _, _| {
+                if let Some(state) = state.upgrade() {
+                    state.update_view();
+                }
             });
         }
 
@@ -1259,6 +1467,10 @@ impl AppImagePage {
 
     pub fn widget(&self) -> &gtk::Widget {
         self.inner.widget.upcast_ref()
+    }
+
+    pub fn set_narrow(&self, narrow: bool) {
+        self.inner.hub.set_narrow(narrow);
     }
 }
 
@@ -1452,6 +1664,21 @@ mod tests {
             for app in apps {
                 list.append(&AppImageAppObject::new(app));
             }
+            state.foreign.replace(vec![
+                ForeignAppImage {
+                    path: "/home/me/AppImages/tiled.appimage".into(),
+                    name: "Tiled".into(),
+                    icon: Some("accessories-text-editor".into()),
+                    ..ForeignAppImage::default()
+                },
+                ForeignAppImage {
+                    path: "/home/me/Applications/ladybird-2026.48.1-Linux-x86_64.AppImage".into(),
+                    name: "Ladybird".into(),
+                    ..ForeignAppImage::default()
+                },
+            ]);
+            render_foreign(&state);
+            state.update_view();
             let window = gtk::Window::new();
             let css = gtk::CssProvider::new();
             css.load_from_string(include_str!("style.css"));
@@ -1460,7 +1687,7 @@ mod tests {
                 &css,
                 gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
             );
-            window.set_default_size(1180, 560);
+            window.set_default_size(1180, 1320);
             window.set_child(Some(page.widget()));
             window.present();
             let context = glib::MainContext::default();
