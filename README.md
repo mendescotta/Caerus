@@ -60,7 +60,11 @@ Discover groups applications available from your enabled repositories:
   files), entirely user-scope: desktop entry and icon extraction into
   `~/Applications`/`~/.local/share`, with GitHub-release update checking
   and per-app launch options (extra arguments and environment variables,
-  written into the launcher's `Exec=` lines)
+  written into the launcher's `Exec=` lines). AppImages set up by another
+  tool (such as Gear Lever) or by hand are listed as "Not managed by Caerus"
+  and can be taken over: Caerus moves the file into `~/Applications`,
+  repoints links and hidden URL-handler launchers, and trashes the old
+  launcher, after showing every file it will change
 - Firmware updates through fwupd: a device list with an "update available"
   badge, details with the available releases and an LVFS "read more" link
   (http(s) only), live updates from the daemon's signals, a stale-metadata
