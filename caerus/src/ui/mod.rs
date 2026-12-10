@@ -47,6 +47,16 @@ pub mod catalog;
 pub mod discover;
 pub mod workflows;
 
+/// Makes the symbolic icons compiled into Caerus available to the default
+/// display's icon theme, so they show whatever icon theme is active.
+pub fn register_embedded_icons() -> Result<(), gtk::glib::Error> {
+    gtk::gio::resources_register_include!("caerus-icons.gresource")?;
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::IconTheme::for_display(&display).add_resource_path("/org/voidlinux/caerus/icons");
+    }
+    Ok(())
+}
+
 /// Runs `test` on the one thread GTK was initialized on. GTK refuses to be
 /// initialized from a second thread, and the test harness runs each test on
 /// its own thread even with `--test-threads=1`, so every GTK test goes
@@ -67,6 +77,10 @@ pub(crate) fn run_on_gtk_thread(test: impl FnOnce() + Send + 'static) {
             #[cfg(feature = "adwaita")]
             let init =
                 init.and_then(|()| adw::init().map_err(|e| format!("libadwaita init failed: {e}")));
+            // Resolve icons the way the application does.
+            let init = init.and_then(|()| {
+                register_embedded_icons().map_err(|e| format!("embedded icons: {e}"))
+            });
             for (job, reply) in jobs {
                 let outcome = match &init {
                     Ok(()) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)),

@@ -99,12 +99,12 @@ pub fn appimage_available() -> bool {
     true
 }
 
-fn data_home() -> PathBuf {
+pub(crate) fn data_home() -> PathBuf {
     crate::backend::user_dirs::xdg_home("XDG_DATA_HOME", ".local/share")
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn applications_dir() -> PathBuf {
+pub(crate) fn applications_dir() -> PathBuf {
     data_home().join("applications")
 }
 
@@ -112,7 +112,7 @@ fn icons_dir() -> PathBuf {
     data_home().join("icons/hicolor/scalable/apps")
 }
 
-fn home_applications_dir() -> PathBuf {
+pub(crate) fn home_applications_dir() -> PathBuf {
     std::env::var_os("HOME").map_or_else(
         || PathBuf::from("Applications"),
         |h| PathBuf::from(h).join("Applications"),
@@ -531,7 +531,7 @@ const EXTRACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120)
 /// the AppImage magic `AI` and a type byte of 1 or 2 at offset 8. Test
 /// builds also accept `#!` scripts, which the test suite uses as stand-in
 /// runtimes.
-fn has_appimage_magic(path: &Path) -> bool {
+pub(crate) fn has_appimage_magic(path: &Path) -> bool {
     use std::io::Read;
     let mut header = [0u8; 11];
     let Ok(()) = std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)) else {
@@ -1469,7 +1469,7 @@ pub fn list_integrated() -> Vec<AppImageApp> {
         .collect()
 }
 
-fn trash_or_delete(path: &Path) -> Result<(), String> {
+pub(crate) fn trash_or_delete(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Ok(());
     }
@@ -1600,7 +1600,7 @@ impl Default for AppImageStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1816,7 +1816,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    struct TestEnv {
+    pub(crate) struct TestEnv {
         root: PathBuf,
         prev_home: Option<std::ffi::OsString>,
         prev_xdg: Option<std::ffi::OsString>,
@@ -1824,7 +1824,7 @@ mod tests {
     }
 
     impl TestEnv {
-        fn new(tag: &str) -> Self {
+        pub(crate) fn new(tag: &str) -> Self {
             let root = std::env::temp_dir()
                 .join(format!("caerus-appimage-test-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
@@ -1864,7 +1864,7 @@ mod tests {
         }
     }
 
-    fn write_fixture_appimage(path: &Path, desktop_body: &str) {
+    pub(crate) fn write_fixture_appimage(path: &Path, desktop_body: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let script = format!(
             "#!/bin/sh\ncase \"$1\" in\n  --appimage-extract)\n    mkdir -p squashfs-root\n    cat > squashfs-root/app.desktop <<'DESKTOP_EOF'\n{desktop_body}\nDESKTOP_EOF\n    printf 'PNGFAKE' > squashfs-root/icon.png\n    ;;\n  *) exit 1 ;;\nesac\n"
@@ -1873,7 +1873,7 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    const DESKTOP_WITH_ICON: &str =
+    pub(crate) const DESKTOP_WITH_ICON: &str =
         "[Desktop Entry]\nType=Application\nName=Fixture App\nIcon=icon\nExec=AppRun\n";
     const DESKTOP_WITHOUT_ICON: &str =
         "[Desktop Entry]\nType=Application\nName=Fixture App\nExec=AppRun\n";

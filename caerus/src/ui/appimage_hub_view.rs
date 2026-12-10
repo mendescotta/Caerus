@@ -11,7 +11,8 @@ use crate::backend::appimage_hub::{
 use crate::backend::appimage_update::{fetch_release, ReleaseAsset, UpdateProgress};
 use crate::ui::dialog_util::run_async;
 use crate::ui::discover::{
-    back_button, clamped_page, clear_flow, grid, heading, symbolic_or_fallback, tile, AppCard,
+    back_button, clamped_page, clear_flow, grid, heading, set_store_columns, symbolic_or_fallback,
+    tile, AppCard,
 };
 use crate::ui::widgets::link_or_text;
 use gio::prelude::*;
@@ -302,8 +303,12 @@ impl WeakHubView {
     }
 }
 
-/// The line under a card's name: the app's categories, else its repository.
+/// The line under a card's name: its author, as Flatpak cards name the
+/// developer, else its categories, else its repository.
 fn card_subtitle(app: &HubApp) -> String {
+    if let Some(author) = &app.author {
+        return author.clone();
+    }
     if !app.categories.is_empty() {
         return app.categories.join(", ");
     }
@@ -321,10 +326,16 @@ fn detail_tiles(app: &HubApp) -> Vec<(&'static str, String, &'static str)> {
     };
     let mut tiles = vec![("network-server-symbolic", source, "Source")];
     if let Some(license) = app.license.as_ref().filter(|l| !l.is_empty()) {
-        tiles.push(("emblem-documents-symbolic", license.clone(), "License"));
+        tiles.push(("text-x-generic-symbolic", license.clone(), "License"));
     }
     if let Some(category) = app.categories.first() {
-        tiles.push(("view-grid-symbolic", category.clone(), "Category"));
+        // The section's own symbol, as on Discover's app pages.
+        let section = hub_section(app);
+        let icon = SECTIONS
+            .iter()
+            .find(|(name, ..)| *name == section)
+            .map_or("view-grid-symbolic", |(_, _, icon, _)| icon);
+        tiles.push((icon, category.clone(), "Category"));
     }
     tiles
 }
@@ -688,7 +699,20 @@ impl HubView {
         }
         update_results(&inner);
         show_list(&inner);
-        Self { inner }
+        let view = Self { inner };
+        view.set_narrow(false);
+        view
+    }
+
+    /// Matches the columns to the window width, as Discover does.
+    pub fn set_narrow(&self, narrow: bool) {
+        let inner = &self.inner;
+        set_store_columns(
+            narrow,
+            &[&inner.explore.installed, &inner.explore.spotlight],
+            &inner.explore.categories,
+            &inner.page.tiles,
+        );
     }
 
     pub fn widget(&self) -> &gtk::Widget {
@@ -997,6 +1021,7 @@ fn pump_icons(inner: &Rc<Inner>) {
                     name: String::new(),
                     description: String::new(),
                     categories: Vec::new(),
+                    author: None,
                     license: None,
                     icon: Some(icon),
                     github: None,
@@ -1545,6 +1570,7 @@ mod tests {
             name: "App".into(),
             description: String::new(),
             categories: Vec::new(),
+            author: None,
             license: None,
             icon: None,
             github: github.map(|(o, r)| (o.into(), r.into())),
@@ -1650,11 +1676,13 @@ mod tests {
     }
 
     #[test]
-    fn cards_name_the_categories_or_the_repository() {
+    fn cards_name_the_author_or_the_categories_or_the_repository() {
         let mut app = hub(Some(("me", "app")));
         assert_eq!(card_subtitle(&app), "me/app");
         app.categories = vec!["Graphics".into(), "Utility".into()];
         assert_eq!(card_subtitle(&app), "Graphics, Utility");
+        app.author = Some("Ada".into());
+        assert_eq!(card_subtitle(&app), "Ada");
         assert_eq!(card_subtitle(&hub(None)), "AppImageHub");
     }
 
@@ -1679,8 +1707,12 @@ mod tests {
                     "GitHub · me/app".to_string(),
                     "Source"
                 ),
-                ("emblem-documents-symbolic", "MIT".to_string(), "License"),
-                ("view-grid-symbolic", "Graphics".to_string(), "Category"),
+                ("text-x-generic-symbolic", "MIT".to_string(), "License"),
+                (
+                    "image-x-generic-symbolic",
+                    "Graphics".to_string(),
+                    "Category"
+                ),
             ]
         );
         assert_eq!(
