@@ -3147,6 +3147,10 @@ fn update_adaptive_layout(state: &Rc<WindowState>, width: i32) {
         .set_width_request(if narrow { 140 } else { 180 });
     state.pkg_list.set_narrow(narrow);
     state.workflows.discovery.set_narrow(narrow);
+    if let Some(page) = &state.workflows.flatpak_page {
+        page.set_narrow(narrow);
+    }
+    state.workflows.appimage_page.set_narrow(narrow);
     if state.narrow.replace(narrow) != narrow {
         let detail = state.detail_pane.widget();
         // The header holds navigation on desktop; narrow windows use a bottom bar.

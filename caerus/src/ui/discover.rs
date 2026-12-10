@@ -163,18 +163,107 @@ pub(super) fn grid(columns: u32) -> gtk::FlowBox {
     grid
 }
 
-/// A width-limited, centered column inside a vertical scroller.
+/// A centered column, `CONTENT_WIDTH` wide where the window allows, inside a
+/// vertical scroller. Discover, the Flatpak store and the AppImage catalogue
+/// all use it, so their pages keep one width whatever their text. Narrower
+/// windows give the column all their width; it never raises the window's
+/// minimum width the way a width request would.
 pub(super) fn clamped_page(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
     let clamp = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    clamp.set_halign(gtk::Align::Center);
-    clamp.set_hexpand(true);
     clamp.add_css_class("discover-clamp");
     clamp.append(child);
+    let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    frame.set_hexpand(true);
+    frame.set_layout_manager(Some(clamp::ClampLayout::new(CONTENT_WIDTH)));
+    frame.append(&clamp);
     let scroller = gtk::ScrolledWindow::new();
     scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     scroller.set_vexpand(true);
-    scroller.set_child(Some(&clamp));
+    scroller.set_child(Some(&frame));
     scroller
+}
+
+/// Lays out a single child centered and at most `max` pixels wide, never
+/// narrower than the child's minimum.
+mod clamp {
+    use gtk::glib;
+    use gtk::prelude::*;
+    use gtk::subclass::prelude::*;
+
+    glib::wrapper! {
+        pub struct ClampLayout(ObjectSubclass<imp::ClampLayout>) @extends gtk::LayoutManager;
+    }
+
+    impl ClampLayout {
+        pub fn new(max: i32) -> Self {
+            let layout: Self = glib::Object::new();
+            layout.imp().max.set(max);
+            layout
+        }
+    }
+
+    mod imp {
+        use super::*;
+        use std::cell::Cell;
+
+        #[derive(Default)]
+        pub struct ClampLayout {
+            pub max: Cell<i32>,
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for ClampLayout {
+            const NAME: &'static str = "CaerusClampLayout";
+            type Type = super::ClampLayout;
+            type ParentType = gtk::LayoutManager;
+        }
+
+        impl ObjectImpl for ClampLayout {}
+
+        impl ClampLayout {
+            fn child_width(&self, child: &gtk::Widget, available: i32) -> i32 {
+                let (min, ..) = child.measure(gtk::Orientation::Horizontal, -1);
+                available.min(self.max.get()).max(min)
+            }
+        }
+
+        impl LayoutManagerImpl for ClampLayout {
+            fn request_mode(&self, _widget: &gtk::Widget) -> gtk::SizeRequestMode {
+                gtk::SizeRequestMode::HeightForWidth
+            }
+
+            fn measure(
+                &self,
+                widget: &gtk::Widget,
+                orientation: gtk::Orientation,
+                for_size: i32,
+            ) -> (i32, i32, i32, i32) {
+                let Some(child) = widget.first_child().filter(WidgetExt::should_layout) else {
+                    return (0, 0, -1, -1);
+                };
+                if orientation == gtk::Orientation::Horizontal {
+                    let (min, natural, ..) = child.measure(orientation, -1);
+                    return (min, natural.min(self.max.get()).max(min), -1, -1);
+                }
+                let width = if for_size < 0 {
+                    -1
+                } else {
+                    self.child_width(&child, for_size)
+                };
+                let (min, natural, ..) = child.measure(orientation, width);
+                (min, natural, -1, -1)
+            }
+
+            fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, _baseline: i32) {
+                let Some(child) = widget.first_child().filter(WidgetExt::should_layout) else {
+                    return;
+                };
+                let child_width = self.child_width(&child, width);
+                let x = ((width - child_width) / 2).max(0);
+                child.size_allocate(&gtk::Allocation::new(x, 0, child_width, height), -1);
+            }
+        }
+    }
 }
 
 pub(super) fn back_button(label: &str) -> gtk::Button {
@@ -442,7 +531,7 @@ impl Discover {
             store: RefCell::new(None),
             on_marks_changed: RefCell::new(None),
         });
-        set_content_width(&inner);
+        set_columns(&inner);
 
         let weak = Rc::downgrade(&inner);
         inner.root.connect_map(move |_| {
@@ -507,7 +596,7 @@ impl Discover {
 
     pub fn set_narrow(&self, narrow: bool) {
         if self.inner.narrow.replace(narrow) != narrow {
-            set_content_width(&self.inner);
+            set_columns(&self.inner);
         }
     }
 
@@ -602,39 +691,32 @@ impl Discover {
     }
 }
 
-fn set_content_width(inner: &Inner) {
-    let narrow = inner.narrow.get();
-    for page in ["explore", "category", "app"] {
-        let clamp = inner
-            .root
-            .child_by_name(page)
-            .and_downcast::<gtk::ScrolledWindow>()
-            .and_then(|scroller| scroller.child())
-            .and_then(|viewport| viewport.first_child());
-        if let Some(clamp) = clamp {
-            clamp.set_width_request(if narrow { -1 } else { CONTENT_WIDTH });
-            clamp.set_halign(if narrow {
-                gtk::Align::Fill
-            } else {
-                gtk::Align::Center
-            });
-        }
+fn set_columns(inner: &Inner) {
+    set_store_columns(
+        inner.narrow.get(),
+        &[&inner.recommended, &inner.category_grid],
+        &inner.categories,
+        &inner.app.tiles,
+    );
+}
+
+/// Columns shared by Discover, the Flatpak store and the AppImage catalogue:
+/// app cards, category tiles and an app page's info tiles, by window width.
+pub(super) fn set_store_columns(
+    narrow: bool,
+    cards: &[&gtk::FlowBox],
+    categories: &gtk::FlowBox,
+    tiles: &gtk::FlowBox,
+) {
+    let fix = |flow: &gtk::FlowBox, columns: u32| {
+        flow.set_min_children_per_line(columns);
+        flow.set_max_children_per_line(columns);
+    };
+    for flow in cards {
+        fix(flow, if narrow { 1 } else { 3 });
     }
-    let columns = if narrow { 2 } else { 3 };
-    inner.categories.set_max_children_per_line(columns);
-    inner.categories.set_min_children_per_line(columns);
-    for flow in [&inner.recommended, &inner.category_grid] {
-        flow.set_max_children_per_line(if narrow { 1 } else { 3 });
-        flow.set_min_children_per_line(if narrow { 1 } else { 3 });
-    }
-    inner
-        .app
-        .tiles
-        .set_max_children_per_line(if narrow { 2 } else { 4 });
-    inner
-        .app
-        .tiles
-        .set_min_children_per_line(if narrow { 2 } else { 4 });
+    fix(categories, if narrow { 2 } else { 3 });
+    fix(tiles, if narrow { 2 } else { 4 });
 }
 
 fn render_if_visible(inner: &Rc<Inner>) {

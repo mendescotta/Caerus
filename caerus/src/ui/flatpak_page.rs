@@ -169,6 +169,7 @@ struct Inner {
     // page; the row handlers hold their own clones.
     #[allow(dead_code)]
     store: FlatpakStore,
+    view: crate::ui::flatpak_store::StoreView,
 }
 
 #[derive(Clone)]
@@ -423,12 +424,17 @@ impl FlatpakPage {
                 widget,
                 guard,
                 store,
+                view,
             }),
         }
     }
 
     pub fn widget(&self) -> &gtk::Widget {
         self.inner.widget.upcast_ref()
+    }
+
+    pub fn set_narrow(&self, narrow: bool) {
+        self.inner.view.set_narrow(narrow);
     }
 
     /// Installs the window's busy-state hooks for system-scope actions

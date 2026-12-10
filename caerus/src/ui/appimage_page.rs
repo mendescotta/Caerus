@@ -1258,8 +1258,7 @@ struct Inner {
     // lives as long as the page; the cards only hold it weakly.
     #[allow(dead_code)]
     state: Rc<State>,
-    // Held like `state`: the view's own handlers only hold it weakly.
-    #[allow(dead_code)]
+    // Also keeps the view alive: its own handlers only hold it weakly.
     hub: HubView,
 }
 
@@ -1468,6 +1467,10 @@ impl AppImagePage {
 
     pub fn widget(&self) -> &gtk::Widget {
         self.inner.widget.upcast_ref()
+    }
+
+    pub fn set_narrow(&self, narrow: bool) {
+        self.inner.hub.set_narrow(narrow);
     }
 }
 

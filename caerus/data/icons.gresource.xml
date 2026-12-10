@@ -2,14 +2,17 @@
 <gresources>
   <gresource prefix="/org/voidlinux/caerus/icons">
     <file>scalable/actions/document-open-recent-symbolic.svg</file>
+    <file>scalable/actions/document-save-symbolic.svg</file>
     <file>scalable/actions/download-only-symbolic.svg</file>
     <file>scalable/actions/edit-clear-all-symbolic.svg</file>
     <file>scalable/actions/edit-clear-symbolic.svg</file>
     <file>scalable/actions/edit-delete-symbolic.svg</file>
     <file>scalable/actions/edit-find-symbolic.svg</file>
+    <file>scalable/actions/go-previous-symbolic.svg</file>
     <file>scalable/actions/hold-symbolic.svg</file>
     <file>scalable/actions/list-add-symbolic.svg</file>
     <file>scalable/actions/list-remove-symbolic.svg</file>
+    <file>scalable/actions/mail-send-symbolic.svg</file>
     <file>scalable/actions/mark-auto-symbolic.svg</file>
     <file>scalable/actions/mark-manual-symbolic.svg</file>
     <file>scalable/actions/media-playback-pause-symbolic.svg</file>
@@ -22,14 +25,40 @@
     <file>scalable/actions/sidebar-show-right-symbolic.svg</file>
     <file>scalable/actions/sidebar-show-symbolic.svg</file>
     <file>scalable/actions/unhold-symbolic.svg</file>
+    <file>scalable/actions/view-grid-symbolic.svg</file>
     <file>scalable/actions/view-list-symbolic.svg</file>
+    <file>scalable/actions/view-more-symbolic.svg</file>
     <file>scalable/actions/view-refresh-symbolic.svg</file>
+    <file>scalable/apps/accessories-calculator-symbolic.svg</file>
+    <file>scalable/apps/accessories-dictionary-symbolic.svg</file>
     <file>scalable/apps/org.voidlinux.caerus.svg</file>
+    <file>scalable/apps/system-users-symbolic.svg</file>
+    <file>scalable/apps/text-editor-symbolic.svg</file>
+    <file>scalable/apps/utilities-terminal-symbolic.svg</file>
+    <file>scalable/apps/web-browser-symbolic.svg</file>
+    <file>scalable/categories/applications-engineering-symbolic.svg</file>
+    <file>scalable/categories/applications-games-symbolic.svg</file>
+    <file>scalable/categories/applications-science-symbolic.svg</file>
     <file>scalable/categories/applications-system-symbolic.svg</file>
     <file>scalable/categories/applications-utilities-symbolic.svg</file>
+    <file>scalable/categories/preferences-desktop-accessibility-symbolic.svg</file>
+    <file>scalable/categories/preferences-desktop-appearance-symbolic.svg</file>
+    <file>scalable/devices/camera-photo-symbolic.svg</file>
+    <file>scalable/devices/computer-symbolic.svg</file>
+    <file>scalable/devices/drive-harddisk-symbolic.svg</file>
+    <file>scalable/devices/input-gaming-symbolic.svg</file>
+    <file>scalable/devices/printer-symbolic.svg</file>
     <file>scalable/mimetypes/application-x-firmware-symbolic.svg</file>
+    <file>scalable/mimetypes/audio-x-generic-symbolic.svg</file>
+    <file>scalable/mimetypes/image-x-generic-symbolic.svg</file>
     <file>scalable/mimetypes/package-x-generic-symbolic.svg</file>
+    <file>scalable/mimetypes/text-x-generic-symbolic.svg</file>
+    <file>scalable/mimetypes/video-x-generic-symbolic.svg</file>
+    <file>scalable/mimetypes/x-office-calendar-symbolic.svg</file>
+    <file>scalable/mimetypes/x-office-document-symbolic.svg</file>
+    <file>scalable/mimetypes/x-office-drawing-symbolic.svg</file>
     <file>scalable/places/network-server-symbolic.svg</file>
+    <file>scalable/places/network-workgroup-symbolic.svg</file>
     <file>scalable/places/user-trash-symbolic.svg</file>
     <file>scalable/status/dialog-warning-symbolic.svg</file>
     <file>scalable/status/security-high-symbolic.svg</file>
