@@ -270,9 +270,11 @@ pub fn scan(places: &Places, managed: &[PathBuf]) -> Result<Vec<ForeignAppImage>
             continue;
         }
         let icon = main_group_value(&contents, "Icon").map(|i| unescape_value(&i));
-        // Only an icon file kept beside the AppImage, or one folder down
-        // (Gear Lever's `.icons`), goes with it; theme icons may be shared,
-        // even when the AppImage sits above a theme folder.
+        // Only an icon file kept beside the AppImage, or in a hidden folder
+        // beside it (Gear Lever's `.icons`), goes with it. Icons in other
+        // folders (`~/Pictures` beside an AppImage in the home folder) and
+        // theme icons may be shared, even when the AppImage sits above a
+        // theme folder.
         let icon_file = icon
             .as_deref()
             .map(Path::new)
@@ -281,7 +283,13 @@ pub fn scan(places: &Places, managed: &[PathBuf]) -> Result<Vec<ForeignAppImage>
             .filter(|p| {
                 let dir = real.parent();
                 let folder = p.parent();
-                (folder == dir || folder.and_then(Path::parent) == dir)
+                let hidden_folder = folder.is_some_and(|f| {
+                    f.parent() == dir
+                        && f.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with('.'))
+                });
+                (folder == dir || hidden_folder)
                     && !icon_themes.iter().any(|theme| p.starts_with(theme))
             });
         if let Some(file) = icon_file {
@@ -809,6 +817,7 @@ mod tests {
         let theme_icons = [
             root.join(".icons/loose.png"),
             root.join("share/icons/hicolor/256x256/apps/loose.png"),
+            root.join("Pictures/loose.png"),
         ];
         for (n, icon) in theme_icons.iter().enumerate() {
             std::fs::create_dir_all(icon.parent().unwrap()).unwrap();
@@ -863,8 +872,11 @@ mod tests {
             [places.applications.join("ladybird-handler.desktop")]
         );
         let in_home = &found[1];
-        assert_eq!(in_home.launchers.len(), 2);
-        assert!(in_home.icon_files.is_empty(), "theme icons are left alone");
+        assert_eq!(in_home.launchers.len(), 3);
+        assert!(
+            in_home.icon_files.is_empty(),
+            "theme icons and other folders' icons are left alone"
+        );
         let tiled = &found[3];
         assert_eq!(tiled.launchers, [places.applications.join("tiled.desktop")]);
         assert_eq!(
