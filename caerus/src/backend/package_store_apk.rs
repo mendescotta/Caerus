@@ -1328,10 +1328,17 @@ fn parse_simulation(
         expected_total = Some(total);
         let (verb, package) = rest.trim().split_once(' ')?;
         let (name, version) = package.split_once(' ')?;
+        // A package pinned to a tagged repository prints as "name@tag".
+        let name = match name.split_once('@') {
+            Some((name, tag)) if safe(tag) => name,
+            Some(_) => return None,
+            None => name,
+        };
         let action = match verb {
             "Installing" => TransAction::Install,
             "Upgrading" | "Downgrading" => TransAction::Update,
-            "Reinstalling" => TransAction::Reinstall,
+            // "Replacing" swaps in another build of the same version.
+            "Reinstalling" | "Replacing" => TransAction::Reinstall,
             "Purging" | "Removing" => TransAction::Remove,
             _ => return None,
         };
@@ -1596,6 +1603,80 @@ mod tests {
         // Padding does not let a row skip or repeat its place in the plan.
         let skipped = output.replace("( 2/12)", "( 3/12)");
         assert!(parse_simulation(&skipped).is_none());
+    }
+
+    /// A plan of `total` installs in apk-tools v3's layout, where the ordinal
+    /// is padded to the total's width, or v2's, where it is not.
+    fn numbered_plan(total: usize, padded: bool) -> String {
+        let width = if padded { total.to_string().len() } else { 0 };
+        (1..=total)
+            .map(|i| format!("({i:>width$}/{total}) Installing pkg{i} (1.{i}-r0)\n"))
+            .chain(["OK: 312.5 MiB in 225 packages\n".to_string()])
+            .collect()
+    }
+
+    #[test]
+    fn plans_of_every_size_are_read_padded_or_not() {
+        for total in [1, 9, 10, 99, 100, 120, 1000] {
+            for padded in [true, false] {
+                let output = numbered_plan(total, padded);
+                let plan = parse_simulation(&output)
+                    .unwrap_or_else(|| panic!("{total} rows, padded: {padded}"));
+                assert_eq!(plan.len(), total);
+                assert_eq!(plan[total - 1].0, format!("pkg{total}"));
+            }
+        }
+        assert!(numbered_plan(120, true).starts_with("(  1/120) Installing pkg1"));
+        assert!(numbered_plan(120, true).contains("( 99/120) Installing pkg99"));
+        // A plan cut short after its padded rows is still refused.
+        let output = numbered_plan(120, true);
+        let truncated: String = output.lines().take(100).map(|l| format!("{l}\n")).collect();
+        assert!(parse_simulation(&truncated).is_none());
+    }
+
+    #[test]
+    fn replacements_downgrades_and_tagged_packages_are_read() {
+        use crate::backend::transaction_preview::TransAction;
+        let output = "( 1/10) Installing dep (1.0-r0)\n\
+            ( 2/10) Upgrading app (2.0-r0 -> 3.0-r0)\n\
+            ( 3/10) Downgrading lib (2.0-r0 -> 1.9-r0)\n\
+            ( 4/10) Replacing musl (1.2.5-r0 -> 1.2.5-r0)\n\
+            ( 5/10) Reinstalling busybox (1.37.0-r0)\n\
+            ( 6/10) Purging old (1.0-r0)\n\
+            ( 7/10) Upgrading edge-tool@testing (0.1-r0 -> 0.2-r0)\n\
+            ( 8/10) Installing new-tool@community (4.0-r1)\n\
+            ( 9/10) Installing py3-foo (1.0-r0)\n\
+            (10/10) Installing g++ (14.2.0-r4)\n\
+            OK: 312.5 MiB in 225 packages\n";
+        let plan = parse_simulation(output).unwrap();
+        let rows: Vec<_> = plan
+            .iter()
+            .map(|(name, version, action)| (name.as_str(), version.as_str(), *action))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("dep", "1.0-r0", TransAction::Install),
+                ("app", "3.0-r0", TransAction::Update),
+                ("lib", "1.9-r0", TransAction::Update),
+                ("musl", "1.2.5-r0", TransAction::Reinstall),
+                ("busybox", "1.37.0-r0", TransAction::Reinstall),
+                ("old", "1.0-r0", TransAction::Remove),
+                ("edge-tool", "0.2-r0", TransAction::Update),
+                ("new-tool", "4.0-r1", TransAction::Install),
+                ("py3-foo", "1.0-r0", TransAction::Install),
+                ("g++", "14.2.0-r4", TransAction::Install),
+            ]
+        );
+        // Rows the parser cannot price leave the whole plan unconfirmable.
+        for row in [
+            "(1/1) Updating pinning app@testing (1.0-r0)\n",
+            "(1/1) [APK unavailable, skipped] Reinstalling app (1.0-r0)\n",
+            "(1/1) Installing app@ (1.0-r0)\n",
+            "(1/1) Installing app@a/b (1.0-r0)\n",
+        ] {
+            assert!(parse_simulation(row).is_none(), "{row}");
+        }
     }
 
     #[test]
