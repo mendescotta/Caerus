@@ -355,13 +355,14 @@ fn repoint_handler(handler: &Path, program: &str, new: &Path) -> Result<(), Stri
     let rewritten: Vec<String> = contents
         .lines()
         .map(|line| {
-            let key = line.split_once('=').map(|(k, _)| k.trim());
-            if matches!(key, Some("Exec" | "TryExec")) && line.contains(program) {
-                changed = true;
-                line.replace(program, new_text)
-            } else {
-                line.to_string()
-            }
+            let rewritten = line.split_once('=').and_then(|(key, value)| {
+                matches!(key.trim(), "Exec" | "TryExec")
+                    .then(|| replace_program(value, program, new_text))
+                    .flatten()
+                    .map(|value| format!("{key}={value}"))
+            });
+            changed |= rewritten.is_some();
+            rewritten.unwrap_or_else(|| line.to_string())
         })
         .collect();
     if !changed {
@@ -383,6 +384,32 @@ fn repoint_handler(handler: &Path, program: &str, new: &Path) -> Result<(), Stri
             let _ = std::fs::remove_file(&temp);
             format!("could not update {}: {e}", handler.display())
         })
+}
+
+/// `value` (an `Exec=` or `TryExec=` value) with its first whole argument
+/// that is `program`, bare or in double quotes, replaced by `new`: that is
+/// the program it starts, since `env` options and `NAME=value` assignments
+/// before it are not whole arguments equal to an absolute path. Later
+/// arguments that contain the same text (`--profile=/a/app-profile`, or
+/// `/a/app` passed again) stay as they are.
+fn replace_program(value: &str, program: &str, new: &str) -> Option<String> {
+    let at_start = |i: usize| {
+        value[..i]
+            .chars()
+            .next_back()
+            .is_none_or(char::is_whitespace)
+    };
+    let at_end = |i: usize| value[i..].chars().next().is_none_or(char::is_whitespace);
+    value.match_indices(program).find_map(|(start, _)| {
+        let end = start + program.len();
+        let whole = (at_start(start) && at_end(end))
+            || (start > 0
+                && value[..start].ends_with('"')
+                && at_start(start - 1)
+                && value[end..].starts_with('"')
+                && at_end(end + 1));
+        whole.then(|| format!("{}{new}{}", &value[..start], &value[end..]))
+    })
 }
 
 /// The result of taking an AppImage over.
@@ -907,7 +934,45 @@ mod tests {
         repoint_handler(&handler, &program, &new).unwrap();
         let text = std::fs::read_to_string(&handler).unwrap();
         assert!(text.contains(&format!("Exec=\"{}\" %u", new.display())));
+
+        // Only the program changes: arguments and assignments that contain
+        // the same text keep it.
+        std::fs::rename(root.join("moved.AppImage"), &old).unwrap();
+        let alias = alias.display();
+        std::fs::write(
+            &handler,
+            format!(
+                "[Desktop Entry]\nNoDisplay=true\nTryExec={alias}\n\
+                 Exec=env APP_HOME={alias}-data \"{alias}\" --user-data-dir={alias}-profile {alias} %u\n"
+            ),
+        )
+        .unwrap();
+        let program = handler_program(&handler, &old_real).unwrap();
+        std::fs::rename(&old, root.join("moved.AppImage")).unwrap();
+        repoint_handler(&handler, &program, &new).unwrap();
+        let text = std::fs::read_to_string(&handler).unwrap();
+        let new = new.display();
+        assert!(text.contains(&format!("TryExec={new}\n")), "{text}");
+        assert!(
+            text.contains(&format!(
+                "Exec=env APP_HOME={alias}-data \"{new}\" --user-data-dir={alias}-profile {alias} %u\n"
+            )),
+            "{text}"
+        );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_the_whole_program_argument_is_replaced() {
+        assert_eq!(
+            replace_program(r#" "/a/app" --dir="/a/app" %u"#, "/a/app", "/b/new").as_deref(),
+            Some(r#" "/b/new" --dir="/a/app" %u"#)
+        );
+        assert_eq!(
+            replace_program("/a/app-x /a/app", "/a/app", "/b/new").as_deref(),
+            Some("/a/app-x /b/new")
+        );
+        assert_eq!(replace_program("/a/apps %u", "/a/app", "/b/new"), None);
     }
 
     #[test]
