@@ -12,14 +12,16 @@ step() { printf "\n=== %s\n" "$*"; }
 ok() { printf "PASS %s\n" "$*"; }
 bad() { printf "FAIL %s\n" "$*"; fails=$((fails + 1)); }
 fails=0
+# The test runner's own report of each failure, with its panic message.
+failures() { sed -n '/^failures:$/,/^test result/p' "$1" | head -80; }
 . /etc/os-release; VERSION_ID=${VERSION_ID:-rolling}
 step "system: $ID $VERSION_ID / $(apk --version)"
 
 if [ "$ID" = chimera ]; then
-    deps="rust cargo gtk4-devel glib-devel pkgconf polkit jq"
+    deps="rust cargo clang gtk4-devel glib-devel pkgconf polkit jq curl"
     gui_deps="weston xwd imagemagick fonts-dejavu dbus"
 else
-    deps="rust cargo gtk4.0-dev glib-dev pkgconf polkit jq build-base"
+    deps="rust cargo gtk4.0-dev glib-dev pkgconf polkit jq build-base curl"
     gui_deps="xvfb xwd imagemagick font-dejavu dbus"
 fi
 if [ "$GUI" = 1 ]; then deps="$deps $gui_deps"; fi
@@ -39,10 +41,10 @@ rm -f target/release/caerus target/release/caerus-helper
 if cargo build --release --locked -q -p caerus -p caerus-helper --no-default-features --features caerus/apk,caerus/flatpak,caerus/appimage >"$TMPDIR/build.log" 2>&1 \
     && [ -x target/release/caerus ] && [ -x target/release/caerus-helper ]; then ok build; else tail -30 "$TMPDIR/build.log"; bad build; fi
 step "unit tests (caerus apk)"
-if cargo test -q --locked -p caerus --no-default-features --features apk,flatpak,appimage >"$TMPDIR/t.log" 2>&1; then ok "caerus tests"; else bad "caerus tests"; fi
+if cargo test -q --locked -p caerus --no-default-features --features apk,flatpak,appimage >"$TMPDIR/t.log" 2>&1; then ok "caerus tests"; else bad "caerus tests"; failures "$TMPDIR/t.log"; fi
 grep -E "^test result|FAILED|panicked" "$TMPDIR/t.log"
 step "unit tests (helper)"
-if cargo test -q --locked -p caerus-helper >"$TMPDIR/t.log" 2>&1; then ok "helper tests"; else bad "helper tests"; fi
+if cargo test -q --locked -p caerus-helper >"$TMPDIR/t.log" 2>&1; then ok "helper tests"; else bad "helper tests"; failures "$TMPDIR/t.log"; fi
 grep -E "^test result|FAILED|panicked" "$TMPDIR/t.log"
 
 step "apk queries used by the backend"
@@ -127,7 +129,7 @@ if [ "$GUI" = 1 ]; then
         snap() { false; }
     fi
     sleep 3
-    if cargo test -q --locked -p caerus --no-default-features --features apk,flatpak,appimage -- --ignored --test-threads=1 >"$TMPDIR/t.log" 2>&1; then ok "GTK smoke test"; else bad "GTK smoke test"; fi
+    if cargo test -q --locked -p caerus --no-default-features --features apk,flatpak,appimage -- --ignored --test-threads=1 >"$TMPDIR/t.log" 2>&1; then ok "GTK smoke test"; else bad "GTK smoke test"; failures "$TMPDIR/t.log"; fi
     grep -E "^test result|FAILED|panicked|confirmed by apk|needs .* by our graph" "$TMPDIR/t.log"
     dbus-run-session -- target/release/caerus >"$TMPDIR/gui.log" 2>&1 &
     gui_pid=$!

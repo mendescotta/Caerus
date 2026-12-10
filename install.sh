@@ -67,7 +67,12 @@ APP_ICON_SOURCE="$SRC_DIR/caerus/data/icons/hicolor/scalable/apps/org.voidlinux.
 app_icon_identity() {
     # stat does not follow symlinks by default. Include ctime to detect an
     # in-place replacement or an inode reused by a different file.
-    LC_ALL=C TZ=UTC0 stat -c '%d:%i:%z' -- "$APP_ICON"
+    # GNU and BusyBox stat take -c; the BSD stat on Chimera only takes -f.
+    if stat -c '' / >/dev/null 2>&1; then
+        LC_ALL=C TZ=UTC0 stat -c '%d:%i:%z' -- "$APP_ICON"
+    else
+        LC_ALL=C stat -f '%d:%i:%Fc' -- "$APP_ICON"
+    fi
 }
 
 owns_app_icon() {
