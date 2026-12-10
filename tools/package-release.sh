@@ -1,6 +1,6 @@
 #!/bin/sh
 # Assemble and verify the Void x86_64 glibc release from existing release builds.
-# Run from the checkout root. Usage: scripts/package-release.sh DIST_DIRECTORY
+# Run from the checkout root. Usage: tools/package-release.sh DIST_DIRECTORY
 set -eu
 umask 022
 

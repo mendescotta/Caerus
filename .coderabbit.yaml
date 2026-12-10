@@ -49,7 +49,7 @@ reviews:
     - "!**/*.svg"
     - "!**/*.png"
     # Generated repository evidence; review the checker and catalog.rs instead.
-    - "!scripts/discover/*.json"
+    - "!tools/discover/*.json"
     # Keep Cargo.lock in scope for dependency and vulnerability review.
 
   path_instructions:
@@ -132,7 +132,7 @@ reviews:
         Check the actual scalable icon/desktop/metainfo assets and Cargo artifacts;
         this project does not use Meson, composite UI templates or gresources.
 
-    - path: "scripts/**/*.py"
+    - path: "tools/**/*.py"
       instructions: |
         Check subprocess argv, timeouts, exact-name matching, parser failures and
         output provenance. Repository verification must ignore third-party repos,
@@ -156,13 +156,6 @@ reviews:
         that job uses docker run. Native XBPS builds need Void/libxbps and GTK
         build dependencies; failures caused by an unsupported review runner are
         not application defects.
-
-    - path: ".devcontainer/**"
-      instructions: |
-        Codespaces run Void Linux as root, installing tools with xbps-install.
-        Downloads must be version-pinned and checksum-verified. The desktop
-        configuration exposes VNC only on localhost through noVNC on port 6080;
-        flag anything that binds VNC publicly or stores credentials.
 
   pre_merge_checks:
     docstrings:

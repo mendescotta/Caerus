@@ -129,7 +129,7 @@ esac
 """
             )
             fixture.chmod(0o755)
-            command = ["sh", str(source / "scripts/publish-release.sh"), "v0.9.0", "notes.md", "dist"]
+            command = ["sh", str(source / "tools/publish-release.sh"), "v0.9.0", "notes.md", "dist"]
             env = dict(os.environ, PATH=f"{root}:/usr/bin:/bin")
             first = subprocess.run(command, cwd=root, env=env, capture_output=True)
             self.assertNotEqual(first.returncode, 0)

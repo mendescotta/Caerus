@@ -2,7 +2,7 @@
 # Exercise the real reviewed helper protocol in a disposable Alpine or Chimera container.
 # Use CONTAINER_NETWORK=host for rootless Podman hosts unable to mount sysfs.
 # Repositories are cleared before running APK so no package downloads occur.
-# Usage: scripts/test-apk-reviewed.sh [docker|podman] [APK image]
+# Usage: tools/test-apk-reviewed.sh [docker|podman] [APK image]
 set -eu
 engine=${1:-docker}
 image=${2:-alpine:3.24}

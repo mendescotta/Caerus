@@ -1,7 +1,7 @@
 #!/bin/sh
 # Publish a verified draft after uploading every asset. Run in the release job
 # with GH_TOKEN, an annotated tag, its notes file, and the staged asset directory.
-# Usage: scripts/publish-release.sh TAG NOTES_FILE DIST_DIRECTORY
+# Usage: tools/publish-release.sh TAG NOTES_FILE DIST_DIRECTORY
 set -eu
 
 tag=${1:?Specify the release tag}

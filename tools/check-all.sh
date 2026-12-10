@@ -3,26 +3,41 @@
 # combination CI checks (XBPS, XBPS+adwaita, APK+flatpak+appimage+adwaita):
 # rustfmt, clippy -D warnings and the unit tests.
 #
-# Usage: scripts/check-all.sh [--quick] [--gtk]
-#   --quick  only the default (XBPS) feature set
+# Usage: tools/check-all.sh [--quick] [--apk] [--gtk]
+#   --quick  only the base feature set (XBPS, or APK with --apk)
+#   --apk    only the APK feature sets, for Chimera and Alpine where libxbps
+#            (needed by the XBPS builds) is not available; the adwaita set
+#            runs when pkg-config finds libadwaita-1
 #   --gtk    also run the ignored GTK/fixture tests (needs a display) under a
 #            throwaway HOME/XDG dirs so they cannot touch the real config
 # Exits non-zero at the first failing gate. Extra cargo flags can be passed in
-# CARGO_FLAGS (default: --offline).
+# CARGO_FLAGS (default: --offline, so run `cargo fetch --locked` once first or
+# pass CARGO_FLAGS=--locked).
 set -eu
 cd "$(dirname "$0")/.."
 flags=${CARGO_FLAGS:---offline}
 
 quick=''
+apk=''
 gtk=''
 for opt in "$@"; do
     case $opt in
         --quick) quick=1 ;;
+        --apk) apk=1 ;;
         --gtk) gtk=1 ;;
         *) echo "unknown option: $opt" >&2; exit 2 ;;
     esac
 done
-if [ -n "$quick" ]; then
+apk_features=caerus/apk,caerus/flatpak,caerus/appimage
+gtk_args='-p caerus'
+if [ -n "$apk" ]; then
+    # caerus-helper has no features; the APK sets leave out xbps-sys.
+    set -- "-p caerus -p caerus-helper --no-default-features --features $apk_features"
+    if [ -z "$quick" ] && pkg-config --exists libadwaita-1 2>/dev/null; then
+        set -- "$@" "-p caerus --no-default-features --features $apk_features,caerus/adwaita"
+    fi
+    gtk_args="-p caerus --no-default-features --features $apk_features"
+elif [ -n "$quick" ]; then
     set -- "--workspace"
 else
     set -- "--workspace" \
@@ -61,7 +76,7 @@ if [ -n "$gtk" ]; then
     RUSTUP_HOME=$rustup_home CARGO_HOME=$cargo_home \
         HOME=$fake XDG_CONFIG_HOME=$fake/config XDG_DATA_HOME=$fake/data \
         XDG_CACHE_HOME=$fake/cache GSK_RENDERER=cairo \
-        cargo test $flags -p caerus -- --ignored --test-threads=1 >"$fake/log" 2>&1 \
+        cargo test $flags $gtk_args -- --ignored --test-threads=1 >"$fake/log" 2>&1 \
         || { cat "$fake/log" >&2; echo "ignored tests failed" >&2; exit 1; }
     grep -E '^test result|FAILED|panicked' "$fake/log" || true
 fi
