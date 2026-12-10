@@ -9,8 +9,8 @@ AppImage and firmware (fwupd) pages.
 
 <img src="screenshots/main-window.png" width="100%" alt="Caerus main window">
 
-Package changes are previewed and checked against the package manager's own
-plan before they run. The GUI runs unprivileged; only the small
+Native package changes (XBPS and APK) are previewed and checked against the
+package manager's own plan before they run. The GUI runs unprivileged; only the small
 `caerus-helper` is elevated through polkit, so a polkit agent must be running.
 
 ## Install
@@ -22,8 +22,9 @@ curl -fsSL https://raw.githubusercontent.com/mendescotta/Caerus/main/get-caerus.
 This installs the build dependencies, builds the latest release and offers to
 install it (`CAERUS_REF=main` builds the development branch). Releases also
 ship a binary archive for x86_64 Void glibc (needs `gtk4`, `libxbps` and
-`polkit`): check it with `sha256sum -c SHA256SUMS`, unpack it and run
-`./install.sh` as root in the unpacked `caerus` folder. The Flatpak, AppImage
+`polkit`): download `caerus-void-linux-x86_64-glibc.tar.gz` and `SHA256SUMS`
+from the same release into one folder, run `sha256sum -c SHA256SUMS`, unpack
+the archive and run `./install.sh` as root in its `caerus` folder. The Flatpak, AppImage
 and firmware pages use `flatpak`, `squashfs-tools` and `fwupd` when installed.
 
 ## Build
@@ -47,8 +48,9 @@ Chimera and Alpine, `caerus/firmware` (Void builds it by default).
 ## Development
 
 `tools/check-all.sh` runs CI's format, Clippy and test gates (`--apk` on
-Chimera and Alpine). It runs Cargo offline, so run `cargo fetch --locked`
-first.
+Chimera and Alpine). Its adwaita sets need libadwaita's dev package
+(`--quick` skips them), and it runs Cargo offline, so run
+`cargo fetch --locked` first.
 
 ## License
 
