@@ -43,6 +43,32 @@ pub struct ForeignAppImage {
     /// It already sits in `~/Applications`, so taking it over leaves it
     /// there. Worked out by the scan, so `plan` touches no files.
     pub in_destination: bool,
+    /// What each file above was when the scan listed it, so taking it over
+    /// can tell a file replaced at the same path from the one confirmed.
+    pub(crate) stamps: Vec<Option<FileStamp>>,
+}
+
+/// A file as the scan saw it: which file (device and inode), its size and
+/// when it last changed. The file itself, not what a link leads to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = path.symlink_metadata().ok()?;
+        Some(Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+        })
+    }
 }
 
 impl ForeignAppImage {
@@ -82,11 +108,22 @@ impl ForeignAppImage {
         lines
     }
 
+    /// The AppImage and every file the scan listed around it.
+    fn listed_files(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.path)
+            .chain(&self.launchers)
+            .chain(&self.handlers)
+            .chain(&self.icon_files)
+            .chain(&self.links)
+    }
+
+    /// The same files, and each is still the file it was when listed.
     fn same_files(&self, other: &Self) -> bool {
         self.launchers == other.launchers
             && self.handlers == other.handlers
             && self.icon_files == other.icon_files
             && self.links == other.links
+            && self.stamps == other.stamps
     }
 }
 
@@ -266,6 +303,7 @@ pub fn scan(places: &Places, managed: &[PathBuf]) -> Result<Vec<ForeignAppImage>
             if app.name.trim().is_empty() {
                 app.name = name_from_file(&app.path);
             }
+            app.stamps = app.listed_files().map(|p| FileStamp::of(p)).collect();
             app
         })
         .collect();
@@ -832,6 +870,17 @@ mod tests {
         assert!(loose.launchers.is_empty() && loose.links.is_empty());
         assert!(lady.in_destination && !loose.in_destination && !tiled.in_destination);
         assert_eq!(loose.plan().len(), 1);
+
+        // A file replaced at the same path is not the one listed.
+        let again = scan(&places, &managed).unwrap();
+        assert!(again[0].same_files(lady) && again[3].same_files(tiled));
+        let launcher = places.applications.join("tiled.desktop");
+        let text = std::fs::read_to_string(&launcher).unwrap();
+        std::fs::remove_file(&launcher).unwrap();
+        std::fs::write(&launcher, text).unwrap();
+        let replaced = scan(&places, &managed).unwrap();
+        assert_eq!(replaced[3].launchers, tiled.launchers);
+        assert!(!replaced[3].same_files(tiled));
         let _ = std::fs::remove_dir_all(&root);
     }
 
