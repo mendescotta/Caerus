@@ -128,9 +128,29 @@ fn set_right_paned_position(right_paned: &gtk::Paned, available_width_hint: i32)
     // A surface resize arrives before the paned gets its new allocation.
     // Use the new content width instead of the previous narrow allocation.
     right_paned.set_position((available_width_hint - VERTICAL_PANEL_DETAIL_WIDTH).max(200));
-    // Reparenting can clamp that position to the old allocation. Wait one
-    // layout frame, then set it against the actual width and stop ticking.
-    let allocated_once = std::cell::Cell::new(false);
+    // GTK shifts and clamps that position when the allocation changes, so
+    // correct it against the actual width afterwards. Behind another page the
+    // paned gets no allocation until it is shown: wait for that.
+    if right_paned.is_mapped() {
+        correct_right_paned_position(right_paned);
+        return;
+    }
+    let handler = Rc::new(Cell::new(None));
+    let id = right_paned.connect_map({
+        let handler = handler.clone();
+        move |paned| {
+            if let Some(id) = handler.take() {
+                paned.disconnect(id);
+                correct_right_paned_position(paned);
+            }
+        }
+    });
+    handler.set(Some(id));
+}
+
+/// Wait one layout frame, then place the divider and stop ticking.
+fn correct_right_paned_position(right_paned: &gtk::Paned) {
+    let allocated_once = Cell::new(false);
     right_paned.add_tick_callback(move |paned, _| {
         if !allocated_once.replace(true) {
             return glib::ControlFlow::Continue;
@@ -3371,12 +3391,9 @@ pub fn smoke_test_partial_inventory() {
     let state = build_window_state(&app, WindowGeometry::default(), store.clone(), false);
     let load = || {
         state.btn_reload.emit_clicked();
-        let context = glib::MainContext::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while store.is_loading() && std::time::Instant::now() < deadline {
-            while context.pending() {
-                context.iteration(false);
-            }
+            drain_events();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(!store.is_loading());
@@ -3419,9 +3436,12 @@ pub fn smoke_test_pending_review() {
     app.register(gio::Cancellable::NONE).unwrap();
     let state = build_window_state(&app, WindowGeometry::default(), store.clone(), false);
     store.load_async();
-    while store.is_loading() {
-        glib::MainContext::default().iteration(true);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while store.is_loading() && std::time::Instant::now() < deadline {
+        drain_events();
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    assert!(!store.is_loading());
     store.set_mark("candidate", PkgMark::Remove);
     pending_review_lifecycle(&state, &store);
     state.window.close();
@@ -3433,20 +3453,15 @@ pub fn smoke_test_pending_review() {
 #[cfg(all(test, feature = "xbps"))]
 fn pending_review_lifecycle(state: &Rc<WindowState>, store: &PackageStore) {
     let pump = || {
-        let context = glib::MainContext::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
-            while context.pending() {
-                context.iteration(false);
-            }
+            drain_events();
             if !store.is_loading() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        while context.pending() {
-            context.iteration(false);
-        }
+        drain_events();
     };
     let loads = Rc::new(Cell::new(0u32));
     {
@@ -3517,6 +3532,21 @@ fn pending_review_lifecycle(state: &Rc<WindowState>, store: &PackageStore) {
     pump();
 }
 
+/// Runs what is ready on the main context, with a limit so a source that
+/// keeps it busy fails a test instead of hanging it.
+#[cfg(test)]
+fn drain_events() {
+    let context = glib::MainContext::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while context.pending() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the main context never became idle"
+        );
+        context.iteration(false);
+    }
+}
+
 /// Runs inside the existing single-thread GTK smoke test with an unprivileged
 /// fixture store. Preview failures are exercised without starting privileged transactions.
 #[cfg(test)]
@@ -3540,13 +3570,19 @@ pub fn smoke_test_compact_layout() {
     use crate::backend::package::PackageObject;
 
     fn settle() {
-        let context = glib::MainContext::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(160);
         while std::time::Instant::now() < deadline {
-            while context.pending() {
-                context.iteration(false);
-            }
+            drain_events();
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// For changes that take several frames, whose length depends on the machine.
+    fn settle_until(condition: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        settle();
+        while !condition() && std::time::Instant::now() < deadline {
+            settle();
         }
     }
 
@@ -3682,9 +3718,7 @@ pub fn smoke_test_compact_layout() {
     for _ in 0..100 {
         for name in ["firefox", "firefox-esr", "firefox-esr-i18n-de"] {
             assert!(state.pkg_list.select_package_by_name(name));
-            while glib::MainContext::default().pending() {
-                glib::MainContext::default().iteration(false);
-            }
+            drain_events();
         }
     }
     assert!(state.pkg_list.select_package_by_name("firefox"));
@@ -3853,7 +3887,14 @@ pub fn smoke_test_compact_layout() {
     );
 
     state.window.set_default_size(1440, 940);
-    settle();
+    // The first wide frame still has the divider placed from an estimate; the
+    // next one corrects it against the real width.
+    let details_restored = || {
+        !state.narrow.get()
+            && state.right_paned.position()
+                == state.right_paned.width() - VERTICAL_PANEL_DETAIL_WIDTH
+    };
+    settle_until(details_restored);
     assert!(!state.narrow.get());
     assert_eq!(
         state.detail_pane.widget().parent(),
@@ -3864,6 +3905,27 @@ pub fn smoke_test_compact_layout() {
         state.detail_pane.widget().width() >= 260,
         "returning to wide layout must restore room for package details: inspector {}, paned {}, position {}",
         state.detail_pane.widget().width(), state.right_paned.width(), state.right_paned.position(),
+    );
+    // Widening behind another page must not size the hidden paned from its
+    // stale narrow width.
+    state.window.set_default_size(900, 760);
+    settle();
+    state.window.set_default_size(640, 760);
+    settle_until(|| state.narrow.get() && state.right_paned.width() <= 660);
+    state.workflows.stack.set_visible_child_name("updates");
+    settle();
+    state.window.set_default_size(1440, 940);
+    settle_until(|| !state.narrow.get());
+    settle();
+    state.workflows.stack.set_visible_child_name("packages");
+    settle_until(|| state.right_paned.width() > 1000 && details_restored());
+    let details = state.detail_pane.widget().width();
+    assert!(
+        (260..=VERTICAL_PANEL_DETAIL_WIDTH).contains(&details),
+        "widening on another page must keep the details width: inspector {}, paned {}, position {}",
+        details,
+        state.right_paned.width(),
+        state.right_paned.position(),
     );
     assert!(state.pkg_list.select_package_by_name("firefox"));
     #[cfg(feature = "adwaita")]
