@@ -258,7 +258,7 @@ fn execute(backend: Backend, program: &str, args: &[&str], expected: &str) -> Re
             if line.ends_with(b"\n") {
                 let text = std::str::from_utf8(&line).map_err(|_| "invalid transaction summary")?;
                 summary.push_str(text);
-                println!("LOG {}", text.trim_end());
+                super::reply(&format!("LOG {}", text.trim_end()));
                 line.clear();
             } else if line == prompt {
                 if !matches_summary(backend, expected, &summary) {
@@ -301,7 +301,7 @@ fn execute(backend: Backend, program: &str, args: &[&str], expected: &str) -> Re
         }
         reader.get_ref().set_read_timeout(None).map_err(err)?;
         super::for_each_line_lossy(reader, |line| {
-            println!("LOG {line}");
+            super::reply(&format!("LOG {line}"));
             if let Some(event) = progress::observe(&line) {
                 super::reply(&event.encode());
             }

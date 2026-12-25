@@ -95,11 +95,10 @@ fn run_command(argv: &[&str]) -> Option<i32> {
     });
 
     for line in rx {
-        println!("LOG {line}");
+        reply(&format!("LOG {line}"));
         if let Some(event) = progress::observe(&line) {
             reply(&event.encode());
         }
-        let _ = io::stdout().flush();
     }
 
     let _ = out_handle.join();
@@ -370,11 +369,10 @@ fn respond_ok_or(success: bool, err_msg: &str) {
     report_restarts_if_pending(true);
     reply(&progress::Event::Finished(success).encode());
     if success {
-        println!("OK");
+        reply("OK");
     } else {
-        println!("ERROR {err_msg}");
+        reply(&format!("ERROR {err_msg}"));
     }
-    let _ = io::stdout().flush();
 }
 
 const MANAGED_REPO_CONF: &str = "/etc/xbps.d/90-caerus.conf";
@@ -774,15 +772,15 @@ fn run_sync_pinned(fingerprint: &str) -> Option<i32> {
                 if let Some(fp) = fingerprint_in(&line) {
                     seen = Some(fp);
                 }
-                println!("LOG {line}");
-                let _ = io::stdout().flush();
+                reply(&format!("LOG {line}"));
             }
             KeyMsg::Prompt => {
                 let ok = consume_fingerprint(&mut seen, fingerprint);
                 if !ok {
                     mismatch = true;
-                    println!("LOG refusing to import a key whose fingerprint is not {fingerprint}");
-                    let _ = io::stdout().flush();
+                    reply(&format!(
+                        "LOG refusing to import a key whose fingerprint is not {fingerprint}"
+                    ));
                 }
                 let _ = stdin.write_all(if ok { b"y\n" } else { b"n\n" });
                 let _ = stdin.flush();
@@ -812,9 +810,12 @@ fn handle_sync_trust(rest: &str) {
     respond_ok_or(run_sync_pinned(&fp) == Some(0), "sync failed");
 }
 
+/// Sends one line to the GUI. A GUI that is gone (crashed, killed, logged out)
+/// is not an error: `println!` would panic, and the package manager, writing
+/// to this process, would then be killed in the middle of a transaction.
 fn reply(line: &str) {
-    println!("{line}");
-    let _ = io::stdout().flush();
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{line}").and_then(|()| out.flush());
 }
 
 /// Like [`respond_result`], first relaying warnings (something was published
@@ -889,7 +890,7 @@ fn handle_confnew(verb: &str, rest: &str) {
             .map_err(str::to_string)
             .and_then(|(path, pending)| confnew::discard(&env, path, flavor, &pending))
     };
-    respond_result(result.map(|message| println!("LOG {message}")));
+    respond_result(result.map(|message| reply(&format!("LOG {message}"))));
 }
 
 fn handle_alternative(rest: &str) {
@@ -1108,6 +1109,38 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// Not a test by itself: the process
+    /// `a_vanished_gui_does_not_stop_the_running_command` starts.
+    #[test]
+    #[ignore = "started by another test"]
+    fn relay_child() {
+        if let Ok(script) = std::env::var("CAERUS_TEST_RELAY") {
+            run_command(&["/bin/sh", "-c", &script]);
+        }
+    }
+
+    #[test]
+    fn a_vanished_gui_does_not_stop_the_running_command() {
+        let fixture = RepoFixture::new();
+        let done = fixture.etc().join("done");
+        let script = format!(
+            "i=0; while [ $i -lt 20 ]; do echo working; i=$((i+1)); sleep 0.02; done; echo > '{}'",
+            done.display()
+        );
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::relay_child", "--ignored", "--nocapture"])
+            .env("CAERUS_TEST_RELAY", script)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(lines.any(|line| line.unwrap().contains("LOG working")));
+        drop(lines);
+        let _ = child.wait();
+        assert!(done.exists(), "the command was cut off");
     }
 
     #[test]
