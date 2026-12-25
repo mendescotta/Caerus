@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use crate::ui::dialog_util;
+
 /// The latest progress of an update, written by its worker thread and read
 /// by the card showing it.
 type SharedProgress = Arc<Mutex<Option<UpdateProgress>>>;
@@ -140,7 +142,7 @@ fn add_appimage(
     button.set_sensitive(false);
     let button = button.clone();
     let state = state.clone();
-    run_async(
+    dialog_util::run_async_unfinished(
         move || crate::backend::appimage::integrate_with_consent(&path, allow_runtime),
         move |result| {
             button.set_sensitive(true);
@@ -465,7 +467,7 @@ fn run_adopt(
 ) {
     let state = state.clone();
     let button = button.clone();
-    run_async(
+    dialog_util::run_async_unfinished(
         move || adopt(&found, allow_runtime),
         move |result| {
             button.set_sensitive(true);
@@ -1012,7 +1014,7 @@ fn launch_options_dialog(parent: Option<&gtk::Window>, state: &Rc<State>, app: &
         let error = error.clone();
         let dlg = dlg_for_save.upgrade();
         let state = Rc::downgrade(&state);
-        run_async(
+        dialog_util::run_async_unfinished(
             move || set_launch_options(&app, &options),
             move |result| {
                 button.set_sensitive(true);
@@ -1094,76 +1096,84 @@ fn connect_update(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
         let Some(release) = state.checks.borrow().release(&app) else {
             return;
         };
-        let progress: SharedProgress = Arc::default();
-        if !state
-            .busy
-            .claim(&app.desktop_path, Busy::Updating(progress.clone()))
-        {
-            state.show_busy(&app.name);
-            return;
-        }
-        state.clear_error();
-        parts.follow_progress(&state, app.desktop_path.clone(), progress.clone());
-        let app_for_update = app.clone();
-        let id = app.desktop_path.clone();
-        let state_for_done = Rc::downgrade(&state);
-        let parent = button
-            .root()
-            .and_downcast::<gtk::Window>()
-            .map(|window| window.downgrade());
-        let download_progress = progress.clone();
-        run_async(
-            move || {
-                prepare_update(&app_for_update, &release, &|p| {
-                    if let Ok(mut current) = download_progress.lock() {
-                        *current = Some(p);
-                    }
-                })
-            },
-            move |result| {
+        let window = button.root().and_downcast::<gtk::Window>();
+        start_update(&state, &parts, &app, release, window);
+    });
+}
+
+fn start_update(
+    state: &Rc<State>,
+    parts: &CardParts,
+    app: &AppImageApp,
+    release: Release,
+    parent: Option<gtk::Window>,
+) {
+    let progress: SharedProgress = Arc::default();
+    if !state
+        .busy
+        .claim(&app.desktop_path, Busy::Updating(progress.clone()))
+    {
+        state.show_busy(&app.name);
+        return;
+    }
+    state.clear_error();
+    parts.follow_progress(state, app.desktop_path.clone(), progress.clone());
+    let app_for_update = app.clone();
+    let id = app.desktop_path.clone();
+    let state_for_done = Rc::downgrade(state);
+    let parent = parent.map(|window| window.downgrade());
+    let download_progress = progress.clone();
+    dialog_util::run_async_unfinished(
+        move || {
+            prepare_update(&app_for_update, &release, &|p| {
+                if let Ok(mut current) = download_progress.lock() {
+                    *current = Some(p);
+                }
+            })
+        },
+        move |result| {
+            let Some(state) = state_for_done.upgrade() else {
+                return;
+            };
+            let staged = match result.and_then(|r| r) {
+                Ok(PreparedUpdate::Installed(app)) => {
+                    return finish_update(&state, &id, Ok(Some(app)));
+                }
+                Ok(PreparedUpdate::NeedsRuntimeConsent(staged)) => staged,
+                Err(message) => return finish_update(&state, &id, Err(message)),
+            };
+            let Some(parent) = parent.and_then(|parent| parent.upgrade()) else {
+                return finish_update(&state, &id, Ok(None));
+            };
+            let ask = gtk::AlertDialog::builder()
+                .modal(true)
+                .message("Run this AppImage update?")
+                .detail(staged.detail())
+                .buttons(["Cancel", "Run and Update"])
+                .cancel_button(0)
+                .default_button(0)
+                .build();
+            ask.choose(Some(&parent), gio::Cancellable::NONE, move |choice| {
                 let Some(state) = state_for_done.upgrade() else {
                     return;
                 };
-                let staged = match result.and_then(|r| r) {
-                    Ok(PreparedUpdate::Installed(app)) => {
-                        return finish_update(&state, &id, Ok(Some(app)));
-                    }
-                    Ok(PreparedUpdate::NeedsRuntimeConsent(staged)) => staged,
-                    Err(message) => return finish_update(&state, &id, Err(message)),
-                };
-                let Some(parent) = parent.and_then(|parent| parent.upgrade()) else {
+                if choice.ok() != Some(1) {
                     return finish_update(&state, &id, Ok(None));
-                };
-                let ask = gtk::AlertDialog::builder()
-                    .modal(true)
-                    .message("Run this AppImage update?")
-                    .detail(staged.detail())
-                    .buttons(["Cancel", "Run and Update"])
-                    .cancel_button(0)
-                    .default_button(0)
-                    .build();
-                ask.choose(Some(&parent), gio::Cancellable::NONE, move |choice| {
-                    let Some(state) = state_for_done.upgrade() else {
-                        return;
-                    };
-                    if choice.ok() != Some(1) {
-                        return finish_update(&state, &id, Ok(None));
-                    }
-                    if let Ok(mut current) = progress.lock() {
-                        *current = Some(UpdateProgress::Installing);
-                    }
-                    run_async(
-                        move || staged.install_with_runtime_consent(),
-                        move |result| {
-                            if let Some(state) = state_for_done.upgrade() {
-                                finish_update(&state, &id, result.and_then(|r| r).map(Some));
-                            }
-                        },
-                    );
-                });
-            },
-        );
-    });
+                }
+                if let Ok(mut current) = progress.lock() {
+                    *current = Some(UpdateProgress::Installing);
+                }
+                dialog_util::run_async_unfinished(
+                    move || staged.install_with_runtime_consent(),
+                    move |result| {
+                        if let Some(state) = state_for_done.upgrade() {
+                            finish_update(&state, &id, result.and_then(|r| r).map(Some));
+                        }
+                    },
+                );
+            });
+        },
+    );
 }
 
 fn connect_remove(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
@@ -1198,7 +1208,7 @@ fn connect_remove(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
             // `remove` (trashing the desktop entry, icon and AppImage
             // file) runs `gio trash` subprocesses — off the main thread
             // for the same reason Add is.
-            run_async(
+            dialog_util::run_async_unfinished(
                 move || crate::backend::appimage::remove(&app),
                 move |result| {
                     let Some(state) = state_for_done.upgrade() else {

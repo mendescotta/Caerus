@@ -14,6 +14,10 @@ impl FirmwarePage {
         }
     }
 
+    pub fn is_installing(&self) -> bool {
+        false
+    }
+
     pub fn connect_available(&self, _callback: impl Fn() + 'static) {}
 
     pub fn start_probe(&self) {}
