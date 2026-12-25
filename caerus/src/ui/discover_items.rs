@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Declared in order of preference: it decides the default offer and how
+/// entries of one name sort.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Source {
     System,
     Flatpak,
@@ -136,7 +138,9 @@ pub fn merge(
 fn add_offers(offers: &mut Vec<Offer>, more: Vec<Offer>) {
     for offer in more {
         match offers.iter_mut().find(|have| have.key == offer.key) {
-            Some(have) => have.installed |= offer.installed,
+            // The installed copy's chip is the one that says so.
+            Some(have) if offer.installed && !have.installed => *have = offer,
+            Some(_) => {}
             None => offers.push(offer),
         }
     }
@@ -157,14 +161,13 @@ pub fn visible(entry: &Entry, on: &[Source]) -> bool {
     offers_on(entry, on).next().is_some()
 }
 
-/// Where entries of the same name go: System, then Flatpak, then AppImage.
-fn source_order(entry: &Entry, on: &[Source]) -> Option<u8> {
-    offers_on(entry, on)
-        .map(|offer| offer.key.source() as u8)
-        .min()
+/// Where entries of the same name go: by the best source that is on.
+fn source_order(entry: &Entry, on: &[Source]) -> Option<Source> {
+    offers_on(entry, on).map(|offer| offer.key.source()).min()
 }
 
-/// Exact name first, then name prefix, name part, and summary or category.
+/// Exact name first, then name prefix, name part, and summary or category. A
+/// System offer's package name counts as a name, though not as a prefix.
 pub fn search<'a>(entries: &'a [Entry], on: &[Source], query: &str) -> Vec<&'a Entry> {
     let query = query.trim().to_lowercase();
     let mut found: Vec<_> = entries
@@ -172,11 +175,17 @@ pub fn search<'a>(entries: &'a [Entry], on: &[Source], query: &str) -> Vec<&'a E
         .filter_map(|entry| {
             let order = source_order(entry, on)?;
             let name = entry.name.to_lowercase();
-            let rank = if name == query {
+            let packages: Vec<_> = offers_on(entry, on)
+                .filter_map(|offer| match &offer.key {
+                    OfferKey::System(package) => Some(package.to_lowercase()),
+                    _ => None,
+                })
+                .collect();
+            let rank = if name == query || packages.contains(&query) {
                 0
             } else if name.starts_with(&query) {
                 1
-            } else if name.contains(&query) {
+            } else if name.contains(&query) || packages.iter().any(|p| p.contains(&query)) {
                 2
             } else if entry.summary.to_lowercase().contains(&query)
                 || entry.category.to_lowercase().contains(&query)
@@ -203,9 +212,10 @@ pub fn installed<'a>(entries: &'a [Entry], on: &[Source]) -> Vec<&'a Entry> {
 }
 
 /// The offer to preselect: installed, else System, else Flatpak, else AppImage;
-/// only sources that are on.
+/// only sources that are on. Between equals the first listed wins, so callers
+/// list the preferred remote and branch first.
 pub fn default_offer<'a>(entry: &'a Entry, on: &[Source]) -> Option<&'a Offer> {
-    offers_on(entry, on).min_by_key(|offer| (!offer.installed, offer.key.source() as u8))
+    offers_on(entry, on).min_by_key(|offer| (!offer.installed, offer.key.source()))
 }
 
 /// The first row with one of an application's categories wins, so the more
@@ -398,6 +408,7 @@ mod tests {
     fn a_repeated_offer_stays_installed() {
         let mut installed = flatpak("A", "org.a.A");
         installed.offers[0].installed = true;
+        installed.offers[0].chip = Some(("Installed", "success"));
         let entries = merge(
             Vec::new(),
             vec![flatpak("A", "org.a.A"), installed],
@@ -406,6 +417,7 @@ mod tests {
         );
         assert_eq!(entries[0].offers.len(), 1);
         assert!(entries[0].offers[0].installed);
+        assert_eq!(entries[0].offers[0].chip, Some(("Installed", "success")));
     }
 
     #[test]
@@ -479,6 +491,93 @@ mod tests {
         );
         assert_eq!(names(&search(&entries, &ALL, "graphics")), ["Bbb"]);
         assert!(search(&entries, &[Source::Flatpak], "paint").is_empty());
+    }
+
+    #[test]
+    fn search_finds_a_system_app_by_its_package_name() {
+        let mut web = system("GNOME Web");
+        web.offers = vec![
+            offer(OfferKey::System("epiphany".into()), false),
+            offer(
+                flatpak_key("org.gnome.Epiphany", "flathub", "stable"),
+                false,
+            ),
+        ];
+        let entries = [system("Epiphany Tools"), system("My Epiphany"), web];
+        assert_eq!(
+            names(&search(&entries, &ALL, "Epiphany")),
+            ["GNOME Web", "Epiphany Tools", "My Epiphany"]
+        );
+        assert_eq!(
+            names(&search(&entries, &ALL, "piphan"))[0],
+            "Epiphany Tools"
+        );
+        assert_eq!(search(&entries, &ALL, "piphan").len(), 3);
+        // The package name belongs to the System offer only.
+        assert!(search(&entries[2..], &[Source::Flatpak], "epiphany").is_empty());
+    }
+
+    #[test]
+    fn an_empty_query_lists_every_visible_app_by_name() {
+        let entries = [
+            system("beta"),
+            flatpak("Gamma", "org.g.Gamma"),
+            catalogued("Alpha"),
+        ];
+        assert_eq!(
+            names(&search(&entries, &ALL, "  ")),
+            ["Alpha", "beta", "Gamma"]
+        );
+        assert_eq!(
+            names(&search(&entries, &[Source::System, Source::AppImage], "")),
+            ["Alpha", "beta"]
+        );
+    }
+
+    #[test]
+    fn same_names_are_ordered_by_the_best_source_that_is_on() {
+        let mut both = system("Same");
+        both.summary = "both".into();
+        both.offers
+            .push(offer(flatpak_key("org.s.S", "flathub", "stable"), false));
+        let entries = [catalogued("Same"), flatpak("Same", "org.o.O"), both];
+        let summaries = |on: &[Source]| {
+            search(&entries, on, "same")
+                .iter()
+                .map(|e| (e.summary.clone(), sources(e)[0]))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(summaries(&ALL)[0].0, "both");
+        assert_eq!(summaries(&ALL)[2].1, Source::AppImage);
+        // With System off, "both" counts as a Flatpak and ties keep input order.
+        assert_eq!(summaries(&[Source::Flatpak, Source::AppImage])[1].0, "both");
+    }
+
+    #[test]
+    fn flatpaks_with_one_id_keep_the_first_listing() {
+        let mut first = flatpak("First", "org.a.A");
+        first.summary = "first".into();
+        let mut second = flatpak_from("Second", "org.a.A", "beta", "beta");
+        second.summary = "second".into();
+        let entries = merge(Vec::new(), vec![first.clone(), second], Vec::new(), |_| {
+            None
+        });
+        assert_eq!(entries[0].name, "First");
+        assert_eq!(entries[0].summary, "first");
+        assert_eq!(entries[0].icon, first.icon);
+    }
+
+    #[test]
+    fn the_first_listed_flatpak_is_preferred() {
+        let stable = flatpak_key("org.a.A", "flathub", "stable");
+        let beta = flatpak_key("org.a.A", "beta", "beta");
+        for (first, second) in [(&stable, &beta), (&beta, &stable)] {
+            let app = entry(
+                "A",
+                vec![offer(first.clone(), false), offer(second.clone(), false)],
+            );
+            assert_eq!(default_offer(&app, &ALL).map(|o| &o.key), Some(first));
+        }
     }
 
     #[test]
