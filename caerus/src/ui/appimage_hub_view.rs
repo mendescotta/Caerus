@@ -15,6 +15,7 @@ use crate::ui::discover::{
     tile, AppCard,
 };
 use crate::ui::widgets::link_or_text;
+use crate::ui::workflows::{run_store_escape, store_escape_action, StoreEscape};
 use gio::prelude::*;
 use gtk::glib;
 use gtk::prelude::*;
@@ -209,6 +210,8 @@ fn products(inner: &Inner, app: &HubApp) -> Vec<String> {
 struct Inner {
     widget: gtk::Box,
     entry: gtk::SearchEntry,
+    /// The search `entry` last reported, trimmed and lowercased.
+    reported: RefCell<String>,
     /// "explore" (landing page), "results" (the search's card grid),
     /// "category" (one section's card grid) or "app" (one app's page).
     stack: gtk::Stack,
@@ -667,6 +670,7 @@ impl HubView {
         let inner = Rc::new(Inner {
             widget,
             entry,
+            reported: RefCell::default(),
             stack,
             explore,
             category: Cell::new(OTHER_SECTION),
@@ -702,24 +706,33 @@ impl HubView {
         inner.stack.add_named(&category_page, Some("category"));
         {
             let weak = Rc::downgrade(&inner);
-            inner.entry.connect_search_changed(move |_| {
+            inner.entry.connect_search_changed(move |entry| {
                 if let Some(inner) = weak.upgrade() {
+                    inner.reported.replace(entry.text().trim().to_lowercase());
                     update_results(&inner);
                     show_list(&inner);
                 }
             });
             let weak = Rc::downgrade(&inner);
-            back.connect_clicked(move |_| {
+            // A focused search entry keeps Esc to itself.
+            inner.entry.connect_stop_search(move |_| {
                 if let Some(inner) = weak.upgrade() {
-                    inner.stack.set_visible_child_name(inner.app_return.get());
+                    HubView { inner }.handle_escape();
                 }
             });
-            let weak = Rc::downgrade(&inner);
-            category_back.connect_clicked(move |_| {
-                if let Some(inner) = weak.upgrade() {
-                    inner.stack.set_visible_child_name("explore");
-                }
-            });
+            for button in [&back, &category_back] {
+                let weak = Rc::downgrade(&inner);
+                button.connect_clicked(move |_| {
+                    let Some(inner) = weak.upgrade() else { return };
+                    let page = inner.stack.visible_child_name().unwrap_or_default();
+                    let searching = !inner.entry.text().trim().is_empty();
+                    if let StoreEscape::Back(target) =
+                        store_escape_action(&page, inner.app_return.get(), searching)
+                    {
+                        inner.stack.set_visible_child_name(target);
+                    }
+                });
+            }
             let weak = Rc::downgrade(&inner);
             inner.page.primary.connect_clicked(move |_| {
                 if let Some(inner) = weak.upgrade() {
@@ -747,6 +760,29 @@ impl HubView {
 
     pub fn widget(&self) -> &gtk::Widget {
         self.inner.widget.upcast_ref()
+    }
+
+    /// Goes back a page or clears the search; false when there was nothing
+    /// to do.
+    pub fn handle_escape(&self) -> bool {
+        let inner = &self.inner;
+        let reported = inner.reported.borrow().clone();
+        run_store_escape(
+            &inner.stack,
+            &inner.entry,
+            inner.app_return.get(),
+            &reported,
+        )
+    }
+
+    pub fn focus_search(&self) {
+        self.inner.entry.grab_focus();
+    }
+
+    /// Keeps a test that shows the view off the network.
+    #[cfg(test)]
+    pub(super) fn hold_catalogue(&self) {
+        self.inner.loading.set(true);
     }
 
     /// Called when the view is shown: reads the cached catalogue, and
@@ -1843,6 +1879,43 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn escape_keeps_the_search_when_leaving_an_app_page() {
+        crate::ui::run_on_gtk_thread(|| {
+            let second = std::time::Duration::from_secs(1);
+            let view = HubView::new(|| {}, |_| {});
+            let page = || view.inner.stack.visible_child_name().unwrap_or_default();
+            // No catalogue yet: nothing to clear or go back from.
+            assert!(!view.handle_escape());
+            let mut game = hub(Some(("me", "game")));
+            game.name = "Game".into();
+            game.categories = vec!["Game".into()];
+            set_apps(&view.inner, vec![game.clone()]);
+            view.inner.entry.set_text("game");
+            pump_until(second / 2, || false);
+            assert_eq!(page(), "results");
+            show_app(&view.inner, &game, "results");
+
+            // The key, as the focused entry reports it.
+            view.inner.entry.emit_by_name::<()>("stop-search", &[]);
+            assert_eq!(page(), "results");
+            assert_eq!(view.inner.entry.text(), "game");
+            assert!(view.handle_escape());
+            assert_eq!(page(), "explore");
+            assert_eq!(view.inner.entry.text(), "");
+            assert!(!view.handle_escape());
+
+            // Right after typing, before the delayed search arrives.
+            show_app(&view.inner, &game, "explore");
+            view.inner.entry.set_text("game");
+            assert!(view.handle_escape());
+            assert_eq!(view.inner.entry.text(), "");
+            pump_until(second / 2, || false);
+            assert_eq!(page(), "app", "a late search moved the page");
+        });
     }
 
     /// The cards on screen under `root`, as (name, chip shown), by name.

@@ -1241,6 +1241,8 @@ struct Inner {
     state: Rc<State>,
     // Also keeps the view alive: its own handlers only hold it weakly.
     hub: HubView,
+    /// Switches to the Find view, which holds the search.
+    find_button: gtk::ToggleButton,
 }
 
 #[derive(Clone)]
@@ -1442,7 +1444,12 @@ impl AppImagePage {
         }
 
         Self {
-            inner: Rc::new(Inner { widget, state, hub }),
+            inner: Rc::new(Inner {
+                widget,
+                state,
+                hub,
+                find_button,
+            }),
         }
     }
 
@@ -1453,11 +1460,44 @@ impl AppImagePage {
     pub fn set_narrow(&self, narrow: bool) {
         self.inner.hub.set_narrow(narrow);
     }
+
+    /// Goes back a page or clears the search in the Find view; false on the
+    /// Installed view or when there was nothing to do.
+    pub fn handle_escape(&self) -> bool {
+        self.inner.find_button.is_active() && self.inner.hub.handle_escape()
+    }
+
+    pub fn focus_search(&self) {
+        self.inner.find_button.set_active(true);
+        self.inner.hub.focus_search();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn search_keys_switch_to_find_and_leave_installed_alone() {
+        crate::ui::run_on_gtk_thread(|| {
+            let page = AppImagePage::build(AppImageStore::new());
+            page.inner.hub.hold_catalogue();
+            let window = gtk::Window::new();
+            window.set_child(Some(page.widget()));
+            window.present();
+            assert!(!page.handle_escape());
+            assert!(!page.inner.find_button.is_active());
+            page.focus_search();
+            assert!(page.inner.find_button.is_active());
+            let focus = gtk::prelude::GtkWindowExt::focus(&window);
+            assert!(
+                focus.is_some_and(|w| w.ancestor(gtk::SearchEntry::static_type()).is_some()),
+                "the search entry did not take the focus"
+            );
+            window.destroy();
+        });
+    }
 
     #[test]
     #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]

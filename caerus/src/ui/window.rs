@@ -1212,9 +1212,15 @@ fn show_shortcuts_dialog(parent: &gtk::ApplicationWindow) {
     );
 
     let shortcuts: &[(&str, &str)] = &[
-        ("Ctrl+F", "Focus package search"),
+        (
+            "Ctrl+F",
+            "Search packages, or the open Flatpak or AppImages tab",
+        ),
         ("Ctrl+Enter", "Review pending changes"),
-        ("Escape", "Clear search, or close the current dialog"),
+        (
+            "Escape",
+            "Go back, clear the search, or close the current dialog",
+        ),
         ("F5", "Reload package list"),
         ("F9", "Show package filters"),
         ("Delete", "Mark selected package(s) for removal"),
@@ -1270,6 +1276,9 @@ fn wire_keyboard_shortcuts(state: &Rc<WindowState>) {
         let ctrl = modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK);
         match key {
             gtk::gdk::Key::f if ctrl => {
+                if state.workflows.focus_store_search() {
+                    return glib::Propagation::Stop;
+                }
                 state.workflows.stack.set_visible_child_name("packages");
                 state.search_entry.grab_focus();
                 let entry = state.search_entry.clone();
@@ -1291,6 +1300,9 @@ fn wire_keyboard_shortcuts(state: &Rc<WindowState>) {
                 state.pkg_list.select_all();
                 glib::Propagation::Stop
             }
+            // Before the package search: one left over from the Packages tab
+            // survives while a store tab has something of its own to undo.
+            gtk::gdk::Key::Escape if state.workflows.store_escape() => glib::Propagation::Stop,
             gtk::gdk::Key::Escape if !state.search_entry.text().is_empty() => {
                 state.search_entry.set_text("");
                 glib::Propagation::Stop

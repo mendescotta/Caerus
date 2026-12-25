@@ -11,6 +11,7 @@ use crate::backend::flatpak::{
 };
 use crate::backend::flatpak_appstream::{section, SECTIONS};
 use crate::ui::dialog_util::{confirm, Confirm, Line};
+use crate::ui::workflows::{run_store_escape, store_escape_action, StoreEscape};
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
@@ -444,17 +445,15 @@ impl StoreView {
             app_section(&app_of(obj)) == Some(category)
         });
 
-        for (button, page) in [(&category_back, "category"), (&app_back, "app")] {
+        for button in [&category_back, &app_back] {
             let weak = Rc::downgrade(&inner);
             button.connect_clicked(move |_| {
-                if let Some(inner) = weak.upgrade() {
-                    let target = if page == "app" {
-                        inner.app_return.get()
-                    } else if inner.query.borrow().is_empty() {
-                        "explore"
-                    } else {
-                        "results"
-                    };
+                let Some(inner) = weak.upgrade() else { return };
+                let page = inner.root.visible_child_name().unwrap_or_default();
+                let searching = !inner.query.borrow().is_empty();
+                if let StoreEscape::Back(target) =
+                    store_escape_action(&page, inner.app_return.get(), searching)
+                {
                     inner.root.set_visible_child_name(target);
                 }
             });
@@ -545,6 +544,31 @@ impl StoreView {
 
     pub fn widget(&self) -> &gtk::Widget {
         self.inner.root.upcast_ref()
+    }
+
+    /// Searches as `entry` is typed in, and takes its Esc.
+    pub fn bind_search(&self, entry: &gtk::SearchEntry) {
+        let weak = Rc::downgrade(&self.inner);
+        entry.connect_search_changed(move |entry| {
+            if let Some(inner) = weak.upgrade() {
+                StoreView { inner }.set_query(&entry.text());
+            }
+        });
+        // A focused search entry keeps Esc to itself.
+        let weak = Rc::downgrade(&self.inner);
+        entry.connect_stop_search(move |entry| {
+            if let Some(inner) = weak.upgrade() {
+                StoreView { inner }.handle_escape(entry);
+            }
+        });
+    }
+
+    /// Goes back a page or clears the search in `entry`; false when there
+    /// was nothing to do.
+    pub fn handle_escape(&self, entry: &gtk::SearchEntry) -> bool {
+        let inner = &self.inner;
+        let query = inner.query.borrow().clone();
+        run_store_escape(&inner.root, entry, inner.app_return.get(), &query)
     }
 
     /// Shows the apps matching `query`, or Explore when it is empty.
@@ -866,6 +890,89 @@ mod tests {
             app_section(&app("Paint", "")),
             Some("Graphics & Photography")
         );
+    }
+
+    /// A view with one app and a search entry bound to it as the page binds it.
+    fn searchable_view() -> (StoreView, gtk::SearchEntry, FlatpakApp) {
+        let paint = app("Paint", "Draw pictures");
+        let list = gio::ListStore::new::<FlatpakAppObject>();
+        list.append(&FlatpakAppObject::new(paint.clone()));
+        let view = StoreView::new(list, Rc::new(|_, _, _| {}));
+        let entry = gtk::SearchEntry::new();
+        view.bind_search(&entry);
+        (view, entry, paint)
+    }
+
+    fn page(view: &StoreView) -> String {
+        view.inner
+            .root
+            .visible_child_name()
+            .unwrap_or_default()
+            .into()
+    }
+
+    /// Runs the main loop past the entry's search delay.
+    fn pump_past_search_delay() {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            if !context.iteration(false) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn escape_keeps_the_search_when_leaving_an_app_page() {
+        crate::ui::run_on_gtk_thread(|| {
+            let (view, entry, paint) = searchable_view();
+            entry.set_text("paint");
+            pump_past_search_delay();
+            assert_eq!(page(&view), "results");
+            show_app(&view.inner, &paint, "results");
+
+            // The key, as the focused entry reports it.
+            entry.emit_by_name::<()>("stop-search", &[]);
+            assert_eq!(page(&view), "results");
+            assert_eq!(entry.text(), "paint");
+            assert!(view.handle_escape(&entry));
+            assert_eq!(page(&view), "explore");
+            assert_eq!(entry.text(), "");
+            assert!(!view.handle_escape(&entry));
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn escape_right_after_typing_clears_and_stays_put() {
+        crate::ui::run_on_gtk_thread(|| {
+            let (view, entry, paint) = searchable_view();
+            show_app(&view.inner, &paint, "explore");
+            entry.set_text("paint");
+
+            assert!(view.handle_escape(&entry));
+            assert_eq!(entry.text(), "");
+            pump_past_search_delay();
+            assert_eq!(page(&view), "app", "a late search moved the page");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn escape_leaves_the_pages_alone_while_they_are_hidden() {
+        crate::ui::run_on_gtk_thread(|| {
+            let (view, entry, paint) = searchable_view();
+            show_app(&view.inner, &paint, "explore");
+            // As the page does while the catalogue is loading.
+            let result_stack = gtk::Stack::new();
+            let loading = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            result_stack.add_named(&loading, Some("loading"));
+            result_stack.add_named(view.widget(), Some("list"));
+
+            assert!(!view.handle_escape(&entry));
+            assert_eq!(page(&view), "app");
+        });
     }
 
     /// Renders Explore, a category, a search and an app page to

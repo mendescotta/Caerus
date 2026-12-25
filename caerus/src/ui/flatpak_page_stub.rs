@@ -37,4 +37,10 @@ impl FlatpakPage {
     }
 
     pub fn set_narrow(&self, _narrow: bool) {}
+
+    pub fn handle_escape(&self) -> bool {
+        false
+    }
+
+    pub fn focus_search(&self) {}
 }
