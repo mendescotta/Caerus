@@ -283,6 +283,11 @@ impl FirmwarePage {
         self.inner.root.upcast_ref()
     }
 
+    /// Whether an update is being written to a device right now.
+    pub fn is_installing(&self) -> bool {
+        self.inner.state.borrow().busy == Some(Busy::Install)
+    }
+
     /// Calls `callback` once fwupd is known to be present (immediately if it
     /// already is). The page stays out of the navigation until then.
     pub fn connect_available(&self, callback: impl Fn() + 'static) {
@@ -1514,6 +1519,10 @@ mod tests {
         crate::ui::run_on_gtk_thread(|| {
             let page = FirmwarePage::new();
             let inner = page.inner.clone();
+            assert!(!page.is_installing());
+            inner.state.borrow_mut().busy = Some(Busy::Install);
+            assert!(page.is_installing());
+            inner.state.borrow_mut().busy = None;
             {
                 let mut state = inner.state.borrow_mut();
                 state.devices = vec![FwDevice {

@@ -9,7 +9,7 @@ use crate::backend::appimage_hub::{
     OTHER_SECTION, RESULT_LIMIT,
 };
 use crate::backend::appimage_update::{fetch_release, ReleaseAsset, UpdateProgress};
-use crate::ui::dialog_util::run_async;
+use crate::ui::dialog_util::{run_async, run_async_unfinished};
 use crate::ui::discover::{
     back_button, clamped_page, clear_flow, grid, heading, set_store_columns, symbolic_or_fallback,
     tile, AppCard,
@@ -1523,7 +1523,7 @@ impl Install {
             follow(&inner, &key, &parts, progress.clone());
         }
         let reporter = progress.clone();
-        run_async(
+        run_async_unfinished(
             move || {
                 let names: Vec<&str> = names.iter().map(String::as_str).collect();
                 prepare_install(&app, &asset, &names, &|p| {
@@ -1558,7 +1558,7 @@ impl Install {
                     if let Ok(mut current) = progress.lock() {
                         *current = Some(UpdateProgress::Installing);
                     }
-                    run_async(
+                    run_async_unfinished(
                         move || staged.install_with_runtime_consent(),
                         move |result| {
                             finish(&weak, &key, result.and_then(|r| r).map(Some));

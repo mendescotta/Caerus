@@ -25,6 +25,8 @@ fn main() -> glib::ExitCode {
     app.connect_startup(|_app| {
         ui::register_embedded_icons().expect("could not register embedded icons");
         gtk::Window::set_default_icon_name(APP_ID);
+        #[cfg(feature = "appimage")]
+        let _ = std::thread::Builder::new().spawn(backend::appimage::sweep_scratch);
     });
 
     app.connect_activate(|app| {

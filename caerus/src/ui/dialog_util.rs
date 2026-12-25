@@ -283,6 +283,45 @@ thread_local! {
     static TEST_REFUSE_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    static UNFINISHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Held while something that must not be cut off runs: closing the window
+/// asks first.
+pub struct Unfinished(());
+
+impl Unfinished {
+    #[cfg(any(feature = "appimage", test))]
+    pub fn begin() -> Self {
+        UNFINISHED.with(|count| count.set(count.get() + 1));
+        Self(())
+    }
+
+    pub fn any() -> bool {
+        UNFINISHED.with(std::cell::Cell::get) > 0
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        UNFINISHED.with(|count| count.set(count.get() - 1));
+    }
+}
+
+/// `run_async` for work that changes files, see `Unfinished`.
+#[cfg(feature = "appimage")]
+pub fn run_async_unfinished<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    on_done: impl FnOnce(Result<T, String>) + 'static,
+) {
+    let unfinished = Unfinished::begin();
+    run_async(work, move |result| {
+        drop(unfinished);
+        on_done(result);
+    });
+}
+
 /// Runs `work` on a worker thread and hands its result to `on_done` back
 /// on the main thread. `on_done` always runs exactly once: if the thread
 /// can't be started, or panics (dropping its sender without a reply), it
