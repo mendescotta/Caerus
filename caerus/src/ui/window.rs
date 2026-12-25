@@ -1703,6 +1703,7 @@ fn wire_up(state: &Rc<WindowState>) {
             state.pkg_list.set_search(&e.text());
             update_status_bar(&state);
         });
+        crate::ui::dialog_util::clear_on_escape(&state.search_entry, || {});
     }
     {
         let btn_search_name_only = state.btn_search_name_only.clone();
@@ -3748,9 +3749,9 @@ pub fn smoke_test_compact_layout() {
     capture(&state.window, "compact-wide");
 
     // Esc and Ctrl+F belong to an open store tab before the package search.
+    let tab = || state.workflows.stack.visible_child_name();
     #[cfg(feature = "appimage")]
     {
-        let tab = || state.workflows.stack.visible_child_name();
         let store_pages = state.workflows.appimage_page.open_app_for_test();
         state.workflows.stack.set_visible_child_name("appimage");
         settle();
@@ -3778,6 +3779,14 @@ pub fn smoke_test_compact_layout() {
     assert!(escape(&state));
     assert_eq!(state.search_entry.text(), "");
     assert!(!escape(&state), "nothing is left to undo");
+    // The focused entry keeps Esc from the window and clears itself.
+    state.search_entry.set_text("firefox");
+    state.pkg_list.set_search("firefox");
+    state.search_entry.emit_by_name::<()>("stop-search", &[]);
+    assert_eq!(state.search_entry.text(), "");
+    assert_eq!(state.pkg_list.visible_counts().0, store.list().n_items());
+    state.search_entry.emit_by_name::<()>("stop-search", &[]);
+    assert_eq!(tab().as_deref(), Some("packages"));
     state.search_entry.set_text("firefox");
     state.pkg_list.set_search("firefox");
 

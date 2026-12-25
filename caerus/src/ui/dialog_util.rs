@@ -93,22 +93,32 @@ pub fn close_button(outer: &gtk::Box, dlg: &gtk::Window, margin_top: i32) -> gtk
 }
 
 /// A search box for a [`modal_window`]: Esc clears it, and closes the window
-/// once it is empty. A focused search entry keeps Esc for its `stop-search`
-/// signal, so the window's own handler never sees the key.
+/// once it is empty.
 pub fn dialog_search_entry(dlg: &gtk::Window, placeholder: &str, label: &str) -> gtk::SearchEntry {
     let search = gtk::SearchEntry::new();
     search.set_placeholder_text(Some(placeholder));
     search.update_property(&[gtk::accessible::Property::Label(label)]);
     // Weak: a handler on a child that owns its window would keep it alive.
     let dlg = dlg.downgrade();
-    search.connect_stop_search(move |search| {
-        if !search.text().is_empty() {
-            search.set_text("");
-        } else if let Some(dlg) = dlg.upgrade() {
+    clear_on_escape(&search, move || {
+        if let Some(dlg) = dlg.upgrade() {
             dlg.close();
         }
     });
     search
+}
+
+/// Makes Esc clear `search` while it has the focus, or run `when_empty`. A
+/// focused search entry keeps Esc for its `stop-search` signal, so key
+/// handlers on the window never see it.
+pub fn clear_on_escape(search: &gtk::SearchEntry, when_empty: impl Fn() + 'static) {
+    search.connect_stop_search(move |search| {
+        if search.text().is_empty() {
+            when_empty();
+        } else {
+            search.set_text("");
+        }
+    });
 }
 
 pub fn cancel_button_row(margin_top: i32) -> (gtk::Box, gtk::Button) {

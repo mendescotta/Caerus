@@ -3,6 +3,7 @@
 use super::catalog::{category_style, discovered_apps, DiscoverApp, CATEGORIES, FEATURED};
 use crate::backend::package::{pkg_format_size, Package, PkgMark, PkgState};
 use crate::backend::package_store::PackageStore;
+use crate::ui::dialog_util::clear_on_escape;
 use crate::ui::widgets::{EmptyState, PageHeader};
 use crate::ui::{deps_confirm, remove_confirm};
 use gtk::prelude::*;
@@ -546,6 +547,7 @@ impl Discover {
                 render_if_visible(&inner);
             }
         });
+        clear_on_escape(&inner.search, || {});
         let weak = Rc::downgrade(&inner);
         category_back.connect_clicked(move |_| {
             if let Some(inner) = weak.upgrade() {
@@ -669,7 +671,10 @@ impl Discover {
         render(&self.inner);
         assert!(self.inner.results.row_at_index(0).is_some());
         assert!(self.inner.results.row_at_index(1).is_none());
-        self.inner.search.set_text("");
+        self.inner.dirty.set(false);
+        self.inner.search.emit_by_name::<()>("stop-search", &[]);
+        assert_eq!(self.inner.search.text(), "", "Esc clears the search");
+        assert!(self.inner.dirty.get(), "Esc must bring the front page back");
         render(&self.inner);
         assert!(self.inner.home.is_visible());
         show_app(&self.inner, "firefox", "explore");
