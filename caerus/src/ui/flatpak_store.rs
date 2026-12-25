@@ -960,6 +960,27 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn escape_undoes_an_edited_search_without_leaving_the_app_page() {
+        crate::ui::run_on_gtk_thread(|| {
+            let (view, entry, paint) = searchable_view();
+            entry.set_text("paint");
+            pump_past_search_delay();
+            show_app(&view.inner, &paint, "results");
+            // Typed: `set_text` empties the entry on the way.
+            entry.insert_text("er", &mut 5);
+            assert_eq!(entry.text(), "painter");
+
+            assert!(view.handle_escape(&entry));
+            pump_past_search_delay();
+            assert_eq!(page(&view), "app");
+            assert_eq!(entry.text(), "paint");
+            assert!(view.handle_escape(&entry));
+            assert_eq!(page(&view), "results");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
     fn escape_leaves_the_pages_alone_while_they_are_hidden() {
         crate::ui::run_on_gtk_thread(|| {
             let (view, entry, paint) = searchable_view();

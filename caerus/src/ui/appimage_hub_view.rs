@@ -708,7 +708,11 @@ impl HubView {
             let weak = Rc::downgrade(&inner);
             inner.entry.connect_search_changed(move |entry| {
                 if let Some(inner) = weak.upgrade() {
-                    inner.reported.replace(entry.text().trim().to_lowercase());
+                    let query = entry.text().trim().to_lowercase();
+                    if *inner.reported.borrow() == query {
+                        return;
+                    }
+                    inner.reported.replace(query);
                     update_results(&inner);
                     show_list(&inner);
                 }
@@ -1938,6 +1942,17 @@ mod tests {
             assert_eq!(view.inner.entry.text(), "");
             pump_until(second / 2, || false);
             assert_eq!(page(), "app", "a late search moved the page");
+
+            // An edited search is undone, and the app page stays.
+            view.inner.entry.set_text("game");
+            pump_until(second / 2, || false);
+            show_app(&view.inner, &game, "results");
+            view.inner.entry.insert_text("r", &mut 4);
+            assert_eq!(view.inner.entry.text(), "gamer");
+            assert!(view.handle_escape());
+            pump_until(second / 2, || false);
+            assert_eq!(page(), "app");
+            assert_eq!(view.inner.entry.text(), "game");
         });
     }
 

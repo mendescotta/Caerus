@@ -256,8 +256,8 @@ pub(super) fn store_escape_action(
 
 /// Does what Esc means in a store view, and says whether that was anything.
 /// `reported` is the search the view was last told about: the entry reports
-/// typed text after a delay, and clearing it first also cancels that report,
-/// which would otherwise move the page after Esc.
+/// typed text after a delay, and taking back an edit before then keeps it
+/// from moving the page after Esc.
 #[cfg(any(feature = "flatpak", feature = "appimage"))]
 pub(super) fn run_store_escape(
     pages: &gtk::Stack,
@@ -273,6 +273,15 @@ pub(super) fn run_store_escape(
         .flatten()
         .unwrap_or_default();
     let action = if !typed.is_empty() && typed != reported {
+        if matches!(page.as_str(), "app" | "category") {
+            // Undo the edit. Never through an empty entry, as `set_text`
+            // would: that reports at once, and leaves the page.
+            let mut end = 0;
+            search.insert_text(reported, &mut end);
+            search.delete_text(end, -1);
+            search.set_position(-1);
+            return true;
+        }
         StoreEscape::ClearSearch
     } else {
         store_escape_action(&page, app_return, !typed.is_empty())
