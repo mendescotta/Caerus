@@ -13,9 +13,4 @@ impl AppImageStore {
     pub fn new() -> Self {
         Self
     }
-
-    #[allow(dead_code)]
-    pub fn list(&self) -> gio::ListStore {
-        gio::ListStore::new::<glib::Object>()
-    }
 }

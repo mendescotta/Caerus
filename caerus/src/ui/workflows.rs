@@ -28,8 +28,6 @@ pub struct Workflows {
     pub discovery: Discover,
     pub flatpak_page: Option<FlatpakPage>,
     pub appimage_page: AppImagePage,
-    // Never read: held so the page lives as long as the window.
-    #[allow(dead_code)]
     pub firmware_page: FirmwarePage,
     open_package: PackageCallback,
 }
