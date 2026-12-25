@@ -1,4 +1,5 @@
 use gtk::prelude::*;
+use std::{cell::RefCell, rc::Rc};
 
 pub fn modal_window(
     title: &str,
@@ -98,6 +99,100 @@ pub fn cancel_button_row(margin_top: i32) -> (gtk::Box, gtk::Button) {
     let cancel_btn = gtk::Button::with_label("Cancel");
     btn_box.append(&cancel_btn);
     (btn_box, cancel_btn)
+}
+
+/// One paragraph of a [`Confirm`] body.
+pub enum Line<'a> {
+    Text(&'a str),
+    /// What the question is about: dim, selectable.
+    Detail(&'a str),
+}
+
+/// A question with one action and a way out.
+pub struct Confirm<'a> {
+    pub title: &'a str,
+    pub body: &'a [Line<'a>],
+    pub action: &'a str,
+    pub destructive: bool, // else the action is styled as suggested
+}
+
+/// Cancel is focused and default. `done` runs exactly once, after the window is gone.
+pub fn confirm(
+    parent: Option<&gtk::Window>,
+    ask: &Confirm,
+    done: impl FnOnce(bool) + 'static,
+) -> gtk::Window {
+    let (dlg, outer) = modal_window(ask.title, parent, false, (440, -1), 10);
+    for line in ask.body {
+        let (text, detail) = match *line {
+            Line::Text(text) => (text, false),
+            Line::Detail(text) => (text, true),
+        };
+        let label = gtk::Label::new(Some(text));
+        label.set_xalign(0.0);
+        label.set_wrap(true);
+        if detail {
+            label.set_selectable(true);
+            label.add_css_class("dim-label");
+        }
+        outer.append(&label);
+    }
+    let (buttons, cancel_btn) = cancel_button_row(4);
+    let action_btn = gtk::Button::with_label(ask.action);
+    action_btn.add_css_class(if ask.destructive {
+        "destructive-action"
+    } else {
+        "suggested-action"
+    });
+    buttons.append(&action_btn);
+    outer.append(&buttons);
+    dlg.set_default_widget(Some(&cancel_btn));
+
+    // Every way out takes `done` first, so the signals that destroying the
+    // window raises find nothing left to answer.
+    let done = Rc::new(RefCell::new(Some(done)));
+    // Weak: a handler holding its own window would keep it alive.
+    let weak = dlg.downgrade();
+    let answer = Rc::new(move |yes: bool| {
+        let taken = done.borrow_mut().take();
+        let Some(done) = taken else {
+            return false;
+        };
+        if let Some(dlg) = weak.upgrade() {
+            dlg.destroy();
+        }
+        done(yes);
+        true
+    });
+    {
+        let answer = answer.clone();
+        cancel_btn.connect_clicked(move |_| {
+            answer(false);
+        });
+    }
+    {
+        let answer = answer.clone();
+        action_btn.connect_clicked(move |_| {
+            answer(true);
+        });
+    }
+    {
+        let answer = answer.clone();
+        dlg.connect_close_request(move |_| {
+            if answer(false) {
+                // Already destroyed: nothing is left for GTK to close.
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+    }
+    dlg.connect_destroy(move |_| {
+        answer(false);
+    });
+
+    present_focused(&dlg, &cancel_btn);
+    dlg
 }
 
 pub fn count_pill() -> gtk::Label {
@@ -213,7 +308,6 @@ pub fn label_cell(item: &gtk::ListItem) {
 #[cfg(test)]
 mod run_async_tests {
     use super::*;
-    use std::{cell::RefCell, rc::Rc};
 
     #[test]
     #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
@@ -245,6 +339,69 @@ mod run_async_tests {
             }
             assert_eq!(*seen.borrow(), Some(true));
             assert_eq!(*borrowed.borrow(), 1);
+        });
+    }
+}
+
+#[cfg(test)]
+mod confirm_tests {
+    use super::*;
+
+    fn button(widget: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+        if let Some(found) = widget.downcast_ref::<gtk::Button>() {
+            if found.label().as_deref() == Some(label) {
+                return Some(found.clone());
+            }
+        }
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            if let Some(found) = button(&widget, label) {
+                return Some(found);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+
+    fn click(dlg: &gtk::Window, label: &str) {
+        button(dlg.upcast_ref(), label)
+            .unwrap_or_else(|| panic!("no {label} button"))
+            .emit_clicked();
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn confirm_answers_exactly_once() {
+        crate::ui::run_on_gtk_thread(|| {
+            type WayOut = fn(&gtk::Window);
+            let ways: [(&str, WayOut, bool); 4] = [
+                ("action", |d| click(d, "Do it"), true),
+                ("cancel", |d| click(d, "Cancel"), false),
+                ("close", |d| d.close(), false),
+                ("destroy", |d| d.destroy(), false),
+            ];
+            for (name, leave, expected) in ways {
+                let answers = Rc::new(RefCell::new(Vec::new()));
+                let seen = answers.clone();
+                let dlg = confirm(
+                    None,
+                    &Confirm {
+                        title: "Sure?",
+                        body: &[Line::Text("Message"), Line::Detail("detail")],
+                        action: "Do it",
+                        destructive: true,
+                    },
+                    move |yes| seen.borrow_mut().push(yes),
+                );
+                let cancel = button(dlg.upcast_ref(), "Cancel").expect("Cancel button");
+                assert_eq!(dlg.default_widget(), Some(cancel.upcast()), "{name}");
+                assert!(answers.borrow().is_empty(), "{name}: answered early");
+                let weak = dlg.downgrade();
+                leave(&dlg);
+                drop(dlg);
+                assert_eq!(*answers.borrow(), [expected], "{name}");
+                assert!(weak.upgrade().is_none(), "{name}: window kept alive");
+            }
         });
     }
 }

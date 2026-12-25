@@ -2645,46 +2645,24 @@ fn on_remove_orphans_clicked(state: &Rc<WindowState>) {
 }
 
 fn on_reconfigure_all_clicked(state: &Rc<WindowState>) {
-    let (dlg, outer) = crate::ui::dialog_util::modal_window(
-        "Reconfigure All Packages?",
-        Some(state.window.upcast_ref()),
-        false,
-        (440, -1),
-        10,
-    );
-
-    let heading = gtk::Label::new(Some(
-        "This force-reruns the post-install configuration script of every \
-         installed package (xbps-reconfigure -fa). It's useful after an \
-         interrupted transaction or a libc upgrade, but can take a while \
-         on a large system.",
-    ));
-    heading.set_xalign(0.0);
-    heading.set_wrap(true);
-    outer.append(&heading);
-
-    let (btn_box, cancel_btn) = crate::ui::dialog_util::cancel_button_row(4);
-    let go_btn = gtk::Button::with_label("Reconfigure All");
-    go_btn.add_css_class("suggested-action");
-    btn_box.append(&go_btn);
-    outer.append(&btn_box);
-
-    dlg.set_default_widget(Some(&go_btn));
-
-    {
-        let dlg = dlg.clone();
-        cancel_btn.connect_clicked(move |_| dlg.destroy());
-    }
-    {
-        let state = state.clone();
-        let dlg = dlg.clone();
-        go_btn.connect_clicked(move |_| {
-            dlg.destroy();
+    let ask = crate::ui::dialog_util::Confirm {
+        title: "Reconfigure All Packages?",
+        body: &[crate::ui::dialog_util::Line::Text(
+            "This force-reruns the post-install configuration script of every \
+             installed package (xbps-reconfigure -fa). It's useful after an \
+             interrupted transaction or a libc upgrade, but can take a while \
+             on a large system.",
+        )],
+        action: "Reconfigure All",
+        destructive: false,
+    };
+    let window = state.window.clone();
+    let state = state.clone();
+    crate::ui::dialog_util::confirm(Some(window.upcast_ref()), &ask, move |confirmed| {
+        if confirmed {
             run_maintenance_command(&state, "RECONFIGURE_ALL", "Reconfiguring All Packages");
-        });
-    }
-
-    crate::ui::dialog_util::present_focused(&dlg, &go_btn);
+        }
+    });
 }
 
 fn run_maintenance_command(state: &Rc<WindowState>, cmd: &str, title: &str) {

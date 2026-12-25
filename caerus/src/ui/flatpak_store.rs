@@ -10,6 +10,7 @@ use crate::backend::flatpak::{
     install_command, remove_command, update_command, FlatpakApp, FlatpakAppObject,
 };
 use crate::backend::flatpak_appstream::{section, SECTIONS};
+use crate::ui::dialog_util::{confirm, Confirm, Line};
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
@@ -479,19 +480,18 @@ impl StoreView {
                             },
                             app.remote,
                         );
-                        let dialog = gtk::AlertDialog::builder()
-                            .modal(true)
-                            .message(format!("Remove {}?", app.name))
-                            .detail(detail)
-                            .buttons(["Cancel", "Remove"])
-                            .cancel_button(0)
-                            .default_button(0)
-                            .build();
                         let parent = button.root().and_downcast::<gtk::Window>();
                         let action = inner.action.clone();
                         let button = button.clone();
-                        dialog.choose(parent.as_ref(), gio::Cancellable::NONE, move |choice| {
-                            if choice.ok() == Some(1) {
+                        let title = format!("Remove {}?", app.name);
+                        let ask = Confirm {
+                            title: &title,
+                            body: &[Line::Text(&detail)],
+                            action: "Remove",
+                            destructive: true,
+                        };
+                        confirm(parent.as_ref(), &ask, move |confirmed| {
+                            if confirmed {
                                 action(&button, command, "Removing Flatpak App");
                             }
                         });
