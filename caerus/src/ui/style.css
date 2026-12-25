@@ -107,6 +107,8 @@ paned > separator { background: @borders; }
 
 /* Discover: store-style layout (categories, recommended grid, app page). */
 .discover-clamp { padding: 24px 24px 32px; }
+.discover-head { padding: 24px 24px 0; }
+.discover-headed .discover-clamp { padding-top: 14px; }
 .discover-heading { font-weight: 800; font-size: 1.15em; }
 .discover-search { min-height: 38px; border-radius: 99px; padding: 0 12px; }
 .category-tile {
@@ -121,12 +123,10 @@ paned > separator { background: @borders; }
 .app-card label { font-weight: normal; }
 .app-card label.chip { font-weight: 600; }
 .app-card label.heading { font-weight: 800; }
-.result-row { padding: 12px 16px; }
 /* Flatpak store: card grids are virtualized GridViews, spaced like FlowBoxes. */
 gridview.store-grid { background: none; }
 gridview.store-grid > child { padding: 6px; background: none; }
 gridview.store-grid > child:focus-visible .app-card { outline: 2px solid @accent_color; }
-.discover-results > row:hover { background: alpha(@theme_fg_color, 0.05); }
 .app-icon-tile { border-radius: 22%; color: white;
   box-shadow: inset 0 -2px alpha(black, 0.15); }
 .app-hero .title-1 { font-weight: 800; }

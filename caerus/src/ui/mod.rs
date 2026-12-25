@@ -14,6 +14,10 @@ pub mod custom_filters_dialog;
 pub mod deps_confirm;
 pub mod detail_pane;
 pub mod dialog_util;
+// Its other half waits for the Flatpak and AppImage sources.
+#[cfg_attr(not(test), allow(dead_code))]
+mod discover_items;
+mod discover_system;
 pub mod file_owner_dialog;
 pub mod filter_sidebar;
 #[cfg(feature = "firmware")]
@@ -35,6 +39,7 @@ pub mod package_list;
 pub mod remove_confirm;
 pub mod repo_manager;
 pub mod restart_card;
+mod store_parts;
 pub mod theme;
 #[cfg(not(feature = "adwaita"))]
 pub mod toast;

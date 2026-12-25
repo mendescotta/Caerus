@@ -152,10 +152,11 @@ impl Workflows {
             open_package,
         }
     }
-    /// Esc on the Flatpak or AppImages tab; false when neither is shown or
-    /// there was nothing to do.
+    /// Esc on the Discover, Flatpak or AppImages tab; false when none is shown
+    /// or there was nothing to do.
     pub fn store_escape(&self) -> bool {
         match self.stack.visible_child_name().as_deref() {
+            Some("discover") => self.discovery.handle_escape(),
             Some("flatpak") => self
                 .flatpak_page
                 .as_ref()
@@ -226,7 +227,6 @@ fn focus_first(widget: &gtk::Widget) -> bool {
 }
 
 /// What Esc, or a Back button, does in a store view.
-#[cfg(any(feature = "flatpak", feature = "appimage", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StoreEscape {
     Back(&'static str),
@@ -236,7 +236,6 @@ pub(super) enum StoreEscape {
 
 /// `page` is the store view's visible page, `app_return` where its app page
 /// was opened from, `searching` whether a search is typed.
-#[cfg(any(feature = "flatpak", feature = "appimage", test))]
 pub(super) fn store_escape_action(
     page: &str,
     app_return: &'static str,
@@ -258,7 +257,6 @@ pub(super) fn store_escape_action(
 /// `reported` is the search the view was last told about: the entry reports
 /// typed text after a delay, and taking back an edit before then keeps it
 /// from moving the page after Esc.
-#[cfg(any(feature = "flatpak", feature = "appimage"))]
 pub(super) fn run_store_escape(
     pages: &gtk::Stack,
     search: &gtk::SearchEntry,
@@ -411,7 +409,7 @@ mod tests {
             assert!(probe.action_bar_visible);
             assert_eq!(pages.updates.request_for_test(), UpgradeRequest::All);
             assert_eq!(pages.discovery.available_count(), 2);
-            pages.discovery.smoke_test_sections_and_search();
+            pages.discovery.smoke_test_sections_and_search(&packages);
             let mut with_discovered = packages.clone();
             with_discovered.push(Package {
                 short_desc: "A graphical application for drawing diagrams".into(),
@@ -420,6 +418,9 @@ mod tests {
             pages.refresh_packages(&with_discovered, None);
             assert_eq!(pages.discovery.available_count(), 3);
             assert!(pages.discovery.show_for_test("", "unlisted-diagram"));
+            pages.discover_button.set_active(true);
+            assert!(pages.store_escape(), "Esc leaves the app page");
+            assert!(!pages.store_escape());
             pages.refresh_packages(&packages, None);
             assert!(!pages.discovery.show_for_test("", "unlisted-diagram"));
             pages.updates_button.set_active(true);

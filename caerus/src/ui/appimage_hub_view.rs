@@ -10,7 +10,7 @@ use crate::backend::appimage_hub::{
 };
 use crate::backend::appimage_update::{fetch_release, ReleaseAsset, UpdateProgress};
 use crate::ui::dialog_util::{run_async, run_async_unfinished};
-use crate::ui::discover::{
+use crate::ui::store_parts::{
     back_button, clamped_page, clear_flow, grid, heading, set_store_columns, symbolic_or_fallback,
     tile, AppCard,
 };
