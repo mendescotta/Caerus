@@ -14,6 +14,8 @@ pub mod custom_filters_dialog;
 pub mod deps_confirm;
 pub mod detail_pane;
 pub mod dialog_util;
+#[cfg_attr(not(test), allow(dead_code))]
+mod discover_items;
 pub mod file_owner_dialog;
 pub mod filter_sidebar;
 #[cfg(feature = "firmware")]
