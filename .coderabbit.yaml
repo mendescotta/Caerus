@@ -48,8 +48,6 @@ reviews:
     - "!**/builddir/**"
     - "!**/*.svg"
     - "!**/*.png"
-    # Generated repository evidence; review the checker and catalog.rs instead.
-    - "!tools/discover/*.json"
     # Keep Cargo.lock in scope for dependency and vulnerability review.
 
   path_instructions:

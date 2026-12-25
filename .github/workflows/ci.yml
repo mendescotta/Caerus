@@ -137,8 +137,8 @@ jobs:
 
       - name: Script tests
         run: |
-          for test in tools/test-check-discover-void.py tools/test-install-prefix.py \
-                      tools/test-release-lookup.py tools/test-user-install.py; do
+          for test in tools/test-install-prefix.py tools/test-release-lookup.py \
+                      tools/test-user-install.py; do
             echo "::group::$test"
             python3 "$test"
             echo "::endgroup::"
