@@ -135,7 +135,11 @@ pub struct Confirm<'a> {
     pub destructive: bool, // else the action is styled as suggested
 }
 
-/// Cancel is focused and default. `done` runs exactly once, after the window is gone.
+/// The most room one [`Line::Detail`] takes before it scrolls.
+const DETAIL_HEIGHT: i32 = 360;
+
+/// Cancel is focused and default. `done` runs exactly once: after the window
+/// is gone, or while it goes if something else destroyed it.
 pub fn confirm(
     parent: Option<&gtk::Window>,
     ask: &Confirm,
@@ -154,7 +158,18 @@ pub fn confirm(
             label.set_selectable(true);
             label.add_css_class("dim-label");
         }
-        outer.append(&label);
+        // A long list must not push the buttons off the screen. Only then: a
+        // scroller is never lower than its scrollbar, more than a short line.
+        if detail && label.measure(gtk::Orientation::Vertical, 400).1 > DETAIL_HEIGHT {
+            let scroll = gtk::ScrolledWindow::new();
+            scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+            scroll.set_propagate_natural_height(true);
+            scroll.set_max_content_height(DETAIL_HEIGHT);
+            scroll.set_child(Some(&label));
+            outer.append(&scroll);
+        } else {
+            outer.append(&label);
+        }
     }
     let (buttons, cancel_btn) = cancel_button_row(4);
     let action_btn = gtk::Button::with_label(ask.action);
@@ -365,6 +380,8 @@ mod run_async_tests {
 #[cfg(test)]
 mod confirm_tests {
     use super::*;
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
 
     fn button(widget: &gtk::Widget, label: &str) -> Option<gtk::Button> {
         if let Some(found) = widget.downcast_ref::<gtk::Button>() {
@@ -402,6 +419,9 @@ mod confirm_tests {
             for (name, leave, expected) in ways {
                 let answers = Rc::new(RefCell::new(Vec::new()));
                 let seen = answers.clone();
+                let gone = Rc::new(Cell::new(false));
+                let window = Rc::new(glib::WeakRef::<gtk::Window>::new());
+                let (at_answer, asked) = (gone.clone(), window.clone());
                 let dlg = confirm(
                     None,
                     &Confirm {
@@ -410,16 +430,76 @@ mod confirm_tests {
                         action: "Do it",
                         destructive: true,
                     },
-                    move |yes| seen.borrow_mut().push(yes),
+                    move |yes| {
+                        at_answer.set(asked.upgrade().is_none_or(|w| !w.is_visible()));
+                        seen.borrow_mut().push(yes);
+                    },
                 );
+                window.set(Some(&dlg));
                 let cancel = button(dlg.upcast_ref(), "Cancel").expect("Cancel button");
-                assert_eq!(dlg.default_widget(), Some(cancel.upcast()), "{name}");
+                let cancel = cancel.upcast::<gtk::Widget>();
+                assert_eq!(dlg.default_widget().as_ref(), Some(&cancel), "{name}");
+                let focus = gtk::prelude::GtkWindowExt::focus(&dlg);
+                assert_eq!(focus, Some(cancel), "{name}");
                 assert!(answers.borrow().is_empty(), "{name}: answered early");
                 let weak = dlg.downgrade();
                 leave(&dlg);
                 drop(dlg);
                 assert_eq!(*answers.borrow(), [expected], "{name}");
+                if name != "destroy" {
+                    assert!(gone.get(), "{name}: answered with the window still up");
+                }
                 assert!(weak.upgrade().is_none(), "{name}: window kept alive");
+            }
+        });
+    }
+
+    /// A question about `line`, once it has its size on screen.
+    fn ask_about(line: Line) -> gtk::Window {
+        let ask = Confirm {
+            title: "Sure?",
+            body: &[Line::Text("Message"), line],
+            action: "Do it",
+            destructive: true,
+        };
+        let dlg = confirm(None, &ask, |_| {});
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while dlg.height() == 0 {
+            assert!(Instant::now() < deadline, "the question never got a size");
+            if !context.iteration(false) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        dlg
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn long_details_leave_the_buttons_on_screen() {
+        crate::ui::run_on_gtk_thread(|| {
+            let kernels: Vec<String> = (0..60).map(|i| format!("6.1.{i}_1")).collect();
+            let dlg = ask_about(Line::Detail(&kernels.join("\n")));
+            assert!(dlg.height() <= 600, "{} high", dlg.height());
+            let action = button(dlg.upcast_ref(), "Do it").expect("action button");
+            let bounds = action.compute_bounds(&dlg).expect("button in the window");
+            assert!(bounds.height() > 0.0);
+            assert!(
+                bounds.y() + bounds.height() <= dlg.height() as f32,
+                "{bounds:?} in {}",
+                dlg.height()
+            );
+            dlg.destroy();
+
+            // Details that fit take exactly the room of a plain paragraph.
+            let url = format!("https://example.org/{}", "long-path/".repeat(20));
+            for detail in ["6.1.1_1", "6.1.1_1\n6.1.2_1\n6.1.3_1", &url] {
+                let plain = ask_about(Line::Text(detail));
+                let dlg = ask_about(Line::Detail(detail));
+                assert_eq!(dlg.height(), plain.height(), "{detail}");
+                assert_eq!(dlg.width(), plain.width(), "{detail}");
+                plain.destroy();
+                dlg.destroy();
             }
         });
     }
