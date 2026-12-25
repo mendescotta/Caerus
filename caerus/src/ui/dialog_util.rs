@@ -164,6 +164,8 @@ pub fn confirm(
         let label = gtk::Label::new(Some(text));
         label.set_xalign(0.0);
         label.set_wrap(true);
+        // Key fingerprints and file names can be one long word.
+        label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         if detail {
             label.set_selectable(true);
             label.add_css_class("dim-label");
@@ -511,6 +513,18 @@ mod confirm_tests {
                 plain.destroy();
                 dlg.destroy();
             }
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn an_unbroken_word_does_not_widen_the_question() {
+        crate::ui::run_on_gtk_thread(|| {
+            let short = ask_about(Line::Detail("abc"));
+            let long = ask_about(Line::Detail(&"a".repeat(200)));
+            assert_eq!(long.width(), short.width());
+            short.destroy();
+            long.destroy();
         });
     }
 }
