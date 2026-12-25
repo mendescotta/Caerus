@@ -169,7 +169,7 @@ impl Drop for Unfinished {
 }
 
 /// `run_async` for work that changes files, see `Unfinished`.
-#[cfg(any(feature = "appimage", test))]
+#[cfg(feature = "appimage")]
 pub fn run_async_unfinished<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     on_done: impl FnOnce(Result<T, String>) + 'static,

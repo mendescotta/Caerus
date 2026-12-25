@@ -1520,47 +1520,6 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
-    fn an_update_without_a_digest_asks_before_downloading() {
-        crate::ui::run_on_gtk_thread(|| {
-            for (sha256, starts) in [(None, false), (Some("ab".to_string()), true)] {
-                let me = std::env::current_exe().unwrap();
-                let app = AppImageApp {
-                    name: "App".into(),
-                    desktop_path: "/nonexistent/app.desktop".into(),
-                    appimage_path: me.clone(),
-                    update_source: "github:a/b@latest:*.AppImage".into(),
-                    version: "v1".into(),
-                    identity: crate::backend::appimage::InstallIdentity::for_fixture(&me),
-                    ..Default::default()
-                };
-                let store = AppImageStore::new();
-                let list = store.list();
-                list.remove_all();
-                let page = AppImagePage::build(store);
-                let state = page.inner.state.clone();
-                let release = Release {
-                    tag: "v2".into(),
-                    // Refused by curl's protocol list: nothing is fetched.
-                    download_url: "file:///nonexistent/a.AppImage".into(),
-                    revision: String::new(),
-                    sha256,
-                    size: None,
-                };
-                {
-                    let mut checks = state.checks.borrow_mut();
-                    let request = checks.begin(&app);
-                    checks.finish(&app, request, UpdateCheck::Available(release));
-                }
-                list.append(&AppImageAppObject::new(app.clone()));
-                let card = state.card_for(&app).expect("the app has a card");
-                card.update.emit_clicked();
-                assert_eq!(state.busy.get(&app.desktop_path).is_some(), starts);
-            }
-        });
-    }
-
-    #[test]
-    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
     fn dropping_the_page_releases_its_model_and_widgets() {
         crate::ui::run_on_gtk_thread(|| {
             let store = AppImageStore::new();
@@ -1813,5 +1772,46 @@ mod tests {
             child = c.next_sibling();
         }
         false
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn an_update_without_a_digest_asks_before_downloading() {
+        crate::ui::run_on_gtk_thread(|| {
+            for (sha256, starts) in [(None, false), (Some("ab".to_string()), true)] {
+                let me = std::env::current_exe().unwrap();
+                let app = AppImageApp {
+                    name: "App".into(),
+                    desktop_path: "/nonexistent/app.desktop".into(),
+                    appimage_path: me.clone(),
+                    update_source: "github:a/b@latest:*.AppImage".into(),
+                    version: "v1".into(),
+                    identity: crate::backend::appimage::InstallIdentity::for_fixture(&me),
+                    ..Default::default()
+                };
+                let store = AppImageStore::new();
+                let list = store.list();
+                list.remove_all();
+                let page = AppImagePage::build(store);
+                let state = page.inner.state.clone();
+                let release = Release {
+                    tag: "v2".into(),
+                    // Refused by curl's protocol list: nothing is fetched.
+                    download_url: "file:///nonexistent/a.AppImage".into(),
+                    revision: String::new(),
+                    sha256,
+                    size: None,
+                };
+                {
+                    let mut checks = state.checks.borrow_mut();
+                    let request = checks.begin(&app);
+                    checks.finish(&app, request, UpdateCheck::Available(release));
+                }
+                list.append(&AppImageAppObject::new(app.clone()));
+                let card = state.card_for(&app).expect("the app has a card");
+                card.update.emit_clicked();
+                assert_eq!(state.busy.get(&app.desktop_path).is_some(), starts);
+            }
+        });
     }
 }
