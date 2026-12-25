@@ -1471,6 +1471,14 @@ impl AppImagePage {
         self.inner.find_button.set_active(true);
         self.inner.hub.focus_search();
     }
+
+    /// Opens a fixture app in the Find view, whose pages it returns.
+    #[cfg(test)]
+    pub fn open_app_for_test(&self) -> gtk::Stack {
+        self.inner.hub.hold_catalogue();
+        self.inner.find_button.set_active(true);
+        self.inner.hub.open_app_for_test()
+    }
 }
 
 #[cfg(test)]

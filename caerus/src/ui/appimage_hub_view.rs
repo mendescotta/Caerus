@@ -785,6 +785,14 @@ impl HubView {
         self.inner.loading.set(true);
     }
 
+    #[cfg(test)]
+    pub(super) fn open_app_for_test(&self) -> gtk::Stack {
+        let app = tests::hub(None);
+        set_apps(&self.inner, vec![app.clone()]);
+        show_app(&self.inner, &app, "explore");
+        self.inner.stack.clone()
+    }
+
     /// Called when the view is shown: reads the cached catalogue, and
     /// fetches a newer one when the cache is stale or missing. Shown again
     /// after a load that failed, it tries again.
@@ -1638,7 +1646,7 @@ fn choose_asset(
 mod tests {
     use super::*;
 
-    fn hub(github: Option<(&str, &str)>) -> HubApp {
+    pub(super) fn hub(github: Option<(&str, &str)>) -> HubApp {
         HubApp {
             name: "App".into(),
             description: String::new(),

@@ -1262,6 +1262,37 @@ fn search_has_focus(state: &WindowState) -> bool {
         .is_some_and(|focus| focus == state.search_entry || focus.is_ancestor(&state.search_entry))
 }
 
+/// Ctrl+F: the open store tab's search, else the package search.
+fn find(state: &WindowState) {
+    if state.workflows.focus_store_search() {
+        return;
+    }
+    state.workflows.stack.set_visible_child_name("packages");
+    state.search_entry.grab_focus();
+    let entry = state.search_entry.clone();
+    glib::idle_add_local_once(move || {
+        entry.grab_focus();
+    });
+}
+
+/// Esc: undoes one thing; false when there was nothing to undo.
+fn escape(state: &WindowState) -> bool {
+    let stack = &state.workflows.stack;
+    // Before the package search: one left over from the Packages tab
+    // survives while a store tab has something of its own to undo.
+    if state.workflows.store_escape() {
+        return true;
+    }
+    if !state.search_entry.text().is_empty() {
+        state.search_entry.set_text("");
+    } else if stack.visible_child_name().as_deref() == Some("details") {
+        stack.set_visible_child_name("packages");
+    } else {
+        return false;
+    }
+    true
+}
+
 fn wire_keyboard_shortcuts(state: &Rc<WindowState>) {
     let controller = gtk::EventControllerKey::new();
     let window = state.window.clone();
@@ -1276,15 +1307,7 @@ fn wire_keyboard_shortcuts(state: &Rc<WindowState>) {
         let ctrl = modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK);
         match key {
             gtk::gdk::Key::f if ctrl => {
-                if state.workflows.focus_store_search() {
-                    return glib::Propagation::Stop;
-                }
-                state.workflows.stack.set_visible_child_name("packages");
-                state.search_entry.grab_focus();
-                let entry = state.search_entry.clone();
-                glib::idle_add_local_once(move || {
-                    entry.grab_focus();
-                });
+                find(&state);
                 glib::Propagation::Stop
             }
             gtk::gdk::Key::q if ctrl => {
@@ -1300,21 +1323,9 @@ fn wire_keyboard_shortcuts(state: &Rc<WindowState>) {
                 state.pkg_list.select_all();
                 glib::Propagation::Stop
             }
-            // Before the package search: one left over from the Packages tab
-            // survives while a store tab has something of its own to undo.
-            gtk::gdk::Key::Escape if state.workflows.store_escape() => glib::Propagation::Stop,
-            gtk::gdk::Key::Escape if !state.search_entry.text().is_empty() => {
-                state.search_entry.set_text("");
-                glib::Propagation::Stop
-            }
+            gtk::gdk::Key::Escape if escape(&state) => glib::Propagation::Stop,
             gtk::gdk::Key::Return if ctrl => {
                 show_pending_changes(&state);
-                glib::Propagation::Stop
-            }
-            gtk::gdk::Key::Escape
-                if state.workflows.stack.visible_child_name().as_deref() == Some("details") =>
-            {
-                state.workflows.stack.set_visible_child_name("packages");
                 glib::Propagation::Stop
             }
             gtk::gdk::Key::F5 => {
@@ -3736,6 +3747,40 @@ pub fn smoke_test_compact_layout() {
     state.pkg_list.assert_compact_layout();
     capture(&state.window, "compact-wide");
 
+    // Esc and Ctrl+F belong to an open store tab before the package search.
+    #[cfg(feature = "appimage")]
+    {
+        let tab = || state.workflows.stack.visible_child_name();
+        let store_pages = state.workflows.appimage_page.open_app_for_test();
+        state.workflows.stack.set_visible_child_name("appimage");
+        settle();
+        assert_eq!(store_pages.visible_child_name().as_deref(), Some("app"));
+        assert!(escape(&state));
+        assert_eq!(store_pages.visible_child_name().as_deref(), Some("explore"));
+        assert_eq!(state.search_entry.text(), "firefox");
+        assert_eq!(tab().as_deref(), Some("appimage"));
+
+        find(&state);
+        settle();
+        assert_eq!(tab().as_deref(), Some("appimage"));
+        assert!(
+            gtk::prelude::GtkWindowExt::focus(&state.window)
+                .and_then(|focus| focus.ancestor(gtk::SearchEntry::static_type()))
+                .is_some_and(|entry| entry.is_ancestor(state.workflows.appimage_page.widget())),
+            "Ctrl+F must focus the store tab's own search"
+        );
+    }
+    state.workflows.stack.set_visible_child_name("packages");
+    settle();
+    find(&state);
+    settle();
+    assert!(search_has_focus(&state));
+    assert!(escape(&state));
+    assert_eq!(state.search_entry.text(), "");
+    assert!(!escape(&state), "nothing is left to undo");
+    state.search_entry.set_text("firefox");
+    state.pkg_list.set_search("firefox");
+
     // Desktop filters live in the restored sidebar and remain live after resizing.
     assert!(state.sidebar.widget().is_visible());
     assert_eq!(
@@ -3897,15 +3942,19 @@ pub fn smoke_test_compact_layout() {
         state.detail_pane.widget().width(), state.right_paned.width(), state.right_paned.position(),
     );
     // Widening behind another page must not size the hidden paned from its
-    // stale narrow width.
+    // stale narrow width. By way of 900x760 again: the wide header does not
+    // fit in 640, and only the narrow layout lets the window get that small.
     state.window.set_default_size(900, 760);
     settle();
     state.window.set_default_size(640, 760);
-    settle_until(|| state.narrow.get() && state.right_paned.width() <= 660);
+    let narrowed = || state.narrow.get() && state.right_paned.width() <= 660;
+    settle_until(narrowed);
+    assert!(narrowed(), "the window must be narrow before it widens");
     state.workflows.stack.set_visible_child_name("updates");
     settle();
     state.window.set_default_size(1440, 940);
     settle_until(|| !state.narrow.get());
+    assert!(!state.narrow.get(), "the window must widen behind Updates");
     settle();
     state.workflows.stack.set_visible_child_name("packages");
     settle_until(|| state.right_paned.width() > 1000 && details_restored());
