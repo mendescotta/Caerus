@@ -97,41 +97,52 @@ fn make_col(
     col
 }
 
-fn refresh(list_store: &gio::ListStore, status_label: &gtk::Label) {
-    list_store.remove_all();
-    status_label.set_text("Listing removable kernels\u{2026}");
-    status_label.set_visible(true);
-
-    let mut cmd = Command::new("vkpurge");
-    cmd.arg("list");
-    let list_store = list_store.clone();
-    let status_label = status_label.clone();
-    crate::ui::dialog_util::run_command_async(cmd, move |result| {
-        show_kernels(&list_store, &status_label, parse_kernel_list(result));
-    });
+/// The kernels on screen, and the line that stands in for them.
+struct KernelList {
+    store: gio::ListStore,
+    status: gtk::Label,
+    /// The number of the newest scan started.
+    scan: Cell<u32>,
 }
 
-fn show_kernels(
-    list_store: &gio::ListStore,
-    status_label: &gtk::Label,
-    listed: Result<Vec<String>, String>,
-) {
-    // Two scans can be running at once, so each report replaces the list.
-    list_store.remove_all();
-    match listed {
-        Ok(versions) if versions.is_empty() => {
-            status_label.set_text("No removable kernel versions found.");
-            status_label.set_visible(true);
+impl KernelList {
+    fn refresh(self: &Rc<Self>) {
+        let scan = self.start_scan();
+        let mut cmd = Command::new("vkpurge");
+        cmd.arg("list");
+        let list = self.clone();
+        crate::ui::dialog_util::run_command_async(cmd, move |result| {
+            list.show(scan, parse_kernel_list(result));
+        });
+    }
+
+    /// Empties the list and returns the number to report the scan with.
+    fn start_scan(&self) -> u32 {
+        self.store.remove_all();
+        self.status.set_text("Listing removable kernels\u{2026}");
+        self.status.set_visible(true);
+        self.scan.set(self.scan.get().wrapping_add(1));
+        self.scan.get()
+    }
+
+    fn show(&self, scan: u32, listed: Result<Vec<String>, String>) {
+        // Two scans can be running at once, and the older may end last.
+        if scan != self.scan.get() {
+            return;
         }
-        Ok(versions) => {
-            status_label.set_visible(false);
-            for v in versions {
-                list_store.append(&KernelObject::new(v));
+        match listed {
+            Ok(versions) if versions.is_empty() => {
+                self.status.set_text("No removable kernel versions found.");
             }
-        }
-        Err(e) => {
-            status_label.set_text(&format!("Could not list kernels: {e}"));
-            status_label.set_visible(true);
+            Ok(versions) => {
+                self.status.set_visible(false);
+                for v in versions {
+                    self.store.append(&KernelObject::new(v));
+                }
+            }
+            Err(e) => self
+                .status
+                .set_text(&format!("Could not list kernels: {e}")),
         }
     }
 }
@@ -236,6 +247,49 @@ fn checked_versions(store: &gio::ListStore) -> Vec<String> {
         .collect()
 }
 
+/// Asks before purging the ticked kernels, and returns the question if there
+/// was anything to ask. `finished` runs after the purge, however it went.
+fn purge_checked(
+    store: &gio::ListStore,
+    session: &Rc<dyn Session>,
+    parent: Option<&gtk::Window>,
+    finished: impl Fn() + 'static,
+) -> Option<gtk::Window> {
+    let versions = checked_versions(store);
+    if versions.is_empty() {
+        return None;
+    }
+    let shown = versions.join("\n");
+    let session = session.clone();
+    let window = parent.map(ObjectExt::downgrade);
+    Some(confirm(
+        parent,
+        &Confirm {
+            title: "Purge Old Kernels?",
+            body: &[
+                Line::Text("These kernel versions and their modules will be removed:"),
+                Line::Detail(&shown),
+            ],
+            action: "Purge",
+            destructive: true,
+        },
+        move |yes| {
+            if !yes {
+                return;
+            }
+            // The versions the user was shown, even if the list has been
+            // scanned again since.
+            apply_dialog::run_recorded(
+                window.and_then(|w| w.upgrade()).as_ref(),
+                &session,
+                &[format!("VKPURGE {}", versions.join(" "))],
+                "Purging Old Kernels",
+                move |_success| finished(),
+            );
+        },
+    ))
+}
+
 pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
     let (dlg, outer) = modal_window("Purge Old Kernels", parent, true, (460, 420), 8);
 
@@ -254,9 +308,13 @@ pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
     status_label.set_visible(false);
     outer.append(&status_label);
 
-    let list_store = gio::ListStore::new::<KernelObject>();
+    let list = Rc::new(KernelList {
+        store: gio::ListStore::new::<KernelObject>(),
+        status: status_label,
+        scan: Cell::new(0),
+    });
 
-    let column_view = kernel_view(&list_store);
+    let column_view = kernel_view(&list.store);
 
     let scroll = gtk::ScrolledWindow::new();
     scroll.set_child(Some(&column_view));
@@ -264,7 +322,7 @@ pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
     scroll.set_min_content_height(220);
     outer.append(&scroll);
 
-    refresh(&list_store, &status_label);
+    list.refresh();
 
     let btn_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     btn_box.set_halign(gtk::Align::End);
@@ -275,7 +333,7 @@ pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
     let select_all_btn = gtk::Button::with_label("Select All");
     let purge_btn = gtk::Button::with_label("Purge Selected");
     purge_btn.add_css_class("destructive-action");
-    follow_ticks(&purge_btn, &list_store);
+    follow_ticks(&purge_btn, &list.store);
     btn_box.append(&reload_btn);
     btn_box.append(&select_all_btn);
     btn_box.append(&purge_btn);
@@ -283,61 +341,26 @@ pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
     let close_btn = close_button(&outer, &dlg, 0);
 
     {
-        let list_store = list_store.clone();
-        let status_label = status_label.clone();
-        reload_btn.connect_clicked(move |_| {
-            refresh(&list_store, &status_label);
-        });
+        let list = list.clone();
+        reload_btn.connect_clicked(move |_| list.refresh());
     }
 
     {
-        let list_store = list_store.clone();
-        select_all_btn.connect_clicked(move |_| check_all(&list_store));
+        let store = list.store.clone();
+        select_all_btn.connect_clicked(move |_| check_all(&store));
     }
 
     {
-        let list_store = list_store;
         let session = session.clone();
         // Weak: a handler on a child that owns its window would keep it alive.
         let window = dlg.downgrade();
-        let status_label = status_label;
         purge_btn.connect_clicked(move |_| {
-            let versions = checked_versions(&list_store);
-            if versions.is_empty() {
-                return;
-            }
-            let list_store = list_store.clone();
-            let status_label = status_label.clone();
-            let session = session.clone();
-            let parent = window.clone();
-            confirm(
+            let rescan = list.clone();
+            purge_checked(
+                &list.store,
+                &session,
                 window.upgrade().as_ref(),
-                &Confirm {
-                    title: "Purge Old Kernels?",
-                    body: &[
-                        Line::Text("These kernel versions and their modules will be removed:"),
-                        Line::Detail(&versions.join("\n")),
-                    ],
-                    action: "Purge",
-                    destructive: true,
-                },
-                move |yes| {
-                    if !yes {
-                        return;
-                    }
-                    // The versions the user was shown, even if the list has
-                    // been scanned again since.
-                    let cmd = format!("VKPURGE {}", versions.join(" "));
-                    apply_dialog::run_recorded(
-                        parent.upgrade().as_ref(),
-                        &session,
-                        &[cmd],
-                        "Purging Old Kernels",
-                        move |_success| {
-                            refresh(&list_store, &status_label);
-                        },
-                    );
-                },
+                move || rescan.refresh(),
             );
         });
     }
@@ -348,6 +371,7 @@ pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::transaction::DisconnectReason;
     use std::time::{Duration, Instant};
 
     fn store_of(versions: &[&str]) -> gio::ListStore {
@@ -451,19 +475,108 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
-    fn a_later_scan_replaces_the_list_instead_of_adding_to_it() {
+    fn only_the_newest_scan_fills_the_list() {
         crate::ui::run_on_gtk_thread(|| {
-            let store = store_of(&[]);
-            let status = gtk::Label::new(None);
-            let listed = || Ok(vec!["6.1.1_1".to_string(), "6.1.2_1".to_string()]);
-            // Two scans can be running at once, and both report.
-            show_kernels(&store, &status, listed());
-            show_kernels(&store, &status, listed());
-            assert_eq!(store.n_items(), 2);
+            let list = KernelList {
+                store: store_of(&[]),
+                status: gtk::Label::new(None),
+                scan: Cell::new(0),
+            };
+            let versions = || {
+                (0..list.store.n_items())
+                    .filter_map(|i| list.store.item(i))
+                    .map(|o| kernel_of(&o).version())
+                    .collect::<Vec<_>>()
+            };
+            let old = list.start_scan();
+            let new = list.start_scan();
+            // The older scan reports first: the newer one is still awaited.
+            list.show(old, Ok(vec!["6.1.1_1".to_string()]));
+            assert!(versions().is_empty());
+            assert!(list.status.text().starts_with("Listing"));
+            assert!(list.status.is_visible());
+            list.show(new, Ok(vec!["6.1.2_1".to_string()]));
+            assert_eq!(versions(), ["6.1.2_1"]);
+            assert!(!list.status.is_visible());
 
-            show_kernels(&store, &status, Err("boom".to_string()));
-            assert_eq!(store.n_items(), 0);
-            assert_eq!(status.text(), "Could not list kernels: boom");
+            // The older scan reports last.
+            let old = list.start_scan();
+            let new = list.start_scan();
+            list.show(new, Err("boom".to_string()));
+            list.show(old, Ok(vec!["6.1.1_1".to_string()]));
+            assert!(versions().is_empty());
+            assert_eq!(list.status.text(), "Could not list kernels: boom");
+            assert!(list.status.is_visible());
+        });
+    }
+
+    /// Records what it is asked to run, and runs nothing. It never reports an
+    /// end either, so nothing is written to the transaction history.
+    #[derive(Default)]
+    struct FakeSession {
+        batches: RefCell<Vec<Vec<String>>>,
+    }
+
+    impl Session for FakeSession {
+        fn connect_log(&self, _: Box<dyn Fn(&str)>) -> u64 {
+            0
+        }
+        fn disconnect_log(&self, _: u64) {}
+        fn connect_disconnected(&self, _: Box<dyn Fn(DisconnectReason)>) -> u64 {
+            0
+        }
+        fn disconnect_disconnected(&self, _: u64) {}
+        fn run_batch(&self, commands: Vec<String>, _: Box<dyn FnOnce(bool)>) {
+            self.batches.borrow_mut().push(commands);
+        }
+    }
+
+    fn click(window: &gtk::Window, label: &str) {
+        let mut buttons = Vec::<gtk::Button>::new();
+        descendants(window.upcast_ref(), &mut buttons);
+        buttons
+            .iter()
+            .find(|b| b.label().as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("no {label} button"))
+            .emit_clicked();
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn purging_runs_only_after_yes_and_only_what_was_shown() {
+        crate::ui::run_on_gtk_thread(|| {
+            let fake = Rc::new(FakeSession::default());
+            let session: Rc<dyn Session> = fake.clone();
+            let store = store_of(&["6.1.1_1", "6.1.2_1", "6.1.3_1"]);
+            let ask = || purge_checked(&store, &session, None, || {});
+            assert!(ask().is_none(), "nothing is ticked");
+
+            for i in [0, 2] {
+                kernel_of(&store.item(i).expect("kernel")).set_checked(true);
+            }
+            click(&ask().expect("question"), "Cancel");
+            ask().expect("question").close();
+            assert!(fake.batches.borrow().is_empty());
+
+            let question = ask().expect("question");
+            let mut labels = Vec::<gtk::Label>::new();
+            descendants(question.upcast_ref(), &mut labels);
+            assert!(labels.iter().any(|l| l.text() == "6.1.1_1\n6.1.3_1"));
+            // A scan ends while the question is open, and other kernels get ticked.
+            store.remove_all();
+            store.append(&KernelObject::new("6.2.1_1".to_string()));
+            check_all(&store);
+            assert!(fake.batches.borrow().is_empty());
+            click(&question, "Purge");
+            assert_eq!(*fake.batches.borrow(), [["VKPURGE 6.1.1_1 6.1.3_1"]]);
+
+            for window in gtk::Window::list_toplevels() {
+                if let Ok(window) = window.downcast::<gtk::Window>() {
+                    if window.title().as_deref() == Some("Purging Old Kernels") {
+                        window.destroy();
+                    }
+                }
+            }
         });
     }
 }
