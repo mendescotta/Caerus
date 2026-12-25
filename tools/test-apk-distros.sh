@@ -39,7 +39,7 @@ for img in "$@"; do
             host=${img#ssh:}
             # A unique scratch directory per run: never delete a fixed path.
             remote=$(ssh "$host" 'mktemp -d /tmp/caerus-apk-test.XXXXXX') || { status=1; continue; }
-            tar -C "$here" --exclude=./target --exclude=./.git --exclude=./temp --exclude=./.claude --exclude=./reports -cf - . |
+            tar -C "$here" --exclude=./target --exclude=./.git --exclude=./temp --exclude=./.claude -cf - . |
                 ssh "$host" "mkdir -p '$remote/src' '$remote/out' && tar -xf - -C '$remote/src'" || rc=1
             if [ $rc -eq 0 ]; then
                 ssh "$host" "GUI=$gui sh '$remote/src/tools/test-apk-distro-worker.sh' '$remote/src' '$remote/work' '$remote/out'" >"$out/$tag.log" 2>&1 || rc=$?

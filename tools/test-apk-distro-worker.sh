@@ -31,7 +31,7 @@ echo "rustc: $(rustc --version 2>&1)"
 
 for f in "$src"/* "$src"/.[!.]*; do
     [ -e "$f" ] || continue
-    case ${f##*/} in target|temp|.git|.claude|reports) continue ;; esac
+    case ${f##*/} in target|temp|.git|.claude) continue ;; esac
     cp -a "$f" "$work/build/" || exit 1
 done
 cd "$work/build" || exit 1
