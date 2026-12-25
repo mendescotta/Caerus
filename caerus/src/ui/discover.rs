@@ -30,8 +30,10 @@ struct Inner {
     empty: gtk::Label,
     no_results: EmptyState,
     results: gio::ListStore,
+    results_cards: Rc<ShownCards>,
     results_grid: gtk::GridView,
     category: gio::ListStore,
+    category_cards: Rc<ShownCards>,
     category_grid: gtk::GridView,
     system: Rc<SystemSource>,
     entries: RefCell<Vec<Entry>>,
@@ -39,7 +41,7 @@ struct Inner {
     query: RefCell<String>,
     /// Empty until a category is opened.
     current_category: RefCell<String>,
-    /// The package on the application page.
+    /// The package on the application page, while that page is open.
     current_app: RefCell<Option<String>>,
     /// Explore is out of date.
     dirty: Cell<bool>,
@@ -92,9 +94,11 @@ impl Discover {
 
         let inner = Rc::new_cyclic(|weak| {
             let results = gio::ListStore::new::<glib::BoxedAnyObject>();
-            let results_grid = entry_grid(weak, &results, "results");
+            let results_cards = Rc::<ShownCards>::default();
+            let results_grid = entry_grid(weak, &results, &results_cards, "results");
             let category = gio::ListStore::new::<glib::BoxedAnyObject>();
-            let category_grid = entry_grid(weak, &category, "category");
+            let category_cards = Rc::<ShownCards>::default();
+            let category_grid = entry_grid(weak, &category, &category_cards, "category");
             let pages = StorePages::new(&explore, &results_grid, &category_grid);
             root.append(&pages.stack);
             if let Some(page) = pages.results_title.parent() {
@@ -112,8 +116,10 @@ impl Discover {
                 empty,
                 no_results,
                 results,
+                results_cards,
                 results_grid,
                 category,
+                category_cards,
                 category_grid,
                 system: SystemSource::new(open),
                 entries: RefCell::default(),
@@ -141,6 +147,12 @@ impl Discover {
                     let page = stack.visible_child_name().unwrap_or_default();
                     let titled = matches!(page.as_str(), "explore" | "results");
                     inner.header.widget().set_visible(titled);
+                    if page != "app" {
+                        let left = inner.current_app.take();
+                        if let Some(package) = left.filter(|_| page == "explore") {
+                            focus_recommendation(&inner, &package);
+                        }
+                    }
                 }
             });
         let weak = Rc::downgrade(&inner);
@@ -272,14 +284,45 @@ impl Discover {
     }
 }
 
+/// The cards a grid has made, each with the item it last showed.
+#[derive(Default)]
+struct ShownCards(RefCell<Vec<(glib::WeakRef<gtk::Box>, glib::WeakRef<glib::Object>)>>);
+
+impl ShownCards {
+    fn set(&self, card: &AppCard, item: &glib::Object) {
+        let mut cards = self.0.borrow_mut();
+        cards.retain(|(root, _)| root.upgrade().is_some_and(|root| root != card.root));
+        cards.push((card.root.downgrade(), item.downgrade()));
+    }
+
+    /// Fills the card showing `item` again, if there is one.
+    fn update(&self, item: &glib::Object, entry: &Entry) {
+        // The newest first: a card scrolled away may have shown it before.
+        let card = self.0.borrow().iter().rev().find_map(|(root, shown)| {
+            let shows_it = shown.upgrade().is_some_and(|shown| shown == *item);
+            root.upgrade().filter(|_| shows_it)
+        });
+        if let Some(card) = card.as_ref().and_then(AppCard::find) {
+            fill_card(&card, entry);
+        }
+    }
+}
+
 /// A grid of cards over `model`, whose app pages go back to `from`.
-fn entry_grid(weak: &Weak<Inner>, model: &gio::ListStore, from: &'static str) -> gtk::GridView {
+fn entry_grid(
+    weak: &Weak<Inner>,
+    model: &gio::ListStore,
+    cards: &Rc<ShownCards>,
+    from: &'static str,
+) -> gtk::GridView {
     let weak = weak.clone();
+    let cards = cards.clone();
     card_grid(
         model,
-        |card, item| {
+        move |card, item| {
             if let Some(entry) = entry_of(item) {
                 fill_card(card, &entry);
+                cards.set(card, item);
             }
         },
         move |item| {
@@ -441,7 +484,7 @@ fn update_results(inner: &Inner) {
         .results_title
         .set_text(&results_title(found.len()));
     inner.no_results.widget().set_visible(found.is_empty());
-    show_entries(&inner.results, &found);
+    show_entries(&inner.results, &inner.results_cards, &found);
 }
 
 fn results_title(count: usize) -> String {
@@ -475,12 +518,13 @@ fn update_category(inner: &Inner) {
             found.len()
         )
     });
-    show_entries(&inner.category, &found);
+    show_entries(&inner.category, &inner.category_cards, &found);
 }
 
-/// Makes `model` hold `entries`. While they are the same apps, only the ones
-/// that changed are replaced, so the grid keeps its scroll position.
-fn show_entries(model: &gio::ListStore, entries: &[&Entry]) {
+/// Makes `model` hold `entries`. While they are the same apps, the items stay
+/// and only changed cards are filled again: replacing the item of the focused
+/// card would send the focus, and the scroll position, to the first one.
+fn show_entries(model: &gio::ListStore, cards: &ShownCards, entries: &[&Entry]) {
     let shown: Vec<_> = model
         .iter::<glib::Object>()
         .map(|item| item.ok().as_ref().and_then(entry_of))
@@ -501,7 +545,13 @@ fn show_entries(model: &gio::ListStore, entries: &[&Entry]) {
     }
     for (position, (shown, &entry)) in (0..).zip(shown.iter().zip(entries)) {
         if shown.as_ref() != Some(entry) {
-            model.splice(position, 1, &[glib::BoxedAnyObject::new(entry.clone())]);
+            let Some(item) = model.item(position) else {
+                continue;
+            };
+            if let Some(boxed) = item.downcast_ref::<glib::BoxedAnyObject>() {
+                boxed.replace(entry.clone());
+                cards.update(&item, entry);
+            }
         }
     }
 }
@@ -519,14 +569,38 @@ fn show_app(inner: &Rc<Inner>, package: &str, from: &'static str) {
     fill_app_page(inner);
 }
 
+/// Puts the focus back on the recommendation the user came from: a change
+/// makes those cards anew, and GTK would focus the first widget instead.
+fn focus_recommendation(inner: &Inner, package: &str) {
+    let focus = inner.root.root().and_then(|root| root.focus());
+    if focus.is_some_and(|focus| focus.is_ancestor(&inner.search)) {
+        return;
+    }
+    let position = recommendations(&inner.entries.borrow())
+        .iter()
+        .position(|entry| package_of(entry) == Some(package));
+    let card = position
+        .and_then(|position| i32::try_from(position).ok())
+        .and_then(|position| inner.recommended.child_at_index(position))
+        .and_then(|child| child.child());
+    if let Some(card) = card {
+        card.grab_focus();
+    }
+}
+
 fn fill_app_page(inner: &Rc<Inner>) {
     let Some(package) = inner.current_app.borrow().clone() else {
         return;
     };
     let app = &inner.pages.app;
-    // The buttons are made anew; whoever pressed one with the keyboard
-    // stays on it.
-    let focused = app.actions.focus_child().is_some();
+    // The buttons are made anew; the focus stays on the same one.
+    let focused = app.actions.focus_child().and_then(|focused| {
+        app.actions
+            .observe_children()
+            .iter::<glib::Object>()
+            .flatten()
+            .position(|button| button == focused)
+    });
     let weak = Rc::downgrade(inner);
     let refresh = Rc::new(move || {
         if let Some(inner) = weak.upgrade() {
@@ -538,8 +612,9 @@ fn fill_app_page(inner: &Rc<Inner>) {
         // go back where the user came from, as the Back button would.
         inner.current_app.take();
         inner.pages.leave_app();
-    } else if focused {
-        if let Some(button) = app.actions.first_child() {
+    } else if let Some(position) = focused.and_then(|position| u32::try_from(position).ok()) {
+        let button = app.actions.observe_children().item(position);
+        if let Some(button) = button.and_downcast::<gtk::Widget>() {
             button.grab_focus();
         }
     }
@@ -635,19 +710,24 @@ mod tests {
             settle();
             let place = scroll(grid);
             assert!(place > 500.0, "{place}");
-            let before: Vec<_> = inner.category.iter::<glib::Object>().flatten().collect();
+            let chips = || -> Vec<_> {
+                let items = inner.category.iter::<glib::Object>().flatten();
+                items
+                    .map(|item| entry_of(&item).unwrap().offers[0].chip)
+                    .collect()
+            };
+            let before = chips();
 
             store.set_mark("browser-40", PkgMark::Upgrade);
             discover.refresh_marks();
             settle();
             assert_eq!(scroll(grid), place);
-            let after: Vec<_> = inner.category.iter::<glib::Object>().flatten().collect();
+            let after = chips();
             let changed: Vec<_> = (0..90).filter(|&i| before[i] != after[i]).collect();
             assert_eq!(changed, [40]);
-            assert_eq!(
-                entry_of(&after[40]).unwrap().offers[0].chip,
-                Some(("Update queued", "chip-accent"))
-            );
+            assert_eq!(after[40], Some(("Update queued", "chip-accent")));
+            assert_eq!(shown_chip(grid, "browser-40"), "Update queued");
+            assert_eq!(shown_chip(grid, "browser-41"), "Update available");
 
             // Another category starts at its top.
             show_category(inner, "Video");
@@ -686,6 +766,186 @@ mod tests {
             button().emit_clicked();
             assert_eq!(button().label().as_deref(), Some("Update"));
             assert!(!inner.pages.app.note.is_visible());
+            window.destroy();
+        });
+    }
+
+    fn focus_of(window: &gtk::Window) -> Option<gtk::Widget> {
+        gtk::prelude::GtkWindowExt::focus(window)
+    }
+
+    /// The name on the card that has the focus.
+    fn focused_card(window: &gtk::Window) -> Option<String> {
+        let focus = focus_of(window)?;
+        let root = focus.first_child().and_downcast::<gtk::Box>()?;
+        AppCard::find(&root).map(|card| card.name.text().to_string())
+    }
+
+    /// The chip on the card of `name`, which must be on screen.
+    fn shown_chip(grid: &gtk::GridView, name: &str) -> String {
+        let mut cell = grid.first_child();
+        while let Some(current) = cell {
+            let root = current.first_child().and_downcast::<gtk::Box>();
+            let card = root.as_ref().and_then(AppCard::find);
+            if let Some(card) = card.filter(|card| card.name.text() == name) {
+                return card.chip.text().to_string();
+            }
+            cell = current.next_sibling();
+        }
+        panic!("no card for {name}");
+    }
+
+    fn button_labelled(widget: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+        if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+            let mut inside = button.child();
+            while let Some(child) = inside {
+                if let Some(text) = child.downcast_ref::<gtk::Label>() {
+                    return (text.text() == label).then(|| button.clone());
+                }
+                inside = child.first_child().or_else(|| child.next_sibling());
+            }
+            return None;
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            if let Some(found) = button_labelled(&current, label) {
+                return Some(found);
+            }
+            child = current.next_sibling();
+        }
+        None
+    }
+
+    /// Queues or cancels the shown app's change, then leaves its page.
+    fn queue_and_leave(discover: &Discover, by_escape: bool) {
+        let pages = &discover.inner.pages;
+        settle();
+        let button = pages.app.actions.first_child();
+        let button = button.and_downcast::<gtk::Button>().unwrap();
+        assert!(button.grab_focus());
+        button.emit_clicked();
+        settle();
+        if by_escape {
+            assert!(discover.handle_escape());
+        } else {
+            let page = pages.stack.visible_child().unwrap();
+            let back = button_labelled(&page, "Back").unwrap();
+            assert!(back.grab_focus());
+            back.emit_clicked();
+        }
+        settle();
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn leaving_a_queued_app_returns_to_its_card() {
+        crate::ui::run_on_gtk_thread(|| {
+            let (discover, _store) = discover(&packages());
+            let window = in_window(&discover);
+            let inner = &discover.inner;
+            for page in ["category", "results"] {
+                let grid = if page == "category" {
+                    show_category(inner, "Web");
+                    &inner.category_grid
+                } else {
+                    inner.search.set_text("browser");
+                    set_query(inner, "browser");
+                    &inner.results_grid
+                };
+                wait_until("a long grid", || {
+                    grid.vadjustment().is_some_and(|adj| adj.upper() > 2000.0)
+                });
+                for by_escape in [false, true] {
+                    grid.scroll_to(40, gtk::ListScrollFlags::FOCUS, None);
+                    assert!(grid.grab_focus());
+                    settle();
+                    // Away from the edge, where merely showing it would put it.
+                    let edge = scroll(grid);
+                    grid.vadjustment().unwrap().set_value(edge + 120.0);
+                    settle();
+                    let place = scroll(grid);
+                    assert!(place > 500.0 && place > edge, "{place}");
+                    let card = focused_card(&window);
+                    assert!(card.is_some());
+                    grid.emit_by_name::<()>("activate", &[&40u32]);
+                    queue_and_leave(&discover, by_escape);
+                    let shown = inner.pages.stack.visible_child_name();
+                    assert_eq!(shown.as_deref(), Some(page));
+                    let now = scroll(grid);
+                    assert!(
+                        (now - place).abs() <= 1.0,
+                        "{page}, Esc {by_escape}: {place} became {now}"
+                    );
+                    assert_eq!(focused_card(&window), card);
+                }
+            }
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn leaving_a_queued_app_returns_to_its_recommendation() {
+        crate::ui::run_on_gtk_thread(|| {
+            let (discover, _store) = discover(&packages());
+            let window = in_window(&discover);
+            let inner = &discover.inner;
+            let card = || {
+                let child = inner.recommended.child_at_index(1)?;
+                child.child().and_downcast::<gtk::Button>()
+            };
+            wait_until("the front page", || card().is_some_and(|c| c.is_mapped()));
+            assert!(card().unwrap().grab_focus());
+            let name = focused_card(&window);
+            assert!(name.is_some());
+            card().unwrap().emit_clicked();
+            queue_and_leave(&discover, false);
+            assert_eq!(focused_card(&window), name);
+            window.destroy();
+        });
+    }
+
+    /// Typing a search on an app page, or opening another category later,
+    /// must not send the focus to the app seen before.
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn only_leaving_an_app_focuses_its_card() {
+        crate::ui::run_on_gtk_thread(|| {
+            let (discover, _store) = discover(&packages());
+            let window = in_window(&discover);
+            let inner = &discover.inner;
+            show_category(inner, "Web");
+            settle();
+            show_app(inner, "browser-40", "category");
+            settle();
+            assert!(inner.search.grab_focus());
+            set_query(inner, "browser");
+            settle();
+            assert!(focus_of(&window).is_some_and(|f| f.is_ancestor(&inner.search)));
+            assert_eq!(scroll(&inner.results_grid), 0.0);
+            set_query(inner, "");
+            show_category(inner, "Web");
+            settle();
+            assert_eq!(scroll(&inner.category_grid), 0.0);
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn a_refresh_keeps_the_focus_on_the_same_button() {
+        crate::ui::run_on_gtk_thread(|| {
+            let (discover, store) = discover(&packages());
+            let window = in_window(&discover);
+            let inner = &discover.inner;
+            show_app(inner, "browser-03", "explore");
+            settle();
+            let details = || inner.pages.app.actions.last_child().unwrap();
+            assert!(details().grab_focus());
+            store.set_mark("browser-40", PkgMark::Upgrade);
+            discover.refresh_marks();
+            settle();
+            assert_eq!(focus_of(&window), Some(details()));
             window.destroy();
         });
     }
