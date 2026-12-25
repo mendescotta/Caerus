@@ -8,6 +8,6 @@ Exec=caerus
 Icon=org.voidlinux.caerus
 Terminal=false
 Categories=System;PackageManager;GTK;
-Keywords=package;install;remove;update;xbps;void;apk;chimera;
+Keywords=package;install;remove;update;xbps;void;apk;chimera;alpine;flatpak;appimage;firmware;
 StartupNotify=true
 StartupWMClass=caerus

@@ -26,7 +26,7 @@ jobs:
           xbps-install -Sy
           xbps-install -uy xbps
           xbps-install -Suy
-          xbps-install -y base-devel libxbps-devel gtk4-devel libadwaita-devel pkg-config rust cargo clang zstd git github-cli AppStream
+          xbps-install -y base-devel libxbps-devel gtk4-devel pkg-config rust cargo clang git github-cli AppStream
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
