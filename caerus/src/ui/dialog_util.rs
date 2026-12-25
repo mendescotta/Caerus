@@ -92,6 +92,25 @@ pub fn close_button(outer: &gtk::Box, dlg: &gtk::Window, margin_top: i32) -> gtk
     close_btn
 }
 
+/// A search box for a [`modal_window`]: Esc clears it, and closes the window
+/// once it is empty. A focused search entry keeps Esc for its `stop-search`
+/// signal, so the window's own handler never sees the key.
+pub fn dialog_search_entry(dlg: &gtk::Window, placeholder: &str, label: &str) -> gtk::SearchEntry {
+    let search = gtk::SearchEntry::new();
+    search.set_placeholder_text(Some(placeholder));
+    search.update_property(&[gtk::accessible::Property::Label(label)]);
+    // Weak: a handler on a child that owns its window would keep it alive.
+    let dlg = dlg.downgrade();
+    search.connect_stop_search(move |search| {
+        if !search.text().is_empty() {
+            search.set_text("");
+        } else if let Some(dlg) = dlg.upgrade() {
+            dlg.close();
+        }
+    });
+    search
+}
+
 pub fn cancel_button_row(margin_top: i32) -> (gtk::Box, gtk::Button) {
     let btn_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     btn_box.set_halign(gtk::Align::End);
@@ -402,6 +421,44 @@ mod confirm_tests {
                 assert_eq!(*answers.borrow(), [expected], "{name}");
                 assert!(weak.upgrade().is_none(), "{name}: window kept alive");
             }
+        });
+    }
+}
+
+#[cfg(test)]
+mod search_entry_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn escape_clears_a_dialog_search_then_closes() {
+        crate::ui::run_on_gtk_thread(|| {
+            let (dlg, outer) = modal_window("Search", None, false, (300, -1), 0);
+            let search = dialog_search_entry(&dlg, "Find…", "Find things");
+            outer.append(&search);
+            let closes = Rc::new(Cell::new(0));
+            let seen = closes.clone();
+            dlg.connect_close_request(move |_| {
+                seen.set(seen.get() + 1);
+                glib::Propagation::Proceed
+            });
+            let queries = Rc::new(RefCell::new(Vec::new()));
+            let seen = queries.clone();
+            search.connect_search_changed(move |s| seen.borrow_mut().push(s.text().to_string()));
+            present_focused(&dlg, &search);
+
+            search.set_text("abc");
+            search.emit_by_name::<()>("stop-search", &[]);
+            assert_eq!(search.text(), "");
+            assert!(dlg.is_visible());
+            assert_eq!(closes.get(), 0);
+            // At once, not after the typing delay: the full list comes back.
+            assert_eq!(queries.borrow().last().map(String::as_str), Some(""));
+
+            search.emit_by_name::<()>("stop-search", &[]);
+            assert_eq!(closes.get(), 1);
+            assert!(!dlg.is_visible());
         });
     }
 }

@@ -1,16 +1,16 @@
 use crate::backend::history;
-use crate::ui::dialog_util::{close_button, modal_window, present_focused};
+use crate::ui::dialog_util::{close_button, dialog_search_entry, modal_window, present_focused};
 use crate::ui::widgets::{set_pill, status_pill, EmptyState, PillKind};
 use gtk::prelude::*;
 use std::rc::Rc;
 
 pub fn show(parent: Option<&gtk::Window>) {
     let (dlg, outer) = modal_window("Transaction History", parent, true, (680, 540), 12);
-    let search = gtk::SearchEntry::new();
-    search.set_placeholder_text(Some("Search packages, versions, dates or logs…"));
-    search.update_property(&[gtk::accessible::Property::Label(
+    let search = dialog_search_entry(
+        &dlg,
+        "Search packages, versions, dates or logs…",
         "Search transaction history",
-    )]);
+    );
     outer.append(&search);
     let scroll = gtk::ScrolledWindow::new();
     scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
