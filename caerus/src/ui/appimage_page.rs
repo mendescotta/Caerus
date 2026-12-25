@@ -1329,7 +1329,7 @@ impl AppImagePage {
         let foreign_section = gtk::Box::new(gtk::Orientation::Vertical, 8);
         foreign_section.set_margin_top(18);
         foreign_section.set_visible(false);
-        let foreign_title = crate::ui::discover::heading("Not managed by Caerus");
+        let foreign_title = crate::ui::store_parts::heading("Not managed by Caerus");
         foreign_section.append(&foreign_title);
         let foreign_note = gtk::Label::new(Some(
             "AppImages set up by another tool or by hand, found in ~/Applications, \
@@ -1389,7 +1389,7 @@ impl AppImagePage {
         empty.append(&gtk::Label::new(Some("No AppImages integrated yet")));
         result_stack.add_named(&empty, Some("empty"));
 
-        let cards = crate::ui::discover::grid(3);
+        let cards = crate::ui::store_parts::grid(3);
         cards.set_margin_top(4);
         {
             let state = Rc::downgrade(&state);

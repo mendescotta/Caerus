@@ -226,7 +226,6 @@ fn focus_first(widget: &gtk::Widget) -> bool {
 }
 
 /// What Esc, or a Back button, does in a store view.
-#[cfg(any(feature = "flatpak", feature = "appimage", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StoreEscape {
     Back(&'static str),
@@ -236,7 +235,6 @@ pub(super) enum StoreEscape {
 
 /// `page` is the store view's visible page, `app_return` where its app page
 /// was opened from, `searching` whether a search is typed.
-#[cfg(any(feature = "flatpak", feature = "appimage", test))]
 pub(super) fn store_escape_action(
     page: &str,
     app_return: &'static str,
@@ -258,7 +256,6 @@ pub(super) fn store_escape_action(
 /// `reported` is the search the view was last told about: the entry reports
 /// typed text after a delay, and taking back an edit before then keeps it
 /// from moving the page after Esc.
-#[cfg(any(feature = "flatpak", feature = "appimage"))]
 pub(super) fn run_store_escape(
     pages: &gtk::Stack,
     search: &gtk::SearchEntry,

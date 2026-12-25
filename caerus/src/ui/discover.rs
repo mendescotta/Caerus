@@ -4,6 +4,10 @@ use super::catalog::{category_style, discovered_apps, DiscoverApp, CATEGORIES, F
 use crate::backend::package::{pkg_format_size, Package, PkgMark, PkgState};
 use crate::backend::package_store::PackageStore;
 use crate::ui::dialog_util::clear_on_escape;
+use crate::ui::store_parts::{
+    self, back_button, clamped_page, clear_flow, grid, heading, set_store_columns,
+    symbolic_or_fallback, tile,
+};
 use crate::ui::widgets::{EmptyState, PageHeader};
 use crate::ui::{deps_confirm, remove_confirm};
 use gtk::prelude::*;
@@ -17,9 +21,6 @@ type OpenPackage = Rc<RefCell<Option<Box<dyn Fn(&str)>>>>;
 const MAX_RECOMMENDED: usize = 12;
 /// Search results are plain widgets, not a recycled list view.
 const MAX_RESULTS: usize = 120;
-/// Content stops growing past this width, as in GNOME Software.
-pub(super) const CONTENT_WIDTH: i32 = 980;
-
 struct AppPage {
     icon: gtk::Box,
     name: gtk::Label,
@@ -61,243 +62,9 @@ pub struct Discover {
     inner: Rc<Inner>,
 }
 
-/// An app card, as the Flatpak store and the AppImageHub search show them;
-/// its parts are found again from its root when a grid rebinds it.
-#[cfg_attr(not(any(feature = "flatpak", feature = "appimage")), allow(dead_code))]
-pub(super) struct AppCard {
-    pub(super) root: gtk::Box,
-    pub(super) icon: gtk::Image,
-    pub(super) name: gtk::Label,
-    pub(super) developer: gtk::Label,
-    pub(super) summary: gtk::Label,
-    pub(super) chip: gtk::Label,
-}
-
-#[cfg_attr(not(any(feature = "flatpak", feature = "appimage")), allow(dead_code))]
-impl AppCard {
-    /// Same layout as Discover's app cards.
-    pub(super) fn new() -> Self {
-        let root = gtk::Box::new(gtk::Orientation::Horizontal, 16);
-        root.add_css_class("app-card");
-        root.set_hexpand(true);
-        let icon = gtk::Image::new();
-        icon.set_pixel_size(56);
-        icon.set_valign(gtk::Align::Center);
-        root.append(&icon);
-        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        text.set_valign(gtk::Align::Center);
-        text.set_hexpand(true);
-        let name = gtk::Label::new(None);
-        name.set_xalign(0.0);
-        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        // Grids fit as many cards per line as their natural width allows;
-        // a long name or summary must not cost the grid a column.
-        name.set_max_width_chars(22);
-        name.add_css_class("heading");
-        text.append(&name);
-        let developer = gtk::Label::new(None);
-        developer.set_xalign(0.0);
-        developer.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        developer.set_max_width_chars(26);
-        developer.add_css_class("caption");
-        developer.add_css_class("dim-label");
-        text.append(&developer);
-        let summary = gtk::Label::new(None);
-        summary.set_xalign(0.0);
-        summary.set_wrap(true);
-        summary.set_lines(2);
-        summary.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        summary.set_max_width_chars(24);
-        summary.set_margin_top(2);
-        text.append(&summary);
-        let chip = gtk::Label::new(Some("Installed"));
-        chip.add_css_class("chip");
-        chip.add_css_class("chip-ok");
-        chip.set_halign(gtk::Align::Start);
-        chip.set_margin_top(4);
-        text.append(&chip);
-        root.append(&text);
-        AppCard {
-            root,
-            icon,
-            name,
-            developer,
-            summary,
-            chip,
-        }
-    }
-
-    pub(super) fn find(root: &gtk::Box) -> Option<Self> {
-        let icon = root.first_child().and_downcast::<gtk::Image>()?;
-        let text = icon.next_sibling().and_downcast::<gtk::Box>()?;
-        let name = text.first_child().and_downcast::<gtk::Label>()?;
-        let developer = name.next_sibling().and_downcast::<gtk::Label>()?;
-        let summary = developer.next_sibling().and_downcast::<gtk::Label>()?;
-        let chip = summary.next_sibling().and_downcast::<gtk::Label>()?;
-        Some(AppCard {
-            root: root.clone(),
-            icon,
-            name,
-            developer,
-            summary,
-            chip,
-        })
-    }
-}
-
-pub(super) fn heading(text: &str) -> gtk::Label {
-    let label = gtk::Label::new(Some(text));
-    label.set_xalign(0.0);
-    label.add_css_class("discover-heading");
-    label
-}
-
-pub(super) fn grid(columns: u32) -> gtk::FlowBox {
-    let grid = gtk::FlowBox::new();
-    grid.set_selection_mode(gtk::SelectionMode::None);
-    grid.set_homogeneous(true);
-    grid.set_min_children_per_line(1);
-    grid.set_max_children_per_line(columns);
-    grid.set_column_spacing(12);
-    grid.set_row_spacing(12);
-    grid.set_valign(gtk::Align::Start);
-    grid
-}
-
-/// A centered column, `CONTENT_WIDTH` wide where the window allows, inside a
-/// vertical scroller. Discover, the Flatpak store and the AppImage catalogue
-/// all use it, so their pages keep one width whatever their text. Narrower
-/// windows give the column all their width; it never raises the window's
-/// minimum width the way a width request would.
-pub(super) fn clamped_page(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
-    let clamp = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    clamp.add_css_class("discover-clamp");
-    clamp.append(child);
-    let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    frame.set_hexpand(true);
-    frame.set_layout_manager(Some(clamp::ClampLayout::new(CONTENT_WIDTH)));
-    frame.append(&clamp);
-    let scroller = gtk::ScrolledWindow::new();
-    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-    scroller.set_vexpand(true);
-    scroller.set_child(Some(&frame));
-    scroller
-}
-
-/// Lays out a single child centered and at most `max` pixels wide, never
-/// narrower than the child's minimum.
-mod clamp {
-    use gtk::glib;
-    use gtk::prelude::*;
-    use gtk::subclass::prelude::*;
-
-    glib::wrapper! {
-        pub struct ClampLayout(ObjectSubclass<imp::ClampLayout>) @extends gtk::LayoutManager;
-    }
-
-    impl ClampLayout {
-        pub fn new(max: i32) -> Self {
-            let layout: Self = glib::Object::new();
-            layout.imp().max.set(max);
-            layout
-        }
-    }
-
-    mod imp {
-        use super::*;
-        use std::cell::Cell;
-
-        #[derive(Default)]
-        pub struct ClampLayout {
-            pub max: Cell<i32>,
-        }
-
-        #[glib::object_subclass]
-        impl ObjectSubclass for ClampLayout {
-            const NAME: &'static str = "CaerusClampLayout";
-            type Type = super::ClampLayout;
-            type ParentType = gtk::LayoutManager;
-        }
-
-        impl ObjectImpl for ClampLayout {}
-
-        impl ClampLayout {
-            fn child_width(&self, child: &gtk::Widget, available: i32) -> i32 {
-                let (min, ..) = child.measure(gtk::Orientation::Horizontal, -1);
-                available.min(self.max.get()).max(min)
-            }
-        }
-
-        impl LayoutManagerImpl for ClampLayout {
-            fn request_mode(&self, _widget: &gtk::Widget) -> gtk::SizeRequestMode {
-                gtk::SizeRequestMode::HeightForWidth
-            }
-
-            fn measure(
-                &self,
-                widget: &gtk::Widget,
-                orientation: gtk::Orientation,
-                for_size: i32,
-            ) -> (i32, i32, i32, i32) {
-                let Some(child) = widget.first_child().filter(WidgetExt::should_layout) else {
-                    return (0, 0, -1, -1);
-                };
-                if orientation == gtk::Orientation::Horizontal {
-                    let (min, natural, ..) = child.measure(orientation, -1);
-                    return (min, natural.min(self.max.get()).max(min), -1, -1);
-                }
-                let width = if for_size < 0 {
-                    -1
-                } else {
-                    self.child_width(&child, for_size)
-                };
-                let (min, natural, ..) = child.measure(orientation, width);
-                (min, natural, -1, -1)
-            }
-
-            fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, _baseline: i32) {
-                let Some(child) = widget.first_child().filter(WidgetExt::should_layout) else {
-                    return;
-                };
-                let child_width = self.child_width(&child, width);
-                let x = ((width - child_width) / 2).max(0);
-                child.size_allocate(&gtk::Allocation::new(x, 0, child_width, height), -1);
-            }
-        }
-    }
-}
-
-pub(super) fn back_button(label: &str) -> gtk::Button {
-    let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    content.append(&gtk::Image::from_icon_name("go-previous-symbolic"));
-    content.append(&gtk::Label::new(Some(label)));
-    let button = gtk::Button::new();
-    button.set_child(Some(&content));
-    button.add_css_class("flat");
-    button.set_halign(gtk::Align::Start);
-    button.update_property(&[gtk::accessible::Property::Label(label)]);
-    button
-}
-
-pub(super) fn clear_flow(flow: &gtk::FlowBox) {
-    while let Some(child) = flow.first_child() {
-        flow.remove(&child);
-    }
-}
-
 fn clear_list(list: &gtk::ListBox) {
     while let Some(child) = list.first_child() {
         list.remove(&child);
-    }
-}
-
-pub(super) fn symbolic_or_fallback(name: &str) -> &str {
-    let present = gtk::gdk::Display::default()
-        .is_some_and(|display| gtk::IconTheme::for_display(&display).has_icon(name));
-    if present {
-        name
-    } else {
-        "package-x-generic-symbolic"
     }
 }
 
@@ -705,25 +472,6 @@ fn set_columns(inner: &Inner) {
     );
 }
 
-/// Columns shared by Discover, the Flatpak store and the AppImage catalogue:
-/// app cards, category tiles and an app page's info tiles, by window width.
-pub(super) fn set_store_columns(
-    narrow: bool,
-    cards: &[&gtk::FlowBox],
-    categories: &gtk::FlowBox,
-    tiles: &gtk::FlowBox,
-) {
-    let fix = |flow: &gtk::FlowBox, columns: u32| {
-        flow.set_min_children_per_line(columns);
-        flow.set_max_children_per_line(columns);
-    };
-    for flow in cards {
-        fix(flow, if narrow { 1 } else { 3 });
-    }
-    fix(categories, if narrow { 2 } else { 3 });
-    fix(tiles, if narrow { 2 } else { 4 });
-}
-
 fn render_if_visible(inner: &Rc<Inner>) {
     if inner.root.is_mapped() && inner.dirty.replace(false) {
         render(inner);
@@ -831,27 +579,12 @@ fn results_title(count: usize) -> String {
 
 fn category_tile(inner: &Rc<Inner>, category: &'static str) -> gtk::Button {
     let (symbol, accent) = category_style(category);
-    let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    content.set_halign(gtk::Align::Center);
-    let icon = gtk::Image::from_icon_name(symbolic_or_fallback(symbol));
-    icon.set_pixel_size(24);
-    icon.add_css_class("category-icon");
-    icon.add_css_class(accent);
-    content.append(&icon);
-    let label = gtk::Label::new(Some(category));
-    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    content.append(&label);
-    let button = gtk::Button::new();
-    button.set_child(Some(&content));
-    button.add_css_class("category-tile");
-    button.update_property(&[gtk::accessible::Property::Label(category)]);
     let weak = Rc::downgrade(inner);
-    button.connect_clicked(move |_| {
+    store_parts::category_tile(category, symbol, accent, move || {
         if let Some(inner) = weak.upgrade() {
             show_category(&inner, category);
         }
-    });
-    button
+    })
 }
 
 fn app_card(
@@ -989,28 +722,6 @@ fn show_app(inner: &Rc<Inner>, package: &str, from: &'static str) {
     {
         scroller.vadjustment().set_value(0.0);
     }
-}
-
-pub(super) fn tile(icon: &str, value: &str, caption: &str) -> gtk::Box {
-    let tile = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    tile.add_css_class("info-tile");
-    let image = gtk::Image::from_icon_name(symbolic_or_fallback(icon));
-    image.set_pixel_size(20);
-    image.add_css_class("info-tile-icon");
-    tile.append(&image);
-    let value_label = gtk::Label::new(Some(value));
-    value_label.add_css_class("heading");
-    value_label.set_wrap(true);
-    value_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-    value_label.set_justify(gtk::Justification::Center);
-    value_label.set_max_width_chars(18);
-    value_label.set_selectable(true);
-    tile.append(&value_label);
-    let caption_label = gtk::Label::new(Some(caption));
-    caption_label.add_css_class("caption");
-    caption_label.add_css_class("dim-label");
-    tile.append(&caption_label);
-    tile
 }
 
 fn fill_app_page(inner: &Rc<Inner>, package: &str) {

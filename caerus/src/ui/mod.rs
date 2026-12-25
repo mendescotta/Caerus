@@ -35,6 +35,8 @@ pub mod package_list;
 pub mod remove_confirm;
 pub mod repo_manager;
 pub mod restart_card;
+#[cfg_attr(not(test), allow(dead_code))]
+mod store_parts;
 pub mod theme;
 #[cfg(not(feature = "adwaita"))]
 pub mod toast;

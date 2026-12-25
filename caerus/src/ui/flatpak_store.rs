@@ -2,7 +2,7 @@
 //! Explore page (installed apps, categories, new and updated apps), card
 //! grids for a category or a search, and a page per app. Built from the
 //! same pieces as Discover, so the two read as one design.
-use super::discover::{
+use super::store_parts::{
     back_button, clamped_page, clear_flow, grid, heading, set_store_columns, symbolic_or_fallback,
     tile, AppCard,
 };
