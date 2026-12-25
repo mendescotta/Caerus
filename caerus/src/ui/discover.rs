@@ -1,60 +1,49 @@
-//! Store-style discovery: section tiles, recommendations, search and an
-//! application page, all backed by the locally available packages.
-use super::catalog::{category_style, discovered_apps, DiscoverApp, CATEGORIES, FEATURED};
-use crate::backend::package::{pkg_format_size, Package, PkgMark, PkgState};
-use crate::backend::package_store::PackageStore;
-use crate::ui::dialog_util::clear_on_escape;
-use crate::ui::store_parts::{
-    self, back_button, clamped_page, clear_flow, grid, heading, set_store_columns,
-    symbolic_or_fallback, tile,
+//! Store-style discovery: categories, recommendations, search and an
+//! application page, over what every source offers.
+use super::catalog::{category_style, CATEGORIES, FEATURED};
+use super::discover_items::{default_offer, search, visible, Entry, Icon, OfferKey, Source};
+use super::discover_system::{set_package_icon, OpenPackage, SystemSource};
+use super::store_parts::{
+    card_button, card_grid, category_tile, clamped, clear_flow, grid, heading, set_icon_tile,
+    set_store_columns, AppCard, StorePages, CARD_ICON,
 };
+use crate::backend::package::Package;
+use crate::backend::package_store::PackageStore;
 use crate::ui::widgets::{EmptyState, PageHeader};
-use crate::ui::{deps_confirm, remove_confirm};
 use gtk::prelude::*;
+use gtk::{gio, glib};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::rc::Rc;
-
-type OpenPackage = Rc<RefCell<Option<Box<dyn Fn(&str)>>>>;
+use std::rc::{Rc, Weak};
 
 /// Front-page recommendations are capped so the page stays a quick overview.
 const MAX_RECOMMENDED: usize = 12;
-/// Search results are plain widgets, not a recycled list view.
-const MAX_RESULTS: usize = 120;
-struct AppPage {
-    icon: gtk::Box,
-    name: gtk::Label,
-    package: gtk::Label,
-    chip: gtk::Label,
-    primary: gtk::Button,
-    note: gtk::Label,
-    summary: gtk::Label,
-    description: gtk::Label,
-    tiles: gtk::FlowBox,
-}
+/// The sources Discover shows.
+const SOURCES: &[Source] = &[Source::System];
 
 struct Inner {
-    root: gtk::Stack,
+    root: gtk::Box,
+    header: PageHeader,
     search: gtk::SearchEntry,
-    home: gtk::Box,
+    pages: Rc<StorePages>,
     categories: gtk::FlowBox,
     recommended: gtk::FlowBox,
-    results_box: gtk::Box,
-    results_title: gtk::Label,
-    results: gtk::ListBox,
-    category_title: gtk::Label,
-    category_summary: gtk::Label,
-    category_grid: gtk::FlowBox,
-    app: AppPage,
     empty: gtk::Label,
-    available: RefCell<Vec<(DiscoverApp, Package)>>,
+    no_results: EmptyState,
+    results: gio::ListStore,
+    results_grid: gtk::GridView,
+    category: gio::ListStore,
+    category_grid: gtk::GridView,
+    system: Rc<SystemSource>,
+    entries: RefCell<Vec<Entry>>,
+    /// The search as last reported by the entry, trimmed and in lower case.
+    query: RefCell<String>,
+    /// Empty until a category is opened.
+    current_category: RefCell<String>,
+    /// The package on the application page.
     current_app: RefCell<Option<String>>,
-    app_return: Cell<&'static str>,
+    /// Explore is out of date.
     dirty: Cell<bool>,
     narrow: Cell<bool>,
-    open: OpenPackage,
-    store: RefCell<Option<PackageStore>>,
-    on_marks_changed: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 #[derive(Clone)]
@@ -62,242 +51,78 @@ pub struct Discover {
     inner: Rc<Inner>,
 }
 
-fn clear_list(list: &gtk::ListBox) {
-    while let Some(child) = list.first_child() {
-        list.remove(&child);
-    }
-}
-
-/// The application's own icon when the theme has one; otherwise a tinted
-/// tile with its section's symbol, so uninstalled apps still read as distinct.
-fn app_icon(app: &DiscoverApp, package: &str, size: i32) -> gtk::Widget {
-    let image = super::workflows::application_icon(package);
-    let themed = image.gicon().is_some()
-        || image
-            .icon_name()
-            .is_some_and(|name| name != "package-x-generic-symbolic");
-    if !themed {
-        let stem = app.desktop.trim_end_matches(".desktop");
-        let display = gtk::gdk::Display::default();
-        if !stem.is_empty()
-            && display.is_some_and(|display| gtk::IconTheme::for_display(&display).has_icon(stem))
-        {
-            image.set_icon_name(Some(stem));
-        } else {
-            let (symbol, accent) = category_style(app.category);
-            let tile = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            tile.add_css_class("app-icon-tile");
-            tile.add_css_class(accent);
-            tile.set_size_request(size, size);
-            // The glyph expands to fill the tile; stop that reaching the card.
-            tile.set_hexpand(false);
-            tile.set_vexpand(false);
-            tile.set_halign(gtk::Align::Center);
-            tile.set_valign(gtk::Align::Center);
-            let glyph = gtk::Image::from_icon_name(symbolic_or_fallback(symbol));
-            glyph.set_pixel_size(size / 2);
-            glyph.set_hexpand(true);
-            glyph.set_halign(gtk::Align::Center);
-            glyph.set_valign(gtk::Align::Center);
-            glyph.set_vexpand(true);
-            tile.append(&glyph);
-            return tile.upcast();
-        }
-    }
-    image.set_pixel_size(size);
-    image.set_valign(gtk::Align::Center);
-    image.upcast()
-}
-
-fn status_text(pkg: &Package) -> Option<(&'static str, &'static str)> {
-    match pkg.mark {
-        PkgMark::Install => return Some(("Install queued", "chip-accent")),
-        PkgMark::Upgrade => return Some(("Update queued", "chip-accent")),
-        PkgMark::Remove | PkgMark::Purge => return Some(("Removal queued", "chip-err")),
-        PkgMark::None => {}
-    }
-    match pkg.state {
-        PkgState::NotInstalled => None,
-        PkgState::Upgradable => Some(("Update available", "chip-warn")),
-        PkgState::OnHold => Some(("Installed · held", "chip-ok")),
-        PkgState::Broken => Some(("Broken", "chip-err")),
-        PkgState::Installed => Some(("Installed", "chip-ok")),
-    }
-}
-
-fn status_chip(pkg: &Package) -> Option<gtk::Label> {
-    let (text, class) = status_text(pkg)?;
-    let chip = gtk::Label::new(Some(text));
-    chip.add_css_class("chip");
-    chip.add_css_class(class);
-    chip.set_halign(gtk::Align::Start);
-    Some(chip)
-}
-
 impl Discover {
     pub fn new(open: OpenPackage) -> Self {
-        let root = gtk::Stack::new();
-        root.set_transition_type(gtk::StackTransitionType::Crossfade);
-        root.set_hhomogeneous(false);
-        root.set_vhomogeneous(false);
-        root.add_css_class("discover");
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.add_css_class("discover-headed");
 
-        // Explore: search, sections and recommendations.
-        let explore = gtk::Box::new(gtk::Orientation::Vertical, 14);
-        explore.append(
-            PageHeader::new("Discover", "Applications from your enabled repositories").widget(),
-        );
+        // Above the pages, so a search can start from any of them.
+        let head = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        head.add_css_class("discover-head");
+        let header = PageHeader::new("Discover", "Applications from your enabled repositories");
+        head.append(header.widget());
         let search = gtk::SearchEntry::new();
         search.set_placeholder_text(Some("Search applications…"));
         search.update_property(&[gtk::accessible::Property::Label("Search applications")]);
         search.add_css_class("discover-search");
-        explore.append(&search);
+        head.append(&search);
+        root.append(&clamped(&head));
 
-        let home = gtk::Box::new(gtk::Orientation::Vertical, 14);
-        home.append(&heading("Categories"));
+        let explore = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        explore.append(&heading("Categories"));
         let categories = grid(3);
         categories.add_css_class("category-grid");
-        home.append(&categories);
+        explore.append(&categories);
         let recommended_title = heading("Recommended");
         recommended_title.set_margin_top(10);
-        home.append(&recommended_title);
+        explore.append(&recommended_title);
         let recommended = grid(3);
-        home.append(&recommended);
+        explore.append(&recommended);
         let empty = gtk::Label::new(Some("Loading the local application catalog…"));
         empty.set_wrap(true);
         empty.add_css_class("dim-label");
         empty.set_margin_top(24);
-        home.append(&empty);
-        explore.append(&home);
+        explore.append(&empty);
 
-        let results_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        let results_title = heading("");
-        results_box.append(&results_title);
-        let results = gtk::ListBox::new();
-        results.set_selection_mode(gtk::SelectionMode::None);
-        results.add_css_class("boxed-list");
-        results.add_css_class("discover-results");
         let no_results = EmptyState::new(
             "edit-find-symbolic",
             "No applications match this search",
             "Try another name, or search all packages from the header.",
         );
-        results.set_placeholder(Some(no_results.widget()));
-        results_box.append(&results);
-        results_box.set_visible(false);
-        explore.append(&results_box);
-        root.add_named(&clamped_page(&explore), Some("explore"));
 
-        // A single section.
-        let category = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        let category_back = back_button("Explore");
-        category.append(&category_back);
-        let category_title = gtk::Label::new(None);
-        category_title.set_xalign(0.0);
-        category_title.add_css_class("title-1");
-        category.append(&category_title);
-        let category_summary = gtk::Label::new(None);
-        category_summary.set_xalign(0.0);
-        category_summary.add_css_class("dim-label");
-        category.append(&category_summary);
-        let category_grid = grid(3);
-        category_grid.set_margin_top(6);
-        category.append(&category_grid);
-        root.add_named(&clamped_page(&category), Some("category"));
-
-        // One application.
-        let app_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
-        let app_back = back_button("Back");
-        app_box.append(&app_back);
-        let hero = gtk::Box::new(gtk::Orientation::Horizontal, 24);
-        hero.add_css_class("app-hero");
-        let app_icon_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        app_icon_box.set_valign(gtk::Align::Center);
-        hero.append(&app_icon_box);
-        let identity = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        identity.set_hexpand(true);
-        identity.set_valign(gtk::Align::Center);
-        let app_name = gtk::Label::new(None);
-        app_name.set_xalign(0.0);
-        app_name.set_wrap(true);
-        app_name.add_css_class("title-1");
-        identity.append(&app_name);
-        let app_package = gtk::Label::new(None);
-        app_package.set_xalign(0.0);
-        app_package.set_selectable(true);
-        app_package.add_css_class("dim-label");
-        identity.append(&app_package);
-        let app_chip = gtk::Label::new(None);
-        app_chip.add_css_class("chip");
-        app_chip.set_halign(gtk::Align::Start);
-        app_chip.set_margin_top(4);
-        identity.append(&app_chip);
-        hero.append(&identity);
-        let actions = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        actions.set_valign(gtk::Align::Center);
-        let primary = gtk::Button::with_label("Install");
-        primary.add_css_class("pill-button");
-        actions.append(&primary);
-        let details = gtk::Button::with_label("Package details");
-        details.add_css_class("flat");
-        actions.append(&details);
-        hero.append(&actions);
-        app_box.append(&hero);
-        let note = gtk::Label::new(Some(
-            "Queued. Review pending changes from the bar below to apply them.",
-        ));
-        note.set_xalign(0.0);
-        note.set_wrap(true);
-        note.add_css_class("dim-label");
-        app_box.append(&note);
-        app_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        let summary = gtk::Label::new(None);
-        summary.set_xalign(0.0);
-        summary.set_wrap(true);
-        summary.add_css_class("title-3");
-        app_box.append(&summary);
-        let description = gtk::Label::new(None);
-        description.set_xalign(0.0);
-        description.set_wrap(true);
-        description.set_selectable(true);
-        app_box.append(&description);
-        let tiles = grid(4);
-        tiles.set_margin_top(6);
-        app_box.append(&tiles);
-        root.add_named(&clamped_page(&app_box), Some("app"));
-
-        let inner = Rc::new(Inner {
-            root,
-            search,
-            home,
-            categories,
-            recommended,
-            results_box,
-            results_title,
-            results,
-            category_title,
-            category_summary,
-            category_grid,
-            app: AppPage {
-                icon: app_icon_box,
-                name: app_name,
-                package: app_package,
-                chip: app_chip,
-                primary,
-                note,
-                summary,
-                description,
-                tiles,
-            },
-            empty,
-            available: RefCell::new(Vec::new()),
-            current_app: RefCell::new(None),
-            app_return: Cell::new("explore"),
-            dirty: Cell::new(false),
-            narrow: Cell::new(false),
-            open,
-            store: RefCell::new(None),
-            on_marks_changed: RefCell::new(None),
+        let inner = Rc::new_cyclic(|weak| {
+            let results = gio::ListStore::new::<glib::BoxedAnyObject>();
+            let results_grid = entry_grid(weak, &results, "results");
+            let category = gio::ListStore::new::<glib::BoxedAnyObject>();
+            let category_grid = entry_grid(weak, &category, "category");
+            let pages = StorePages::new(&explore, &results_grid, &category_grid);
+            root.append(&pages.stack);
+            if let Some(page) = pages.results_title.parent() {
+                no_results
+                    .widget()
+                    .insert_after(&page, Some(&pages.results_title));
+            }
+            Inner {
+                root,
+                header,
+                search,
+                pages,
+                categories,
+                recommended,
+                empty,
+                no_results,
+                results,
+                results_grid,
+                category,
+                category_grid,
+                system: SystemSource::new(open),
+                entries: RefCell::default(),
+                query: RefCell::default(),
+                current_category: RefCell::default(),
+                current_app: RefCell::default(),
+                dirty: Cell::new(false),
+                narrow: Cell::new(false),
+            }
         });
         set_columns(&inner);
 
@@ -308,57 +133,45 @@ impl Discover {
             }
         });
         let weak = Rc::downgrade(&inner);
-        inner.search.connect_search_changed(move |_| {
-            if let Some(inner) = weak.upgrade() {
-                inner.dirty.set(true);
-                render_if_visible(&inner);
-            }
-        });
-        clear_on_escape(&inner.search, || {});
-        let weak = Rc::downgrade(&inner);
-        category_back.connect_clicked(move |_| {
-            if let Some(inner) = weak.upgrade() {
-                inner.root.set_visible_child_name("explore");
-            }
-        });
-        let weak = Rc::downgrade(&inner);
-        app_back.connect_clicked(move |_| {
-            if let Some(inner) = weak.upgrade() {
-                inner.root.set_visible_child_name(inner.app_return.get());
-            }
-        });
-        let weak = Rc::downgrade(&inner);
-        details.connect_clicked(move |_| {
-            if let Some(inner) = weak.upgrade() {
-                let name = inner.current_app.borrow().clone();
-                if let (Some(name), Some(open)) = (name, inner.open.borrow().as_ref()) {
-                    open(&name);
+        inner
+            .pages
+            .stack
+            .connect_visible_child_name_notify(move |stack| {
+                if let Some(inner) = weak.upgrade() {
+                    let page = stack.visible_child_name().unwrap_or_default();
+                    let titled = matches!(page.as_str(), "explore" | "results");
+                    inner.header.widget().set_visible(titled);
                 }
+            });
+        let weak = Rc::downgrade(&inner);
+        inner.search.connect_search_changed(move |entry| {
+            if let Some(inner) = weak.upgrade() {
+                set_query(&inner, &entry.text());
             }
         });
+        // A focused search entry keeps Esc to itself.
         let weak = Rc::downgrade(&inner);
-        inner.app.primary.connect_clicked(move |button| {
+        inner.search.connect_stop_search(move |_| {
             if let Some(inner) = weak.upgrade() {
-                primary_action(&inner, button);
+                Discover { inner }.handle_escape();
             }
         });
         Self { inner }
     }
 
-    pub fn widget(&self) -> &gtk::Stack {
+    pub fn widget(&self) -> &gtk::Box {
         &self.inner.root
     }
 
     /// Lets the application page queue changes in the shared store.
     pub fn connect_store(&self, store: PackageStore, on_marks_changed: impl Fn() + 'static) {
-        *self.inner.store.borrow_mut() = Some(store);
-        *self.inner.on_marks_changed.borrow_mut() = Some(Box::new(on_marks_changed));
+        self.inner.system.connect_store(store, on_marks_changed);
     }
 
     /// Marks can change elsewhere (package table, pending bar); keep the
     /// visible application page and badges in step.
     /// Called on every status-bar update while Discover is shown; it only
-    /// rebuilds cards and the app page when a catalog app's mark changed.
+    /// touches cards and the app page when a catalog app's mark changed.
     pub fn refresh_marks(&self) {
         refresh_marks(&self.inner);
     }
@@ -370,19 +183,15 @@ impl Discover {
     }
 
     pub fn set_packages(&self, packages: &[Package]) {
-        *self.inner.available.borrow_mut() = discovered_apps(packages);
-        crate::startup::trace(format_args!(
-            "Discover inventory indexed: {} available applications",
-            self.inner.available.borrow().len()
-        ));
-        self.inner.dirty.set(true);
-        render_if_visible(&self.inner);
-        if self.inner.root.visible_child_name().as_deref() == Some("app") {
-            let current = self.inner.current_app.borrow().clone();
-            if let Some(name) = current {
-                fill_app_page(&self.inner, &name);
-            }
-        }
+        self.inner.system.set_packages(packages);
+        refresh(&self.inner);
+    }
+
+    /// Goes back a page or clears the search; false when there was nothing
+    /// to do.
+    pub fn handle_escape(&self) -> bool {
+        let query = self.inner.query.borrow().clone();
+        self.inner.pages.escape(&self.inner.search, &query)
     }
 
     #[cfg(test)]
@@ -393,10 +202,10 @@ impl Discover {
         }
         let known = self
             .inner
-            .available
+            .entries
             .borrow()
             .iter()
-            .any(|(_, pkg)| pkg.name == package);
+            .any(|entry| package_of(entry) == Some(package));
         if known {
             show_app(&self.inner, package, "explore");
         }
@@ -405,629 +214,497 @@ impl Discover {
 
     #[cfg(test)]
     pub fn available_count(&self) -> usize {
-        self.inner.available.borrow().len()
+        self.inner.entries.borrow().len()
     }
 
     #[cfg(test)]
-    pub fn smoke_test_sections_and_search(&self) {
+    pub fn smoke_test_sections_and_search(&self, packages: &[Package]) {
+        let inner = &self.inner;
+        let page = || inner.pages.stack.visible_child_name().unwrap_or_default();
         assert!(
-            self.inner.recommended.first_child().is_none(),
+            inner.recommended.first_child().is_none(),
             "hidden Discover must not build app widgets at startup"
         );
-        render(&self.inner);
-        assert!(self.inner.categories.child_at_index(0).is_some());
-        assert!(self.inner.recommended.child_at_index(0).is_some());
-        assert!(self.inner.recommended.child_at_index(2).is_none());
-        show_category(&self.inner, "Web");
+        assert_eq!(inner.results.n_items() + inner.category.n_items(), 0);
+        render_explore(inner);
+        assert!(inner.categories.child_at_index(0).is_some());
+        assert!(inner.recommended.child_at_index(0).is_some());
+        assert!(inner.recommended.child_at_index(2).is_none());
+        show_category(inner, "Web");
+        assert_eq!(page(), "category");
+        assert_eq!(inner.category.n_items(), 1);
+        show_app(inner, "firefox", "category");
+        assert!(!inner.header.widget().is_visible());
+        assert_eq!(inner.pages.app.name.text(), "Firefox");
+        let primary = inner.pages.app.actions.first_child();
         assert_eq!(
-            self.inner.root.visible_child_name().as_deref(),
-            Some("category")
+            primary
+                .and_downcast::<gtk::Button>()
+                .and_then(|button| button.label())
+                .as_deref(),
+            Some("Update")
         );
-        assert!(self.inner.category_grid.child_at_index(0).is_some());
-        assert!(self.inner.category_grid.child_at_index(1).is_none());
-        show_app(&self.inner, "firefox", "category");
-        assert_eq!(self.inner.app.name.text(), "Firefox");
-        assert_eq!(self.inner.app.primary.label().as_deref(), Some("Update"));
-        self.inner.root.set_visible_child_name("explore");
-        self.inner.search.set_text("no-such-application");
-        render(&self.inner);
-        assert!(self.inner.results_box.is_visible());
-        assert!(!self.inner.home.is_visible());
-        assert!(self.inner.results.row_at_index(0).is_none());
-        self.inner.search.set_text("firefox");
-        render(&self.inner);
-        assert!(self.inner.results.row_at_index(0).is_some());
-        assert!(self.inner.results.row_at_index(1).is_none());
-        self.inner.dirty.set(false);
-        self.inner.search.emit_by_name::<()>("stop-search", &[]);
-        assert_eq!(self.inner.search.text(), "", "Esc clears the search");
-        assert!(self.inner.dirty.get(), "Esc must bring the front page back");
-        render(&self.inner);
-        assert!(self.inner.home.is_visible());
-        show_app(&self.inner, "firefox", "explore");
-        let packages: Vec<_> = self
-            .inner
-            .available
-            .borrow()
-            .iter()
-            .map(|(_, pkg)| pkg.clone())
-            .collect();
+        assert!(self.handle_escape());
+        assert_eq!(page(), "category");
+        assert!(self.handle_escape());
+        assert_eq!(page(), "explore");
+        assert!(inner.header.widget().is_visible());
+
+        inner.search.set_text("no-such-application");
+        set_query(inner, &inner.search.text());
+        assert_eq!(page(), "results");
+        assert_eq!(inner.results.n_items(), 0);
+        assert!(inner.no_results.widget().is_visible());
+        inner.search.set_text("firefox");
+        set_query(inner, &inner.search.text());
+        assert_eq!(inner.results.n_items(), 1);
+        assert!(!inner.no_results.widget().is_visible());
+        inner.search.emit_by_name::<()>("stop-search", &[]);
+        assert_eq!(inner.search.text(), "", "Esc clears the search");
+        // The emptied entry reports at once.
+        assert_eq!(page(), "explore", "Esc must bring the front page back");
+
+        show_app(inner, "firefox", "explore");
         self.set_packages(&[]);
-        assert_eq!(
-            self.inner.root.visible_child_name().as_deref(),
-            Some("explore")
-        );
-        assert!(self.inner.current_app.borrow().is_none());
-        self.set_packages(&packages);
-        self.inner.dirty.set(true);
+        assert_eq!(page(), "explore");
+        assert!(inner.current_app.borrow().is_none());
+        self.set_packages(packages);
     }
+}
+
+/// A grid of cards over `model`, whose app pages go back to `from`.
+fn entry_grid(weak: &Weak<Inner>, model: &gio::ListStore, from: &'static str) -> gtk::GridView {
+    let weak = weak.clone();
+    card_grid(
+        model,
+        |card, item| {
+            if let Some(entry) = entry_of(item) {
+                fill_card(card, &entry);
+            }
+        },
+        move |item| {
+            let package = entry_of(item).and_then(|entry| package_of(&entry).map(str::to_string));
+            if let (Some(inner), Some(package)) = (weak.upgrade(), package) {
+                show_app(&inner, &package, from);
+            }
+        },
+    )
+}
+
+fn entry_of(item: &glib::Object) -> Option<Entry> {
+    let item = item.downcast_ref::<glib::BoxedAnyObject>()?;
+    item.try_borrow::<Entry>().ok().map(|entry| entry.clone())
+}
+
+fn package_of(entry: &Entry) -> Option<&str> {
+    entry.offers.iter().find_map(|offer| match &offer.key {
+        OfferKey::System(package) => Some(package.as_str()),
+        _ => None,
+    })
+}
+
+/// Sets every part of the card: grids reuse them.
+fn fill_card(card: &AppCard, entry: &Entry) {
+    if let Icon::Package { package, desktop } = &entry.icon {
+        set_package_icon(&card.icon, CARD_ICON, package, desktop, entry.category);
+    } else {
+        let (symbol, accent) = category_style(entry.category);
+        set_icon_tile(&card.icon, CARD_ICON, symbol, accent);
+    }
+    card.name.set_text(&entry.name);
+    card.developer.set_text(&entry.developer);
+    card.summary.set_text(&entry.summary);
+    card.set_chip(default_offer(entry, SOURCES).and_then(|offer| offer.chip));
+    card.set_tags(&[]);
+    // The card cuts long texts off.
+    card.root
+        .set_tooltip_text(Some(&format!("{} · {}", entry.developer, entry.summary)));
 }
 
 fn set_columns(inner: &Inner) {
     set_store_columns(
         inner.narrow.get(),
-        &[&inner.recommended, &inner.category_grid],
+        &[&inner.recommended],
         &inner.categories,
-        &inner.app.tiles,
+        &inner.pages.app.tiles,
     );
+}
+
+/// Brings every page up to date after a source changed.
+fn refresh(inner: &Rc<Inner>) {
+    inner.entries.replace(inner.system.entries());
+    inner.dirty.set(true);
+    render_if_visible(inner);
+    if !inner.query.borrow().is_empty() {
+        update_results(inner);
+    }
+    if !inner.current_category.borrow().is_empty() {
+        update_category(inner);
+    }
+    if inner.pages.stack.visible_child_name().as_deref() == Some("app") {
+        fill_app_page(inner);
+    }
+}
+
+fn refresh_marks(inner: &Rc<Inner>) {
+    if inner.system.refresh_marks() {
+        refresh(inner);
+    }
 }
 
 fn render_if_visible(inner: &Rc<Inner>) {
     if inner.root.is_mapped() && inner.dirty.replace(false) {
-        render(inner);
+        render_explore(inner);
     }
 }
 
-fn render(inner: &Rc<Inner>) {
-    let query = inner.search.text().trim().to_lowercase();
-    let searching = !query.is_empty();
-    inner.home.set_visible(!searching);
-    inner.results_box.set_visible(searching);
-    if searching {
-        render_results(inner, &query);
-    } else {
-        render_home(inner);
-    }
-    if inner.root.visible_child_name().as_deref() == Some("category") {
-        let title = inner.category_title.text();
-        fill_category(inner, &title);
-    }
-}
-
-fn render_home(inner: &Rc<Inner>) {
+fn render_explore(inner: &Rc<Inner>) {
     clear_flow(&inner.categories);
     clear_flow(&inner.recommended);
-    let available = inner.available.borrow();
-    inner.empty.set_visible(available.is_empty());
+    let entries = inner.entries.borrow();
+    inner.empty.set_visible(entries.is_empty());
     inner.empty.set_text(
         "No catalog applications are available in your enabled repositories. \
          Browse Packages for the complete list.",
     );
-    for category in CATEGORIES {
-        let count = available
-            .iter()
-            .filter(|(app, _)| app.category == *category)
-            .count();
-        if count == 0 {
+    for &category in CATEGORIES {
+        if !entries.iter().any(|entry| entry.category == category) {
             continue;
         }
-        inner.categories.insert(&category_tile(inner, category), -1);
+        let (symbol, accent) = category_style(category);
+        let weak = Rc::downgrade(inner);
+        let tile = category_tile(category, symbol, accent, move || {
+            if let Some(inner) = weak.upgrade() {
+                show_category(&inner, category);
+            }
+        });
+        inner.categories.insert(&tile, -1);
     }
-    let mut picks: Vec<&(DiscoverApp, Package)> = FEATURED
+    for entry in recommendations(&entries) {
+        let Some(package) = package_of(entry).map(str::to_string) else {
+            continue;
+        };
+        let weak = Rc::downgrade(inner);
+        let card = card_button(
+            &entry.name,
+            |card| fill_card(card, entry),
+            move || {
+                if let Some(inner) = weak.upgrade() {
+                    show_app(&inner, &package, "explore");
+                }
+            },
+        );
+        inner.recommended.insert(&card, -1);
+    }
+}
+
+fn recommendations(entries: &[Entry]) -> Vec<&Entry> {
+    let mut picks: Vec<&Entry> = FEATURED
         .iter()
-        .filter_map(|name| available.iter().find(|(app, _)| app.name == *name))
+        .filter_map(|name| entries.iter().find(|entry| entry.name == *name))
         .collect();
     // Top up from each section so a sparse repository still gets a full front page.
     for category in CATEGORIES {
         if picks.len() >= MAX_RECOMMENDED {
             break;
         }
-        if let Some(entry) = available.iter().find(|(app, _)| {
-            app.category == *category && !picks.iter().any(|(pick, _)| pick.name == app.name)
+        if let Some(entry) = entries.iter().find(|entry| {
+            entry.category == *category && !picks.iter().any(|pick| pick.name == entry.name)
         }) {
             picks.push(entry);
         }
     }
-    for (app, pkg) in picks.into_iter().take(MAX_RECOMMENDED) {
-        inner
-            .recommended
-            .insert(&app_card(inner, app, pkg, "explore"), -1);
-    }
+    picks.truncate(MAX_RECOMMENDED);
+    picks
 }
 
-fn render_results(inner: &Rc<Inner>, query: &str) {
-    clear_list(&inner.results);
-    let available = inner.available.borrow();
-    let mut matches: Vec<_> = available
-        .iter()
-        .filter(|(app, pkg)| {
-            app.name.to_lowercase().contains(query)
-                || pkg.name.to_lowercase().contains(query)
-                || pkg.short_desc.to_lowercase().contains(query)
-                || app.category.to_lowercase().contains(query)
-        })
-        .collect();
-    // Name hits first, then description-only hits.
-    matches.sort_by_key(|(app, pkg)| {
-        let name = app.name.to_lowercase();
-        if name == query || pkg.name == query {
-            0
-        } else if name.starts_with(query) {
-            1
-        } else if name.contains(query) || pkg.name.contains(query) {
-            2
-        } else {
-            3
-        }
-    });
-    inner.results_title.set_text(&results_title(matches.len()));
-    for (app, pkg) in matches.into_iter().take(MAX_RESULTS) {
-        inner.results.append(&result_row(inner, app, pkg));
+/// Shows the apps matching `query`, or Explore when it is empty.
+fn set_query(inner: &Rc<Inner>, query: &str) {
+    let query = query.trim().to_lowercase();
+    if *inner.query.borrow() == query {
+        return;
     }
+    let searching = !query.is_empty();
+    inner.query.replace(query);
+    if searching {
+        update_results(inner);
+        scroll_to_top(&inner.results_grid);
+    }
+    inner.pages.set_searching(searching);
+}
+
+fn update_results(inner: &Inner) {
+    let entries = inner.entries.borrow();
+    let found = search(&entries, SOURCES, &inner.query.borrow());
+    inner
+        .pages
+        .results_title
+        .set_text(&results_title(found.len()));
+    inner.no_results.widget().set_visible(found.is_empty());
+    show_entries(&inner.results, &found);
 }
 
 fn results_title(count: usize) -> String {
     match count {
         0 => "No results".to_string(),
         1 => "1 application".to_string(),
-        n if n > MAX_RESULTS => {
-            format!("Showing {MAX_RESULTS} of {n} applications — refine your search")
-        }
         n => format!("{n} applications"),
     }
 }
 
-fn category_tile(inner: &Rc<Inner>, category: &'static str) -> gtk::Button {
-    let (symbol, accent) = category_style(category);
-    let weak = Rc::downgrade(inner);
-    store_parts::category_tile(category, symbol, accent, move || {
-        if let Some(inner) = weak.upgrade() {
-            show_category(&inner, category);
-        }
-    })
-}
-
-fn app_card(
-    inner: &Rc<Inner>,
-    app: &DiscoverApp,
-    pkg: &Package,
-    from: &'static str,
-) -> gtk::Button {
-    let content = gtk::Box::new(gtk::Orientation::Horizontal, 16);
-    content.set_halign(gtk::Align::Fill);
-    content.set_hexpand(true);
-    content.append(&app_icon(app, &pkg.name, 56));
-    let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    text.set_valign(gtk::Align::Center);
-    text.set_hexpand(true);
-    let name = gtk::Label::new(Some(&app.name));
-    name.set_xalign(0.0);
-    name.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    name.add_css_class("heading");
-    text.append(&name);
-    let package = gtk::Label::new(Some(&pkg.name));
-    package.set_xalign(0.0);
-    package.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    package.add_css_class("caption");
-    package.add_css_class("dim-label");
-    text.append(&package);
-    let description = gtk::Label::new(Some(&pkg.short_desc));
-    description.set_xalign(0.0);
-    description.set_wrap(true);
-    description.set_lines(2);
-    description.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    description.set_max_width_chars(28);
-    description.set_margin_top(2);
-    text.append(&description);
-    if let Some(chip) = status_chip(pkg) {
-        chip.set_margin_top(4);
-        text.append(&chip);
-    }
-    content.append(&text);
-    let button = gtk::Button::new();
-    button.set_child(Some(&content));
-    button.add_css_class("app-card");
-    button.set_tooltip_text(Some(&format!("{} · {}", pkg.name, pkg.short_desc)));
-    button.update_property(&[gtk::accessible::Property::Label(&app.name)]);
-    let weak = Rc::downgrade(inner);
-    let package = pkg.name.clone();
-    button.connect_clicked(move |_| {
-        if let Some(inner) = weak.upgrade() {
-            show_app(&inner, &package, from);
-        }
-    });
-    button
-}
-
-fn result_row(inner: &Rc<Inner>, app: &DiscoverApp, pkg: &Package) -> gtk::ListBoxRow {
-    let content = gtk::Box::new(gtk::Orientation::Horizontal, 14);
-    content.add_css_class("result-row");
-    content.append(&app_icon(app, &pkg.name, 44));
-    let text = gtk::Box::new(gtk::Orientation::Vertical, 1);
-    text.set_hexpand(true);
-    text.set_valign(gtk::Align::Center);
-    let name = gtk::Label::new(Some(&app.name));
-    name.set_xalign(0.0);
-    name.add_css_class("heading");
-    text.append(&name);
-    let package = gtk::Label::new(Some(&format!("{} · {}", pkg.name, app.category)));
-    package.set_xalign(0.0);
-    package.add_css_class("caption");
-    package.add_css_class("dim-label");
-    text.append(&package);
-    let description = gtk::Label::new(Some(&pkg.short_desc));
-    description.set_xalign(0.0);
-    description.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    text.append(&description);
-    content.append(&text);
-    if let Some(chip) = status_chip(pkg) {
-        chip.set_valign(gtk::Align::Center);
-        content.append(&chip);
-    }
-    let row = gtk::ListBoxRow::new();
-    row.set_child(Some(&content));
-    row.set_activatable(true);
-    row.update_property(&[gtk::accessible::Property::Label(&app.name)]);
-    let weak = Rc::downgrade(inner);
-    let package = pkg.name.clone();
-    let gesture = gtk::GestureClick::new();
-    gesture.connect_released(move |_, _, _, _| {
-        if let Some(inner) = weak.upgrade() {
-            show_app(&inner, &package, "explore");
-        }
-    });
-    row.add_controller(gesture);
-    let weak = Rc::downgrade(inner);
-    let package = pkg.name.clone();
-    row.connect_activate(move |_| {
-        if let Some(inner) = weak.upgrade() {
-            show_app(&inner, &package, "explore");
-        }
-    });
-    row
-}
-
 fn show_category(inner: &Rc<Inner>, category: &str) {
-    inner.category_title.set_text(category);
-    fill_category(inner, category);
-    inner.root.set_visible_child_name("category");
+    inner.current_category.replace(category.to_string());
+    inner.pages.category_title.set_text(category);
+    update_category(inner);
+    scroll_to_top(&inner.category_grid);
+    inner.pages.show_category();
 }
 
-fn fill_category(inner: &Rc<Inner>, category: &str) {
-    clear_flow(&inner.category_grid);
-    let available = inner.available.borrow();
-    let mut count = 0;
-    for (app, pkg) in available.iter().filter(|(app, _)| app.category == category) {
-        inner
-            .category_grid
-            .insert(&app_card(inner, app, pkg, "category"), -1);
-        count += 1;
-    }
-    inner.category_summary.set_text(&if count == 1 {
+fn update_category(inner: &Inner) {
+    let entries = inner.entries.borrow();
+    let category = inner.current_category.borrow();
+    let found: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.category == *category && visible(entry, SOURCES))
+        .collect();
+    inner.pages.category_count.set_text(&if found.len() == 1 {
         "1 application available from your repositories".to_string()
     } else {
-        format!("{count} applications available from your repositories")
+        format!(
+            "{} applications available from your repositories",
+            found.len()
+        )
     });
+    show_entries(&inner.category, &found);
+}
+
+/// Makes `model` hold `entries`. While they are the same apps, only the ones
+/// that changed are replaced, so the grid keeps its scroll position.
+fn show_entries(model: &gio::ListStore, entries: &[&Entry]) {
+    let shown: Vec<_> = model
+        .iter::<glib::Object>()
+        .map(|item| item.ok().as_ref().and_then(entry_of))
+        .collect();
+    let same_apps = shown.len() == entries.len()
+        && shown.iter().zip(entries).all(|(shown, entry)| {
+            shown
+                .as_ref()
+                .is_some_and(|shown| package_of(shown) == package_of(entry))
+        });
+    if !same_apps {
+        let items: Vec<_> = entries
+            .iter()
+            .map(|&entry| glib::BoxedAnyObject::new(entry.clone()))
+            .collect();
+        model.splice(0, model.n_items(), &items);
+        return;
+    }
+    for (position, (shown, &entry)) in (0..).zip(shown.iter().zip(entries)) {
+        if shown.as_ref() != Some(entry) {
+            model.splice(position, 1, &[glib::BoxedAnyObject::new(entry.clone())]);
+        }
+    }
+}
+
+/// A grid given other items would keep its place among them.
+fn scroll_to_top(grid: &gtk::GridView) {
+    if grid.model().is_some_and(|model| model.n_items() > 0) {
+        grid.scroll_to(0, gtk::ListScrollFlags::NONE, None);
+    }
 }
 
 fn show_app(inner: &Rc<Inner>, package: &str, from: &'static str) {
-    inner.app_return.set(from);
     *inner.current_app.borrow_mut() = Some(package.to_string());
-    inner.root.set_visible_child_name("app");
-    fill_app_page(inner, package);
-    if let Some(scroller) = inner
-        .root
-        .child_by_name("app")
-        .and_downcast::<gtk::ScrolledWindow>()
-    {
-        scroller.vadjustment().set_value(0.0);
-    }
+    inner.pages.show_app(from);
+    fill_app_page(inner);
 }
 
-fn fill_app_page(inner: &Rc<Inner>, package: &str) {
-    let available = inner.available.borrow();
-    let Some((app, pkg)) = available.iter().find(|(_, pkg)| pkg.name == package) else {
+fn fill_app_page(inner: &Rc<Inner>) {
+    let Some(package) = inner.current_app.borrow().clone() else {
+        return;
+    };
+    let app = &inner.pages.app;
+    // The buttons are made anew; whoever pressed one with the keyboard
+    // stays on it.
+    let focused = app.actions.focus_child().is_some();
+    let weak = Rc::downgrade(inner);
+    let refresh = Rc::new(move || {
+        if let Some(inner) = weak.upgrade() {
+            refresh_marks(&inner);
+        }
+    });
+    if !inner.system.fill(app, &package, refresh) {
         // A reload can remove the selected package from enabled repositories;
         // go back where the user came from, as the Back button would.
-        inner.current_app.borrow_mut().take();
-        drop(available);
-        let from = inner.app_return.get();
-        inner.root.set_visible_child_name(from);
-        // render() refills the category page only while it is visible.
-        if from == "category" {
-            fill_category(inner, &inner.category_title.text());
-        }
-        return;
-    };
-    let mut pkg = pkg.clone();
-    if let Some((state, mark)) = inner
-        .store
-        .borrow()
-        .as_ref()
-        .and_then(|store| store.state_and_mark(package))
-    {
-        pkg.state = state;
-        pkg.mark = mark;
-    }
-    let page = &inner.app;
-    while let Some(child) = page.icon.first_child() {
-        page.icon.remove(&child);
-    }
-    page.icon.append(&app_icon(app, &pkg.name, 96));
-    page.name.set_text(&app.name);
-    page.package.set_text(&pkg.name);
-    for class in ["chip-ok", "chip-warn", "chip-err", "chip-accent"] {
-        page.chip.remove_css_class(class);
-    }
-    match status_text(&pkg) {
-        Some((text, class)) => {
-            page.chip.set_text(text);
-            page.chip.add_css_class(class);
-            page.chip.set_visible(true);
-        }
-        None => page.chip.set_visible(false),
-    }
-    page.summary.set_text(&pkg.short_desc);
-    let long = pkg
-        .long_desc
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty() && *text != pkg.short_desc);
-    page.description.set_visible(long.is_some());
-    page.description.set_text(long.unwrap_or_default());
-
-    let primary = &page.primary;
-    for class in ["suggested-action", "destructive-action"] {
-        primary.remove_css_class(class);
-    }
-    let store = inner.store.borrow();
-    let candidate_action = pkg.mark == PkgMark::None
-        && matches!(pkg.state, PkgState::NotInstalled | PkgState::Upgradable);
-    primary.set_sensitive(
-        store
-            .as_ref()
-            .is_some_and(|store| !candidate_action || store.allows_mark(PkgMark::Install)),
-    );
-    primary.set_tooltip_text(None);
-    let (label, class) = match (pkg.mark, pkg.state) {
-        (PkgMark::None, PkgState::NotInstalled) => ("Install", Some("suggested-action")),
-        (PkgMark::None, PkgState::Upgradable) => ("Update", Some("suggested-action")),
-        (PkgMark::None, _) => ("Remove", Some("destructive-action")),
-        _ => ("Cancel change", None),
-    };
-    primary.set_label(label);
-    if let Some(class) = class {
-        primary.add_css_class(class);
-    }
-    if removal_blocked(&pkg) {
-        primary.set_sensitive(false);
-        primary.set_tooltip_text(Some("Essential package — removal disabled"));
-    }
-    page.note.set_visible(pkg.mark != PkgMark::None);
-
-    clear_flow(&page.tiles);
-    let version = version_label(&pkg);
-    let (category_icon, _) = category_style(app.category);
-    let mut tiles = vec![
-        tile("software-update-available-symbolic", &version, "Version"),
-        tile(category_icon, app.category, "Category"),
-    ];
-    if pkg.download_size > 0 {
-        tiles.push(tile(
-            "download-only-symbolic",
-            &pkg_format_size(pkg.download_size),
-            "Download size",
-        ));
-    }
-    if pkg.install_size > 0 {
-        tiles.push(tile(
-            "drive-harddisk-symbolic",
-            &pkg_format_size(pkg.install_size),
-            "Installed size",
-        ));
-    }
-    if let Some(repository) = pkg.repository.as_deref().filter(|r| !r.is_empty()) {
-        tiles.push(tile(
-            "network-server-symbolic",
-            crate::backend::repo_names::display_repo(repository),
-            "Repository",
-        ));
-    }
-    if !pkg.maintainer.is_empty() {
-        let maintainer = pkg
-            .maintainer
-            .split('<')
-            .next()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(&pkg.maintainer);
-        tiles.push(tile("system-users-symbolic", maintainer, "Maintainer"));
-    }
-    for tile in tiles {
-        page.tiles.insert(&tile, -1);
-    }
-}
-
-fn removal_blocked(pkg: &Package) -> bool {
-    pkg.essential
-        && pkg.mark == PkgMark::None
-        && !matches!(pkg.state, PkgState::NotInstalled | PkgState::Upgradable)
-}
-
-fn refresh_marks(inner: &Rc<Inner>) {
-    let Some(store) = inner.store.borrow().clone() else {
-        return;
-    };
-    let names = inner
-        .available
-        .borrow()
-        .iter()
-        .map(|(_, pkg)| pkg.name.clone())
-        .collect();
-    let states = store.states_and_marks_of(&names);
-    if !apply_states(&mut inner.available.borrow_mut(), &states) {
-        return;
-    }
-    inner.dirty.set(true);
-    render_if_visible(inner);
-    if inner.root.visible_child_name().as_deref() == Some("app") {
-        let current = inner.current_app.borrow().clone();
-        if let Some(name) = current {
-            fill_app_page(inner, &name);
+        inner.current_app.take();
+        inner.pages.leave_app();
+    } else if focused {
+        if let Some(button) = app.actions.first_child() {
+            button.grab_focus();
         }
     }
-}
-
-/// Copies current states and marks into the catalog entries; true if any changed.
-fn apply_states(
-    available: &mut [(DiscoverApp, Package)],
-    states: &HashMap<String, (PkgState, PkgMark)>,
-) -> bool {
-    let mut changed = false;
-    for (_, pkg) in available.iter_mut() {
-        if let Some(&(state, mark)) = states.get(&pkg.name) {
-            if (pkg.state, pkg.mark) != (state, mark) {
-                (pkg.state, pkg.mark) = (state, mark);
-                changed = true;
-            }
-        }
-    }
-    changed
-}
-
-fn primary_action(inner: &Rc<Inner>, button: &gtk::Button) {
-    let Some(name) = inner.current_app.borrow().clone() else {
-        return;
-    };
-    let Some(store) = inner.store.borrow().clone() else {
-        return;
-    };
-    let Some((state, mark)) = store.state_and_mark(&name) else {
-        return;
-    };
-    let finish = {
-        let weak = Rc::downgrade(inner);
-        let store = store.clone();
-        let name = name.clone();
-        move |mark: PkgMark| {
-            store.set_mark(&name, mark);
-            if let Some(inner) = weak.upgrade() {
-                // Refills whichever app is shown now, since a confirmation may
-                // finish after navigation; the window's own status-bar refresh
-                // that follows then finds nothing left to rebuild.
-                refresh_marks(&inner);
-                if let Some(callback) = inner.on_marks_changed.borrow().as_ref() {
-                    callback();
-                }
-            }
-        }
-    };
-    let root = button.root().and_downcast::<gtk::Window>();
-    match (mark, state) {
-        (PkgMark::None, PkgState::NotInstalled) => {
-            deps_confirm::confirm_install_deps(root.as_ref(), &store, &name, move |proceed| {
-                if proceed {
-                    finish(PkgMark::Install);
-                }
-            });
-        }
-        (PkgMark::None, PkgState::Upgradable) => finish(PkgMark::Upgrade),
-        (PkgMark::None, _) => {
-            remove_confirm::confirm_remove_impact(root.as_ref(), &store, &name, move |proceed| {
-                if proceed {
-                    finish(PkgMark::Remove);
-                }
-            });
-        }
-        _ => finish(PkgMark::None),
-    }
-}
-
-fn version_label(pkg: &Package) -> String {
-    let mut version = match (&pkg.version_installed, &pkg.version_available) {
-        (Some(installed), Some(available)) if installed != available => {
-            format!("{installed} → {available}")
-        }
-        (Some(version), _) | (None, Some(version)) => version.clone(),
-        (None, None) => "—".into(),
-    };
-    if pkg.candidate_stale && pkg.version_available.is_some() {
-        version.push_str(" · Cached candidate");
-    }
-    version
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::package::{PackageObject, PkgMark, PkgState};
+    use std::time::{Duration, Instant};
 
-    #[test]
-    fn version_label_identifies_cached_candidates() {
-        let mut pkg = Package {
+    /// Enough of one category to fill more than a window, and one of another.
+    fn packages() -> Vec<Package> {
+        let app = |name: String, desc: &str| Package {
+            name,
+            short_desc: desc.into(),
+            state: PkgState::Upgradable,
             version_installed: Some("1".into()),
             version_available: Some("2".into()),
-            candidate_stale: true,
             ..Package::default()
         };
-        assert_eq!(version_label(&pkg), "1 → 2 · Cached candidate");
-        pkg.version_installed = None;
-        assert_eq!(version_label(&pkg), "2 · Cached candidate");
-        pkg.candidate_stale = false;
-        assert_eq!(version_label(&pkg), "2");
-        pkg.candidate_stale = true;
-        pkg.version_available = None;
-        assert_eq!(version_label(&pkg), "—");
+        let mut packages: Vec<_> = (0..90)
+            .map(|n| app(format!("browser-{n:02}"), "A web browser"))
+            .collect();
+        packages.extend((0..90).map(|n| app(format!("player-{n:02}"), "A video player")));
+        packages
+    }
+
+    fn discover(packages: &[Package]) -> (Discover, PackageStore) {
+        let store = PackageStore::new();
+        let objects: Vec<_> = packages.iter().cloned().map(PackageObject::new).collect();
+        store.list().splice(0, 0, &objects);
+        let discover = Discover::new(Rc::default());
+        discover.connect_store(store.clone(), || {});
+        discover.set_packages(packages);
+        (discover, store)
+    }
+
+    fn in_window(discover: &Discover) -> gtk::Window {
+        let window = gtk::Window::new();
+        window.set_default_size(800, 500);
+        window.set_child(Some(discover.widget()));
+        window.present();
+        window
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            if !context.iteration(false) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// Lets GTK lay out and draw what was just changed.
+    fn settle() {
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            if !context.iteration(false) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    fn scroll(grid: &gtk::GridView) -> f64 {
+        grid.vadjustment().map_or(0.0, |adj| adj.value())
     }
 
     #[test]
-    fn essential_apps_allow_updates_and_cancellation_but_not_removal() {
-        let mut pkg = Package {
-            essential: true,
-            state: PkgState::Upgradable,
-            ..Package::default()
-        };
-        assert!(!removal_blocked(&pkg));
-        pkg.state = PkgState::Installed;
-        assert!(removal_blocked(&pkg));
-        pkg.mark = PkgMark::Upgrade;
-        assert!(!removal_blocked(&pkg));
-        pkg.mark = PkgMark::None;
-        pkg.essential = false;
-        assert!(!removal_blocked(&pkg));
-    }
-
-    #[test]
-    fn mark_refresh_reports_only_real_changes() {
-        let app = DiscoverApp::from(&crate::ui::catalog::CATALOG[0]);
-        let mut available = vec![(
-            app,
-            Package {
-                name: "firefox".into(),
-                state: PkgState::Installed,
-                ..Package::default()
-            },
-        )];
-        let mut states = HashMap::new();
-        states.insert("firefox".to_string(), (PkgState::Installed, PkgMark::None));
-        assert!(!apply_states(&mut available, &states));
-        states.insert(
-            "firefox".to_string(),
-            (PkgState::Installed, PkgMark::Remove),
-        );
-        assert!(apply_states(&mut available, &states));
-        assert_eq!(available[0].1.mark, PkgMark::Remove);
-        assert!(!apply_states(&mut available, &states));
-        assert!(!apply_states(&mut available, &HashMap::new()));
-    }
-
-    #[test]
-    fn truncated_search_results_explain_how_to_find_remaining_apps() {
+    fn results_are_counted() {
         assert_eq!(results_title(0), "No results");
         assert_eq!(results_title(1), "1 application");
-        assert_eq!(results_title(MAX_RESULTS), "120 applications");
-        assert_eq!(
-            results_title(MAX_RESULTS + 1),
-            "Showing 120 of 121 applications — refine your search"
-        );
+        assert_eq!(results_title(700), "700 applications");
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn a_mark_changes_only_its_card_and_keeps_the_place() {
+        crate::ui::run_on_gtk_thread(|| {
+            let (discover, store) = discover(&packages());
+            let window = in_window(&discover);
+            let inner = &discover.inner;
+            show_category(inner, "Web");
+            let grid = &inner.category_grid;
+            wait_until("a long grid", || {
+                grid.vadjustment().is_some_and(|adj| adj.upper() > 2000.0)
+            });
+            grid.vadjustment().unwrap().set_value(900.0);
+            settle();
+            let place = scroll(grid);
+            assert!(place > 500.0, "{place}");
+            let before: Vec<_> = inner.category.iter::<glib::Object>().flatten().collect();
+
+            store.set_mark("browser-40", PkgMark::Upgrade);
+            discover.refresh_marks();
+            settle();
+            assert_eq!(scroll(grid), place);
+            let after: Vec<_> = inner.category.iter::<glib::Object>().flatten().collect();
+            let changed: Vec<_> = (0..90).filter(|&i| before[i] != after[i]).collect();
+            assert_eq!(changed, [40]);
+            assert_eq!(
+                entry_of(&after[40]).unwrap().offers[0].chip,
+                Some(("Update queued", "chip-accent"))
+            );
+
+            // Another category starts at its top.
+            show_category(inner, "Video");
+            settle();
+            assert_eq!(scroll(grid), 0.0);
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn the_app_page_button_queues_and_keeps_the_focus() {
+        crate::ui::run_on_gtk_thread(|| {
+            let (discover, store) = discover(&packages());
+            let window = in_window(&discover);
+            let inner = &discover.inner;
+            show_app(inner, "browser-03", "explore");
+            let button = || {
+                let first = inner.pages.app.actions.first_child();
+                first.and_downcast::<gtk::Button>().unwrap()
+            };
+            wait_until("the page", || button().is_mapped());
+            assert_eq!(button().label().as_deref(), Some("Update"));
+            assert!(button().grab_focus());
+            button().emit_clicked();
+            assert_eq!(
+                store.state_and_mark("browser-03"),
+                Some((PkgState::Upgradable, PkgMark::Upgrade))
+            );
+            assert_eq!(button().label().as_deref(), Some("Cancel change"));
+            assert!(inner.pages.app.note.is_visible());
+            assert_eq!(
+                gtk::prelude::GtkWindowExt::focus(&window),
+                Some(button().upcast())
+            );
+            button().emit_clicked();
+            assert_eq!(button().label().as_deref(), Some("Update"));
+            assert!(!inner.pages.app.note.is_visible());
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn the_view_is_freed_when_dropped() {
+        crate::ui::run_on_gtk_thread(|| {
+            let (discover, _store) = discover(&packages());
+            let window = in_window(&discover);
+            show_category(&discover.inner, "Web");
+            set_query(&discover.inner, "browser");
+            show_app(&discover.inner, "browser-01", "results");
+            settle();
+            window.destroy();
+            drop(window);
+            let weak = Rc::downgrade(&discover.inner);
+            drop(discover);
+            assert!(weak.upgrade().is_none());
+        });
     }
 }

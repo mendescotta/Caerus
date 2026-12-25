@@ -214,7 +214,6 @@ window.caerus-themed,
 .caerus-themed .updates-list { background: transparent; }
 .caerus-themed .updates-list > row:hover { background: alpha(@caerus_text, 0.04); }
 .caerus-themed .updates-list > row:not(:first-child) { border-top: 1px solid alpha(@caerus_text, 0.08); }
-.caerus-themed .discover-results > row:hover { background: @caerus_card_hover; }
 .caerus-themed flowboxchild:selected { background: alpha(@caerus_sel_bg, 0.6); border-radius: 12px; }
 
 /* ---- Switches, checks, scales ------------------------------------------ */

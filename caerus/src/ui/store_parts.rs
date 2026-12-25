@@ -147,15 +147,20 @@ pub(super) fn clamped_page(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow
     let clamp = gtk::Box::new(gtk::Orientation::Vertical, 0);
     clamp.add_css_class("discover-clamp");
     clamp.append(child);
-    let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    frame.set_hexpand(true);
-    frame.set_layout_manager(Some(clamp::ClampLayout::new(CONTENT_WIDTH)));
-    frame.append(&clamp);
     let scroller = gtk::ScrolledWindow::new();
     scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     scroller.set_vexpand(true);
-    scroller.set_child(Some(&frame));
+    scroller.set_child(Some(&clamped(&clamp)));
     scroller
+}
+
+/// The centered column of `clamped_page`, without its scroller and margins.
+pub(super) fn clamped(child: &impl IsA<gtk::Widget>) -> gtk::Box {
+    let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    frame.set_hexpand(true);
+    frame.set_layout_manager(Some(clamp::ClampLayout::new(CONTENT_WIDTH)));
+    frame.append(child);
+    frame
 }
 
 /// Lays out a single child centered and at most `max` pixels wide, never
@@ -548,6 +553,8 @@ impl AppPage {
         ] {
             label.set_text("");
         }
+        // A source without a long text hides this one.
+        self.description.set_visible(true);
         self.set_chip(None);
         self.set_note("", false);
         self.progress.set_visible(false);
@@ -788,12 +795,15 @@ mod tests {
     }
 
     fn tile_classes(image: &gtk::Image) -> Vec<String> {
-        image
+        let mut classes: Vec<_> = image
             .css_classes()
             .iter()
             .filter(|class| class.contains("tile") || class.contains("accent"))
             .map(ToString::to_string)
-            .collect()
+            .collect();
+        // GTK's own order depends on what the process used before.
+        classes.sort();
+        classes
     }
 
     fn wait_until(what: &str, done: impl Fn() -> bool) {
@@ -913,6 +923,8 @@ mod tests {
             app.name.set_text("Paint");
             app.developer.set_text("Example");
             app.summary.set_text("Draw pictures");
+            app.description.set_text("Brushes and layers");
+            app.description.set_visible(false);
             app.set_links(&[("https://example.org", "Website")]);
             assert!(app.links.is_visible());
             app.set_note("Failed", true);
@@ -920,6 +932,7 @@ mod tests {
             assert!(app.note.has_css_class("error"));
             app.set_chip(Some(("Installed", "chip-ok")));
             app.progress.set_visible(true);
+            app.progress.set_fraction(0.5);
             app.tiles
                 .insert(&tile("text-x-generic-symbolic", "MIT", "License"), -1);
             app.offers.append(&gtk::Label::new(Some("System")));
@@ -937,8 +950,15 @@ mod tests {
             assert!(app.tiles.first_child().is_none());
             assert!(app.offers.first_child().is_none());
             assert!(!app.offers.is_visible());
-            assert_eq!(app.name.text(), "");
+            for label in [&app.name, &app.developer, &app.summary, &app.description] {
+                assert_eq!(label.text(), "");
+            }
+            assert_eq!(app.progress.fraction(), 0.0);
             assert!(tile_classes(&app.icon).is_empty());
+            assert_eq!(app.icon.icon_name(), None);
+            assert_eq!(app.icon.pixel_size(), PAGE_ICON);
+            app.description.set_text("The next app's");
+            assert!(app.description.is_visible(), "hidden by the last app");
         });
     }
 
@@ -952,7 +972,7 @@ mod tests {
             assert_eq!((image.width_request(), image.height_request()), (56, 56));
             // A reused card can go from one section's tile to another's.
             set_icon_tile(&image, 56, "folder-symbolic", "accent-blue");
-            assert_eq!(tile_classes(&image), ["app-icon-tile", "accent-blue"]);
+            assert_eq!(tile_classes(&image), ["accent-blue", "app-icon-tile"]);
 
             clear_icon_tile(&image, 56);
             assert!(tile_classes(&image).is_empty());
@@ -1035,6 +1055,73 @@ mod tests {
         });
     }
 
+    fn cards_in(widget: &gtk::Widget, found: &mut Vec<AppCard>) {
+        if let Some(card) = widget
+            .downcast_ref::<gtk::Box>()
+            .filter(|root| root.has_css_class("app-card"))
+            .and_then(AppCard::find)
+        {
+            found.push(card);
+            return;
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            cards_in(&current, found);
+            child = current.next_sibling();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn a_reused_card_keeps_nothing_of_its_old_item() {
+        crate::ui::run_on_gtk_thread(|| {
+            let model = strings(&["marked one", "marked two"]);
+            let grid = card_grid(
+                &model,
+                |card, obj| {
+                    let name = text(obj);
+                    card.name.set_text(&name);
+                    if name.starts_with("marked") {
+                        card.set_chip(Some(("Installed", "chip-ok")));
+                        card.set_tags(&["System"]);
+                        set_icon_tile(&card.icon, CARD_ICON, "folder-symbolic", "accent-red");
+                    } else {
+                        card.set_chip(None);
+                        card.set_tags(&[]);
+                        clear_icon_tile(&card.icon, CARD_ICON);
+                    }
+                },
+                |_| {},
+            );
+            let window = gtk::Window::new();
+            window.set_default_size(800, 400);
+            window.set_child(Some(&grid));
+            window.present();
+            let shown = |name: &str| {
+                let mut cards = Vec::new();
+                cards_in(grid.upcast_ref(), &mut cards);
+                cards.into_iter().find(|card| card.name.text() == name)
+            };
+            wait_until("the first card", || shown("marked one").is_some());
+            let old = shown("marked one").unwrap();
+            assert!(old.chip.is_visible() && old.tags.is_visible());
+            assert!(!tile_classes(&old.icon).is_empty());
+
+            model.splice(0, 2, &["plain one", "plain two"]);
+            for name in ["plain one", "plain two"] {
+                wait_until("the new cards", || shown(name).is_some());
+                let card = shown(name).unwrap();
+                assert!(!card.chip.is_visible());
+                assert!(!card.chip.has_css_class("chip-ok"));
+                assert!(!card.tags.is_visible());
+                assert!(card.tags.first_child().is_none());
+                assert!(tile_classes(&card.icon).is_empty());
+                assert_eq!(card.icon.pixel_size(), CARD_ICON);
+            }
+            window.destroy();
+        });
+    }
+
     #[test]
     #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
     fn card_buttons_and_category_tiles_open_on_click() {
@@ -1054,6 +1141,16 @@ mod tests {
             let tile = category_tile("Games", "folder-symbolic", "accent-red", open(10));
             tile.emit_clicked();
             assert_eq!(opened.get(), 11);
+            for button in [&card, &tile] {
+                assert!(gtk::test_accessible_has_property(
+                    button,
+                    gtk::AccessibleProperty::Label
+                ));
+            }
+            assert!(!gtk::test_accessible_has_property(
+                &gtk::Button::new(),
+                gtk::AccessibleProperty::Label
+            ));
         });
     }
 }
