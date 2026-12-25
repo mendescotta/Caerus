@@ -8,17 +8,18 @@
   <summary>Manage packages on Void, Chimera and Alpine Linux</summary>
   <description>
     <p>
-      Caerus is a GTK4 package manager for Void Linux, inspired by Synaptic and built
-      directly on libxbps. It runs entirely unprivileged — only the small helper that
-      actually installs, removes, or upgrades packages is ever elevated, via polkit.
+      Caerus is a GTK4 package manager for Void Linux (XBPS), Chimera Linux and Alpine
+      Linux (APK), inspired by Synaptic. It runs entirely unprivileged — only the small
+      helper that changes the system is ever elevated, via polkit.
     </p>
     <p>
       Features a sortable, searchable package table with bulk marking; a real
-      transaction preview computed by libxbps itself before anything is applied;
+      transaction preview checked against the package manager's own plan before
+      anything is applied;
       dependency and reverse-dependency impact checks; an Updates view and a
       Discover catalog of applications; full system upgrade, orphan removal, and
-      package database verification; and repository management. An optional
-      build targets Chimera and Alpine Linux through APK.
+      package database verification; and repository management. Flatpak apps,
+      AppImages and firmware updates have pages of their own.
     </p>
   </description>
   <screenshots>

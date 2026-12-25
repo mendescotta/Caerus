@@ -23,9 +23,8 @@ all = "warn"
 # means no `priority` juggling). Selection criteria: mechanical,
 # low-churn lints that match this codebase's existing style; noisy ones
 # (doc_markdown, needless_pass_by_value, module_name_repetitions,
-# too_many_lines, similar_names) are deliberately absent — see the
-# 2026-07-14 pedantic cleanup for the reasoning. CI promotes all of
-# these to errors via `-D warnings`.
+# too_many_lines, similar_names) are deliberately absent. CI promotes all
+# of these to errors via `-D warnings`.
 semicolon_if_nothing_returned = "warn"
 redundant_closure_for_method_calls = "warn"
 explicit_iter_loop = "warn"

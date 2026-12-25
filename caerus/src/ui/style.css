@@ -68,19 +68,6 @@
 .pkg-upgradable { color: @warning_color; }
 window.utility-dialog {
   border-radius: 12px; }
-progressbar.apply-progress trough {
-  min-height: 24px; border-radius: 99px;
-  background: alpha(@theme_fg_color, 0.08);
-  box-shadow: inset 0 1px 2px alpha(black, 0.15); }
-progressbar.apply-progress trough progress {
-  min-height: 24px; border-radius: 99px;
-  background-image: linear-gradient(to bottom,
-    alpha(@accent_bg_color, 0.95), @accent_bg_color);
-  transition: all 200ms ease-out; }
-.apply-progress-text {
-  font-size: 0.8em; font-weight: bold; color: @accent_fg_color;
-  text-shadow: 0 0 2px rgba(0,0,0,0.9), 0 1px 2px rgba(0,0,0,0.8),
-               0 -1px 2px rgba(0,0,0,0.8); }
 .utility-dialog-content button {
   border-radius: 8px; }
 

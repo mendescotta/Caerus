@@ -128,7 +128,7 @@ reviews:
         ownership/modes of helper and policy, install/uninstall symmetry and safe
         user desktop Exec escaping (spaces, quotes, backslashes and percent signs).
         Check the actual scalable icon/desktop/metainfo assets and Cargo artifacts;
-        this project does not use Meson, composite UI templates or gresources.
+        this project does not use Meson or composite UI templates.
 
     - path: "tools/**/*.py"
       instructions: |
