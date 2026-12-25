@@ -178,6 +178,50 @@ fn unique_scratch_dir_at(base: &Path, prefix: &str) -> std::io::Result<PathBuf> 
     ))
 }
 
+/// Removes what a Caerus that was killed or quit halfway left in the cache
+/// directory. Only downloads and extractions: the hidden files next to an
+/// installed AppImage may be the user's own.
+pub fn sweep_scratch() {
+    let base = scratch_base_dir();
+    // Never the shared temp directory `scratch_base_dir` can fall back to.
+    if base != std::env::temp_dir() {
+        sweep_scratch_in(&base);
+    }
+}
+
+fn sweep_scratch_in(base: &Path) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(scratch_owner) else {
+            continue;
+        };
+        if Path::new("/proc/self").exists() && !Path::new(&format!("/proc/{pid}")).exists() {
+            let path = entry.path();
+            let _ = match entry.file_type() {
+                Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(path),
+                _ => std::fs::remove_file(path),
+            };
+        }
+    }
+}
+
+/// The process that made a scratch directory (`caerus-appimage-hub-PID-…`)
+/// or a partial download (`.NAME.part-PID-…`); `None` for any other name.
+fn scratch_owner(name: &str) -> Option<u32> {
+    let rest = [
+        "caerus-appimage-update-",
+        "caerus-appimage-hub-",
+        "caerus-appimage-extract-",
+    ]
+    .iter()
+    .find_map(|prefix| name.strip_prefix(prefix))
+    .or_else(|| Some(name.strip_prefix('.')?.rsplit_once(".part-")?.1))?;
+    rest.split('-').next()?.parse().ok()
+}
+
 /// Removes its directory on drop, so every early return out of `integrate`
 /// (a failed extraction, a missing desktop entry, a failed move) still
 /// cleans up the scratch directory instead of leaking it.
@@ -1665,6 +1709,44 @@ pub(crate) mod tests {
         assert_eq!(safe_extension(Path::new("/d/App.App$(x)Image")), "AppImage");
         assert_eq!(safe_extension(Path::new("/d/App")), "AppImage");
         assert_eq!(sanitize_id("★★★"), "");
+    }
+
+    #[test]
+    fn the_sweep_removes_only_scratch_of_dead_processes() {
+        let base = unique_scratch_dir_at(&std::env::temp_dir(), "caerus-test-sweep").unwrap();
+        let _guard = ScratchGuard(base.clone());
+        // Above the kernel's highest process id.
+        let dead = 4_194_305;
+        let live = std::process::id();
+        let gone = [
+            format!("caerus-appimage-hub-{dead}-0-a"),
+            format!("caerus-appimage-update-{dead}-0-a"),
+            format!("caerus-appimage-extract-{dead}-0-a"),
+        ];
+        let kept = [
+            format!("caerus-appimage-hub-{live}-0-a"),
+            "appimagehub-icons".to_string(),
+            format!("other-{dead}-0-a"),
+        ];
+        for name in gone.iter().chain(&kept) {
+            std::fs::create_dir(base.join(name)).unwrap();
+            std::fs::write(base.join(name).join("file"), "x").unwrap();
+        }
+        let part = base.join(format!(".appimagehub-feed.json.part-{dead}-0"));
+        // The name older versions used.
+        let old_part = base.join(format!(".appimagehub-feed.json.part-{dead}"));
+        std::fs::write(&part, "x").unwrap();
+        std::fs::write(&old_part, "x").unwrap();
+        std::fs::write(base.join("appimagehub-feed.json"), "x").unwrap();
+
+        sweep_scratch_in(&base);
+
+        assert!(gone.iter().all(|name| !base.join(name).exists()));
+        assert!(!part.exists() && !old_part.exists());
+        assert!(kept
+            .iter()
+            .all(|name| base.join(name).join("file").exists()));
+        assert!(base.join("appimagehub-feed.json").exists());
     }
 
     #[test]
