@@ -152,6 +152,31 @@ impl Workflows {
             open_package,
         }
     }
+    /// Esc on the Flatpak or AppImages tab; false when neither is shown or
+    /// there was nothing to do.
+    pub fn store_escape(&self) -> bool {
+        match self.stack.visible_child_name().as_deref() {
+            Some("flatpak") => self
+                .flatpak_page
+                .as_ref()
+                .is_some_and(FlatpakPage::handle_escape),
+            Some("appimage") => self.appimage_page.handle_escape(),
+            _ => false,
+        }
+    }
+    /// Focuses the search of the Flatpak or AppImages tab; false when
+    /// neither is shown.
+    pub fn focus_store_search(&self) -> bool {
+        match (
+            self.stack.visible_child_name().as_deref(),
+            &self.flatpak_page,
+        ) {
+            (Some("flatpak"), Some(page)) => page.focus_search(),
+            (Some("appimage"), _) => self.appimage_page.focus_search(),
+            _ => return false,
+        }
+        true
+    }
     pub fn connect_open_package(&self, callback: impl Fn(&str) + 'static) {
         *self.open_package.borrow_mut() = Some(Box::new(callback));
     }
@@ -200,6 +225,75 @@ fn focus_first(widget: &gtk::Widget) -> bool {
     false
 }
 
+/// What Esc, or a Back button, does in a store view.
+#[cfg(any(feature = "flatpak", feature = "appimage", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StoreEscape {
+    Back(&'static str),
+    ClearSearch,
+    Nothing,
+}
+
+/// `page` is the store view's visible page, `app_return` where its app page
+/// was opened from, `searching` whether a search is typed.
+#[cfg(any(feature = "flatpak", feature = "appimage", test))]
+pub(super) fn store_escape_action(
+    page: &str,
+    app_return: &'static str,
+    searching: bool,
+) -> StoreEscape {
+    match page {
+        // The search was erased while the app page was open: its results
+        // would list the whole catalogue.
+        "app" if !searching && app_return == "results" => StoreEscape::Back("explore"),
+        "app" => StoreEscape::Back(app_return),
+        "category" if searching => StoreEscape::Back("results"),
+        "category" => StoreEscape::Back("explore"),
+        _ if searching => StoreEscape::ClearSearch,
+        _ => StoreEscape::Nothing,
+    }
+}
+
+/// Does what Esc means in a store view, and says whether that was anything.
+/// `reported` is the search the view was last told about: the entry reports
+/// typed text after a delay, and taking back an edit before then keeps it
+/// from moving the page after Esc.
+#[cfg(any(feature = "flatpak", feature = "appimage"))]
+pub(super) fn run_store_escape(
+    pages: &gtk::Stack,
+    search: &gtk::SearchEntry,
+    app_return: &'static str,
+    reported: &str,
+) -> bool {
+    let typed = search.text().trim().to_lowercase();
+    // Pages hidden behind a loading or error note are not moved.
+    let page = pages
+        .is_child_visible()
+        .then(|| pages.visible_child_name())
+        .flatten()
+        .unwrap_or_default();
+    let action = if !typed.is_empty() && typed != reported {
+        if matches!(page.as_str(), "app" | "category") {
+            // Undo the edit. Never through an empty entry, as `set_text`
+            // would: that reports at once, and leaves the page.
+            let mut end = 0;
+            search.insert_text(reported, &mut end);
+            search.delete_text(end, -1);
+            search.set_position(-1);
+            return true;
+        }
+        StoreEscape::ClearSearch
+    } else {
+        store_escape_action(&page, app_return, !typed.is_empty())
+    };
+    match action {
+        StoreEscape::Back(target) => pages.set_visible_child_name(target),
+        StoreEscape::ClearSearch => search.set_text(""),
+        StoreEscape::Nothing => return false,
+    }
+    true
+}
+
 pub fn application_icon(package: &str) -> gtk::Image {
     if let Some(icon) = CATALOG
         .iter()
@@ -244,6 +338,29 @@ mod tests {
             child = widget.next_sibling();
         }
         false
+    }
+
+    #[test]
+    fn escape_goes_back_before_it_clears_the_search() {
+        use StoreEscape::{Back, ClearSearch, Nothing};
+        for (page, app_return, searching, expected) in [
+            ("app", "results", true, Back("results")),
+            ("app", "category", false, Back("category")),
+            // Results of a search that is gone list everything: skip them.
+            ("app", "results", false, Back("explore")),
+            ("category", "explore", true, Back("results")),
+            ("category", "explore", false, Back("explore")),
+            ("results", "explore", true, ClearSearch),
+            ("explore", "explore", true, ClearSearch),
+            ("explore", "explore", false, Nothing),
+            ("results", "explore", false, Nothing),
+        ] {
+            assert_eq!(
+                store_escape_action(page, app_return, searching),
+                expected,
+                "{page} {app_return} {searching}"
+            );
+        }
     }
 
     #[test]
@@ -307,6 +424,9 @@ mod tests {
             assert!(!pages.discovery.show_for_test("", "unlisted-diagram"));
             pages.updates_button.set_active(true);
             assert_eq!(pages.stack.visible_child_name().as_deref(), Some("updates"));
+            // The other tabs leave Esc and Ctrl+F to the window.
+            assert!(!pages.store_escape());
+            assert!(!pages.focus_store_search());
 
             // Selection: excluding a row turns "Upgrade all" into a subset.
             let mut many = packages.clone();

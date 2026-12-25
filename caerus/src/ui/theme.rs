@@ -298,6 +298,8 @@ mod imp {
         /// Set while this module writes GtkSettings, so the notify handlers
         /// it triggers do not re-enter.
         static APPLYING: Cell<bool> = const { Cell::new(false) };
+        /// Set while a refresh asked for by a scheme notification is queued.
+        static REFRESH_QUEUED: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Apply the saved choices (first call) or a live change from settings.
@@ -461,6 +463,40 @@ mod imp {
         assert_eq!(is_dark(), desktop_dark);
         late.destroy();
         early.destroy();
+        outside_change_settles(&settings);
+    }
+
+    /// Something else writes the setting while the scheme is pushed from the
+    /// portal: the pin must be restored once. A regression loops inside the
+    /// write below and is ended only by the test run's own timeout.
+    #[cfg(test)]
+    fn outside_change_settles(settings: &gtk::Settings) {
+        if !has_interface_scheme(settings) {
+            return;
+        }
+        // Portal value 2 is light. A GTK that reads the desktop scheme itself
+        // answers first, and then nothing is pushed.
+        let portal = STATE.with(|s| s.borrow_mut().portal.replace(2));
+        refresh();
+        let pushed = STATE.with(|s| s.borrow().forced.is_some());
+        write_interface_scheme(settings, 2);
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while REFRESH_QUEUED.get() && std::time::Instant::now() < deadline {
+            context.iteration(false);
+        }
+        assert!(!REFRESH_QUEUED.get(), "the queued refresh must run");
+        if pushed {
+            assert_eq!(
+                read_interface_scheme(settings),
+                Some(3),
+                "the portal's light scheme is pushed again"
+            );
+            assert!(!is_dark());
+        }
+        settings.reset_property(INTERFACE_SCHEME);
+        STATE.with(|s| s.borrow_mut().portal = portal);
+        refresh();
     }
 
     fn set_root_class(on: bool) {
@@ -594,9 +630,9 @@ mod imp {
         });
         if let Some(settings) = gtk::Settings::default() {
             if has_interface_scheme(&settings) {
-                settings.connect_notify_local(Some(INTERFACE_SCHEME), |_, _| on_external_change());
+                settings.connect_notify_local(Some(INTERFACE_SCHEME), |_, _| queue_refresh());
             } else {
-                settings.connect_notify_local(Some(PREFER_DARK), |_, _| on_external_change());
+                settings.connect_notify_local(Some(PREFER_DARK), |_, _| queue_refresh());
             }
             settings.connect_notify_local(Some(THEME_NAME), |_, _| on_theme_name_changed());
         }
@@ -607,6 +643,21 @@ mod imp {
         if !APPLYING.get() {
             refresh();
         }
+    }
+
+    /// A scheme property changed. `refresh` may write that same property, and
+    /// a write inside its own `notify` handler makes GObject restart the
+    /// emission after the handler returns, when `APPLYING` is already clear:
+    /// an endless loop. So refresh after the emission, but before the redraw.
+    fn queue_refresh() {
+        if APPLYING.get() || REFRESH_QUEUED.replace(true) {
+            return;
+        }
+        glib::idle_add_local_full(glib::Priority::HIGH_IDLE, || {
+            REFRESH_QUEUED.set(false);
+            refresh();
+            glib::ControlFlow::Break
+        });
     }
 
     /// The desktop may re-apply its theme name while the built-in theme is

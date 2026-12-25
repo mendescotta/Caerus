@@ -169,6 +169,7 @@ struct Inner {
     // page; the row handlers hold their own clones.
     #[allow(dead_code)]
     store: FlatpakStore,
+    search: gtk::SearchEntry,
     view: crate::ui::flatpak_store::StoreView,
 }
 
@@ -308,10 +309,7 @@ impl FlatpakPage {
         };
         let view = crate::ui::flatpak_store::StoreView::new(store.list(), action);
         result_stack.add_named(view.widget(), Some("list"));
-        {
-            let view = view.clone();
-            search.connect_search_changed(move |search| view.set_query(&search.text()));
-        }
+        view.bind_search(&search);
         let list = store.list();
         widget.append(&result_stack);
 
@@ -424,6 +422,7 @@ impl FlatpakPage {
                 widget,
                 guard,
                 store,
+                search,
                 view,
             }),
         }
@@ -435,6 +434,16 @@ impl FlatpakPage {
 
     pub fn set_narrow(&self, narrow: bool) {
         self.inner.view.set_narrow(narrow);
+    }
+
+    /// Goes back a page or clears the search; false when there was nothing
+    /// to do.
+    pub fn handle_escape(&self) -> bool {
+        self.inner.view.handle_escape(&self.inner.search)
+    }
+
+    pub fn focus_search(&self) {
+        self.inner.search.grab_focus();
     }
 
     /// Installs the window's busy-state hooks for system-scope actions

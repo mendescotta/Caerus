@@ -13,7 +13,7 @@ use crate::backend::appimage_update::{
 };
 use crate::backend::appimage_update_source::{parse_update_source, UpdateSource};
 use crate::ui::appimage_hub_view::HubView;
-use crate::ui::dialog_util::{cancel_button_row, modal_window, run_async};
+use crate::ui::dialog_util::{cancel_button_row, confirm, modal_window, run_async, Confirm, Line};
 use gio::prelude::*;
 use gtk::glib;
 use gtk::prelude::*;
@@ -1180,7 +1180,23 @@ fn connect_remove(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
         let state = Rc::downgrade(&state);
         let weak_parts = weak_parts.clone();
         let app = app.clone();
-        confirm_remove(parent.as_ref(), &app.name.clone(), move || {
+        let name = app.name.clone();
+        let ask = Confirm {
+            title: "Remove AppImage?",
+            body: &[
+                Line::Text(
+                    "The AppImage file, its desktop entry, and its icon will be moved to the \
+                     trash.",
+                ),
+                Line::Detail(&name),
+            ],
+            action: "Remove",
+            destructive: true,
+        };
+        confirm(parent.as_ref(), &ask, move |confirmed| {
+            if !confirmed {
+                return;
+            }
             let Some(state) = state.upgrade() else { return };
             // An update may have started while the dialog was open.
             if !state.busy.claim(&app.desktop_path, Busy::Removing) {
@@ -1217,41 +1233,6 @@ fn connect_remove(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
     });
 }
 
-fn confirm_remove(parent: Option<&gtk::Window>, name: &str, cb: impl Fn() + 'static) {
-    let cb: Rc<dyn Fn()> = Rc::new(cb);
-    let (dlg, outer) = modal_window("Remove AppImage?", parent, false, (420, -1), 10);
-
-    let heading = gtk::Label::new(Some(
-        "The AppImage file, its desktop entry, and its icon will be moved to the trash.",
-    ));
-    heading.set_xalign(0.0);
-    heading.set_wrap(true);
-    outer.append(&heading);
-
-    let name_label = gtk::Label::new(Some(name));
-    name_label.set_xalign(0.0);
-    name_label.set_selectable(true);
-    name_label.add_css_class("dim-label");
-    outer.append(&name_label);
-
-    let (btn_box, cancel_btn) = cancel_button_row(4);
-    let remove_btn = gtk::Button::with_label("Remove");
-    remove_btn.add_css_class("destructive-action");
-    btn_box.append(&remove_btn);
-    outer.append(&btn_box);
-
-    let dlg_for_cancel = dlg.clone();
-    cancel_btn.connect_clicked(move |_| dlg_for_cancel.close());
-
-    let dlg_for_remove = dlg.clone();
-    remove_btn.connect_clicked(move |_| {
-        cb();
-        dlg_for_remove.close();
-    });
-
-    dlg.present();
-}
-
 struct Inner {
     widget: gtk::Box,
     // Never read: held so the cards' shared state (and the store in it)
@@ -1260,6 +1241,8 @@ struct Inner {
     state: Rc<State>,
     // Also keeps the view alive: its own handlers only hold it weakly.
     hub: HubView,
+    /// Switches to the Find view, which holds the search.
+    find_button: gtk::ToggleButton,
 }
 
 #[derive(Clone)]
@@ -1461,7 +1444,12 @@ impl AppImagePage {
         }
 
         Self {
-            inner: Rc::new(Inner { widget, state, hub }),
+            inner: Rc::new(Inner {
+                widget,
+                state,
+                hub,
+                find_button,
+            }),
         }
     }
 
@@ -1472,11 +1460,57 @@ impl AppImagePage {
     pub fn set_narrow(&self, narrow: bool) {
         self.inner.hub.set_narrow(narrow);
     }
+
+    /// Goes back a page or clears the search in the Find view; false on the
+    /// Installed view or when there was nothing to do.
+    pub fn handle_escape(&self) -> bool {
+        self.inner.find_button.is_active() && self.inner.hub.handle_escape()
+    }
+
+    pub fn focus_search(&self) {
+        self.inner.find_button.set_active(true);
+        self.inner.hub.focus_search();
+    }
+
+    /// Opens a fixture app in the Find view, whose pages it returns.
+    #[cfg(test)]
+    pub fn open_app_for_test(&self) -> gtk::Stack {
+        self.inner.hub.hold_catalogue();
+        self.inner.find_button.set_active(true);
+        self.inner.hub.open_app_for_test()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn search_keys_switch_to_find_and_leave_installed_alone() {
+        crate::ui::run_on_gtk_thread(|| {
+            let page = AppImagePage::build(AppImageStore::new());
+            page.inner.hub.hold_catalogue();
+            let window = gtk::Window::new();
+            window.set_child(Some(page.widget()));
+            window.present();
+            assert!(!page.handle_escape());
+            assert!(!page.inner.find_button.is_active());
+            page.focus_search();
+            assert!(page.inner.find_button.is_active());
+            let search = gtk::prelude::GtkWindowExt::focus(&window)
+                .and_then(|w| w.ancestor(gtk::SearchEntry::static_type()))
+                .and_downcast::<gtk::SearchEntry>()
+                .expect("the search entry did not take the focus");
+
+            // Esc on Installed leaves the search typed in Find alone.
+            search.set_text("krita");
+            page.inner.find_button.set_active(false);
+            assert!(!page.handle_escape());
+            assert_eq!(search.text(), "krita");
+            window.destroy();
+        });
+    }
 
     #[test]
     #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]

@@ -10,7 +10,7 @@ use crate::backend::pending_configs::{
 use crate::backend::session::Session;
 use crate::ui::apply_dialog;
 use crate::ui::dialog_util::{
-    cancel_button_row, close_button, modal_window, present_focused, run_async,
+    close_button, confirm, modal_window, present_focused, run_async, Confirm, Line,
 };
 use crate::ui::widgets::EmptyState;
 use gtk::prelude::*;
@@ -294,57 +294,6 @@ fn refresh(inner: &Rc<Inner>) {
     });
 }
 
-fn confirm(
-    parent: &gtk::Window,
-    title: &str,
-    message: &str,
-    path: &str,
-    action_label: &str,
-    destructive: bool,
-    on_confirm: impl Fn() + 'static,
-) {
-    let (dlg, outer) = modal_window(title, Some(parent), false, (460, -1), 10);
-    let heading = gtk::Label::new(Some(message));
-    heading.set_xalign(0.0);
-    heading.set_wrap(true);
-    outer.append(&heading);
-    let path_label = gtk::Label::new(Some(path));
-    path_label.set_xalign(0.0);
-    path_label.set_wrap(true);
-    path_label.set_selectable(true);
-    path_label.add_css_class("dim-label");
-    outer.append(&path_label);
-    let (buttons, cancel_btn) = cancel_button_row(4);
-    let action_btn = gtk::Button::with_label(action_label);
-    action_btn.add_css_class(if destructive {
-        "destructive-action"
-    } else {
-        "suggested-action"
-    });
-    buttons.append(&action_btn);
-    outer.append(&buttons);
-    dlg.set_default_widget(Some(&cancel_btn));
-    // Weak: a button handler holding its own window would keep it alive.
-    {
-        let dlg = dlg.downgrade();
-        cancel_btn.connect_clicked(move |_| {
-            if let Some(dlg) = dlg.upgrade() {
-                dlg.destroy();
-            }
-        });
-    }
-    {
-        let dlg = dlg.downgrade();
-        action_btn.connect_clicked(move |_| {
-            if let Some(dlg) = dlg.upgrade() {
-                dlg.destroy();
-            }
-            on_confirm();
-        });
-    }
-    present_focused(&dlg, &cancel_btn);
-}
-
 fn run_action(inner: &Rc<Inner>, accept: bool) {
     let Some(item) = inner.reviewed.borrow().clone() else {
         return;
@@ -389,28 +338,28 @@ fn run_action(inner: &Rc<Inner>, accept: bool) {
         )
     };
     let inner2 = inner.clone();
-    let shown_path = path.clone();
-    confirm(
-        &parent,
+    let ask = Confirm {
         title,
-        &message,
-        &shown_path,
-        label,
+        body: &[Line::Text(&message), Line::Detail(&path)],
+        action: label,
         destructive,
-        move || {
-            let inner3 = inner2.clone();
-            let Some(parent) = inner2.dlg.upgrade() else {
-                return;
-            };
-            apply_dialog::run_recorded(
-                Some(&parent),
-                &inner2.session,
-                std::slice::from_ref(&command),
-                progress,
-                move |_success| refresh(&inner3),
-            );
-        },
-    );
+    };
+    confirm(Some(&parent), &ask, move |confirmed| {
+        if !confirmed {
+            return;
+        }
+        let inner3 = inner2.clone();
+        let Some(parent) = inner2.dlg.upgrade() else {
+            return;
+        };
+        apply_dialog::run_recorded(
+            Some(&parent),
+            &inner2.session,
+            std::slice::from_ref(&command),
+            progress,
+            move |_success| refresh(&inner3),
+        );
+    });
 }
 
 pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {

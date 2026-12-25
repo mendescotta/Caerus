@@ -1,5 +1,5 @@
 use crate::backend::session::Session;
-use crate::ui::dialog_util::{cancel_button_row, close_button, modal_window, present_focused};
+use crate::ui::dialog_util::{close_button, confirm, modal_window, present_focused, Confirm, Line};
 use gtk::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -15,83 +15,38 @@ fn confirm_add_repo(
     parent: Option<&gtk::Window>,
     url: &str,
     key: KeyShown<'_>,
-    cb: impl Fn(bool) + 'static,
+    cb: impl FnOnce(bool) + 'static,
 ) {
-    let cb: Rc<dyn Fn(bool)> = Rc::new(cb);
-    let (dlg, outer) = modal_window("Add Repository?", parent, false, (420, -1), 10);
-
-    let heading = gtk::Label::new(Some(
-        "Caerus doesn't verify custom repositories the way the official \
-         Void mirrors are verified. If this repository is unsigned or \
-         untrusted, packages installed from it could compromise your \
-         system — Caerus always installs with automatic confirmation, so \
-         no further warning will be shown at install time.",
-    ));
-    heading.set_xalign(0.0);
-    heading.set_wrap(true);
-    outer.append(&heading);
-
-    let url_label = gtk::Label::new(Some(url));
-    url_label.set_xalign(0.0);
-    url_label.set_wrap(true);
-    url_label.set_selectable(true);
-    url_label.add_css_class("dim-label");
-    outer.append(&url_label);
-
-    if let Some((filename, fingerprint)) = key {
-        let note = gtk::Label::new(Some(
+    let details = key.map(|(filename, fingerprint)| format!("{filename}\nSHA-256: {fingerprint}"));
+    let mut body = vec![
+        Line::Text(
+            "Caerus doesn't verify custom repositories the way the official \
+             Void mirrors are verified. If this repository is unsigned or \
+             untrusted, packages installed from it could compromise your \
+             system — Caerus always installs with automatic confirmation, so \
+             no further warning will be shown at install time.",
+        ),
+        Line::Detail(url),
+    ];
+    if let Some(details) = &details {
+        body.push(Line::Text(
             "This signing key will also be trusted by APK for every package it \
              verifies. Only continue if the fingerprint matches the one \
              published by the repository's maintainer.",
         ));
-        note.set_xalign(0.0);
-        note.set_wrap(true);
-        outer.append(&note);
-        let details = gtk::Label::new(Some(&format!("{filename}\nSHA-256: {fingerprint}")));
-        details.set_xalign(0.0);
-        details.set_wrap(true);
-        details.set_selectable(true);
-        details.add_css_class("dim-label");
-        outer.append(&details);
+        body.push(Line::Detail(details));
     }
-
-    let (btn_box, cancel_btn) = cancel_button_row(4);
-    let add_btn = gtk::Button::with_label(if key.is_some() {
-        "Trust Key and Add Repository"
-    } else {
-        "Add Repository"
-    });
-    add_btn.add_css_class("suggested-action");
-    btn_box.append(&add_btn);
-    outer.append(&btn_box);
-
-    dlg.set_default_widget(Some(&cancel_btn));
-
-    {
-        let cb = cb.clone();
-        let dlg = dlg.clone();
-        cancel_btn.connect_clicked(move |_| {
-            cb(false);
-            dlg.destroy();
-        });
-    }
-    {
-        let cb = cb.clone();
-        let dlg = dlg.clone();
-        add_btn.connect_clicked(move |_| {
-            cb(true);
-            dlg.destroy();
-        });
-    }
-    {
-        let cb = cb.clone();
-        dlg.connect_close_request(move |_| {
-            cb(false);
-            glib::Propagation::Proceed
-        });
-    }
-
-    present_focused(&dlg, &cancel_btn);
+    let ask = Confirm {
+        title: "Add Repository?",
+        body: &body,
+        action: if key.is_some() {
+            "Trust Key and Add Repository"
+        } else {
+            "Add Repository"
+        },
+        destructive: false,
+    };
+    confirm(parent, &ask, cb);
 }
 
 #[cfg_attr(feature = "apk", allow(dead_code))] // XBPS-only key pinning
@@ -108,7 +63,22 @@ fn trust_key_and_sync(inner: &Rc<Inner>, entry: &gtk::Entry, url: &str, fingerpr
     let inner2 = inner.clone();
     let entry2 = entry.clone();
     let fp = fingerprint.to_string();
-    confirm_trust_key(Some(&inner.dlg), url, fingerprint, move |confirmed| {
+    let ask = Confirm {
+        title: "Trust Repository Key?",
+        body: &[
+            Line::Text(
+                "This repository is signed with a key your system doesn't know yet. \
+                 Only continue if this fingerprint matches the one published by the \
+                 repository's maintainer. Caerus will import exactly this key and \
+                 refuse any other.",
+            ),
+            Line::Detail(url),
+            Line::Detail(fingerprint),
+        ],
+        action: "Trust Key and Sync",
+        destructive: false,
+    };
+    confirm(Some(&inner.dlg), &ask, move |confirmed| {
         if !confirmed {
             return;
         }
@@ -127,124 +97,6 @@ fn trust_key_and_sync(inner: &Rc<Inner>, entry: &gtk::Entry, url: &str, fingerpr
             },
         );
     });
-}
-
-#[cfg_attr(feature = "apk", allow(dead_code))]
-fn confirm_trust_key(
-    parent: Option<&gtk::Window>,
-    url: &str,
-    fingerprint: &str,
-    cb: impl Fn(bool) + 'static,
-) {
-    let cb: Rc<dyn Fn(bool)> = Rc::new(cb);
-    let (dlg, outer) = modal_window("Trust Repository Key?", parent, false, (440, -1), 10);
-
-    let heading = gtk::Label::new(Some(
-        "This repository is signed with a key your system doesn't know yet. \
-         Only continue if this fingerprint matches the one published by the \
-         repository's maintainer. Caerus will import exactly this key and \
-         refuse any other.",
-    ));
-    heading.set_xalign(0.0);
-    heading.set_wrap(true);
-    outer.append(&heading);
-
-    for text in [url, fingerprint] {
-        let label = gtk::Label::new(Some(text));
-        label.set_xalign(0.0);
-        label.set_wrap(true);
-        label.set_selectable(true);
-        label.add_css_class("dim-label");
-        outer.append(&label);
-    }
-
-    let (btn_box, cancel_btn) = cancel_button_row(4);
-    let trust_btn = gtk::Button::with_label("Trust Key and Sync");
-    trust_btn.add_css_class("suggested-action");
-    btn_box.append(&trust_btn);
-    outer.append(&btn_box);
-
-    dlg.set_default_widget(Some(&cancel_btn));
-
-    {
-        let cb = cb.clone();
-        let dlg = dlg.clone();
-        cancel_btn.connect_clicked(move |_| {
-            cb(false);
-            dlg.destroy();
-        });
-    }
-    {
-        let cb = cb.clone();
-        let dlg = dlg.clone();
-        trust_btn.connect_clicked(move |_| {
-            cb(true);
-            dlg.destroy();
-        });
-    }
-    {
-        let cb = cb.clone();
-        dlg.connect_close_request(move |_| {
-            cb(false);
-            glib::Propagation::Proceed
-        });
-    }
-
-    present_focused(&dlg, &cancel_btn);
-}
-
-fn confirm_remove_repo(parent: Option<&gtk::Window>, url: &str, cb: impl Fn(bool) + 'static) {
-    let cb: Rc<dyn Fn(bool)> = Rc::new(cb);
-    let (dlg, outer) = modal_window("Remove Repository?", parent, false, (420, -1), 10);
-
-    let heading = gtk::Label::new(Some(
-        "This repository will no longer be used for syncing or installing \
-         packages. Packages already installed from it are not affected.",
-    ));
-    heading.set_xalign(0.0);
-    heading.set_wrap(true);
-    outer.append(&heading);
-
-    let url_label = gtk::Label::new(Some(url));
-    url_label.set_xalign(0.0);
-    url_label.set_wrap(true);
-    url_label.set_selectable(true);
-    url_label.add_css_class("dim-label");
-    outer.append(&url_label);
-
-    let (btn_box, cancel_btn) = cancel_button_row(4);
-    let remove_btn = gtk::Button::with_label("Remove Repository");
-    remove_btn.add_css_class("destructive-action");
-    btn_box.append(&remove_btn);
-    outer.append(&btn_box);
-
-    dlg.set_default_widget(Some(&cancel_btn));
-
-    {
-        let cb = cb.clone();
-        let dlg = dlg.clone();
-        cancel_btn.connect_clicked(move |_| {
-            cb(false);
-            dlg.destroy();
-        });
-    }
-    {
-        let cb = cb.clone();
-        let dlg = dlg.clone();
-        remove_btn.connect_clicked(move |_| {
-            cb(true);
-            dlg.destroy();
-        });
-    }
-    {
-        let cb = cb.clone();
-        dlg.connect_close_request(move |_| {
-            cb(false);
-            glib::Propagation::Proceed
-        });
-    }
-
-    present_focused(&dlg, &cancel_btn);
 }
 
 pub(crate) fn configured_repo_urls() -> std::collections::HashSet<String> {
@@ -617,7 +469,19 @@ fn remove_button(inner: &Rc<Inner>, url: &str) -> gtk::Button {
     btn.connect_clicked(move |_| {
         let inner2 = inner.clone();
         let url2 = url.clone();
-        confirm_remove_repo(Some(&inner.dlg), &url, move |confirmed| {
+        let ask = Confirm {
+            title: "Remove Repository?",
+            body: &[
+                Line::Text(
+                    "This repository will no longer be used for syncing or installing \
+                     packages. Packages already installed from it are not affected.",
+                ),
+                Line::Detail(&url),
+            ],
+            action: "Remove Repository",
+            destructive: true,
+        };
+        confirm(Some(&inner.dlg), &ask, move |confirmed| {
             if !confirmed {
                 return;
             }

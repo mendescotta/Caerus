@@ -128,9 +128,29 @@ fn set_right_paned_position(right_paned: &gtk::Paned, available_width_hint: i32)
     // A surface resize arrives before the paned gets its new allocation.
     // Use the new content width instead of the previous narrow allocation.
     right_paned.set_position((available_width_hint - VERTICAL_PANEL_DETAIL_WIDTH).max(200));
-    // Reparenting can clamp that position to the old allocation. Wait one
-    // layout frame, then set it against the actual width and stop ticking.
-    let allocated_once = std::cell::Cell::new(false);
+    // GTK shifts and clamps that position when the allocation changes, so
+    // correct it against the actual width afterwards. Behind another page the
+    // paned gets no allocation until it is shown: wait for that.
+    if right_paned.is_mapped() {
+        correct_right_paned_position(right_paned);
+        return;
+    }
+    let handler = Rc::new(Cell::new(None));
+    let id = right_paned.connect_map({
+        let handler = handler.clone();
+        move |paned| {
+            if let Some(id) = handler.take() {
+                paned.disconnect(id);
+                correct_right_paned_position(paned);
+            }
+        }
+    });
+    handler.set(Some(id));
+}
+
+/// Wait one layout frame, then place the divider and stop ticking.
+fn correct_right_paned_position(right_paned: &gtk::Paned) {
+    let allocated_once = Cell::new(false);
     right_paned.add_tick_callback(move |paned, _| {
         if !allocated_once.replace(true) {
             return glib::ControlFlow::Continue;
@@ -1192,9 +1212,15 @@ fn show_shortcuts_dialog(parent: &gtk::ApplicationWindow) {
     );
 
     let shortcuts: &[(&str, &str)] = &[
-        ("Ctrl+F", "Focus package search"),
+        (
+            "Ctrl+F",
+            "Search packages, or the open Flatpak or AppImages tab",
+        ),
         ("Ctrl+Enter", "Review pending changes"),
-        ("Escape", "Clear search, or close the current dialog"),
+        (
+            "Escape",
+            "Go back, clear the search, or close the current dialog",
+        ),
         ("F5", "Reload package list"),
         ("F9", "Show package filters"),
         ("Delete", "Mark selected package(s) for removal"),
@@ -1236,6 +1262,37 @@ fn search_has_focus(state: &WindowState) -> bool {
         .is_some_and(|focus| focus == state.search_entry || focus.is_ancestor(&state.search_entry))
 }
 
+/// Ctrl+F: the open store tab's search, else the package search.
+fn find(state: &WindowState) {
+    if state.workflows.focus_store_search() {
+        return;
+    }
+    state.workflows.stack.set_visible_child_name("packages");
+    state.search_entry.grab_focus();
+    let entry = state.search_entry.clone();
+    glib::idle_add_local_once(move || {
+        entry.grab_focus();
+    });
+}
+
+/// Esc: undoes one thing; false when there was nothing to undo.
+fn escape(state: &WindowState) -> bool {
+    let stack = &state.workflows.stack;
+    // Before the package search: one left over from the Packages tab
+    // survives while a store tab has something of its own to undo.
+    if state.workflows.store_escape() {
+        return true;
+    }
+    if !state.search_entry.text().is_empty() {
+        state.search_entry.set_text("");
+    } else if stack.visible_child_name().as_deref() == Some("details") {
+        stack.set_visible_child_name("packages");
+    } else {
+        return false;
+    }
+    true
+}
+
 fn wire_keyboard_shortcuts(state: &Rc<WindowState>) {
     let controller = gtk::EventControllerKey::new();
     let window = state.window.clone();
@@ -1250,12 +1307,7 @@ fn wire_keyboard_shortcuts(state: &Rc<WindowState>) {
         let ctrl = modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK);
         match key {
             gtk::gdk::Key::f if ctrl => {
-                state.workflows.stack.set_visible_child_name("packages");
-                state.search_entry.grab_focus();
-                let entry = state.search_entry.clone();
-                glib::idle_add_local_once(move || {
-                    entry.grab_focus();
-                });
+                find(&state);
                 glib::Propagation::Stop
             }
             gtk::gdk::Key::q if ctrl => {
@@ -1271,18 +1323,9 @@ fn wire_keyboard_shortcuts(state: &Rc<WindowState>) {
                 state.pkg_list.select_all();
                 glib::Propagation::Stop
             }
-            gtk::gdk::Key::Escape if !state.search_entry.text().is_empty() => {
-                state.search_entry.set_text("");
-                glib::Propagation::Stop
-            }
+            gtk::gdk::Key::Escape if escape(&state) => glib::Propagation::Stop,
             gtk::gdk::Key::Return if ctrl => {
                 show_pending_changes(&state);
-                glib::Propagation::Stop
-            }
-            gtk::gdk::Key::Escape
-                if state.workflows.stack.visible_child_name().as_deref() == Some("details") =>
-            {
-                state.workflows.stack.set_visible_child_name("packages");
                 glib::Propagation::Stop
             }
             gtk::gdk::Key::F5 => {
@@ -1660,6 +1703,7 @@ fn wire_up(state: &Rc<WindowState>) {
             state.pkg_list.set_search(&e.text());
             update_status_bar(&state);
         });
+        crate::ui::dialog_util::clear_on_escape(&state.search_entry, || {});
     }
     {
         let btn_search_name_only = state.btn_search_name_only.clone();
@@ -2625,46 +2669,24 @@ fn on_remove_orphans_clicked(state: &Rc<WindowState>) {
 }
 
 fn on_reconfigure_all_clicked(state: &Rc<WindowState>) {
-    let (dlg, outer) = crate::ui::dialog_util::modal_window(
-        "Reconfigure All Packages?",
-        Some(state.window.upcast_ref()),
-        false,
-        (440, -1),
-        10,
-    );
-
-    let heading = gtk::Label::new(Some(
-        "This force-reruns the post-install configuration script of every \
-         installed package (xbps-reconfigure -fa). It's useful after an \
-         interrupted transaction or a libc upgrade, but can take a while \
-         on a large system.",
-    ));
-    heading.set_xalign(0.0);
-    heading.set_wrap(true);
-    outer.append(&heading);
-
-    let (btn_box, cancel_btn) = crate::ui::dialog_util::cancel_button_row(4);
-    let go_btn = gtk::Button::with_label("Reconfigure All");
-    go_btn.add_css_class("suggested-action");
-    btn_box.append(&go_btn);
-    outer.append(&btn_box);
-
-    dlg.set_default_widget(Some(&go_btn));
-
-    {
-        let dlg = dlg.clone();
-        cancel_btn.connect_clicked(move |_| dlg.destroy());
-    }
-    {
-        let state = state.clone();
-        let dlg = dlg.clone();
-        go_btn.connect_clicked(move |_| {
-            dlg.destroy();
+    let ask = crate::ui::dialog_util::Confirm {
+        title: "Reconfigure All Packages?",
+        body: &[crate::ui::dialog_util::Line::Text(
+            "This force-reruns the post-install configuration script of every \
+             installed package (xbps-reconfigure -fa). It's useful after an \
+             interrupted transaction or a libc upgrade, but can take a while \
+             on a large system.",
+        )],
+        action: "Reconfigure All",
+        destructive: false,
+    };
+    let window = state.window.clone();
+    let state = state.clone();
+    crate::ui::dialog_util::confirm(Some(window.upcast_ref()), &ask, move |confirmed| {
+        if confirmed {
             run_maintenance_command(&state, "RECONFIGURE_ALL", "Reconfiguring All Packages");
-        });
-    }
-
-    crate::ui::dialog_util::present_focused(&dlg, &go_btn);
+        }
+    });
 }
 
 fn run_maintenance_command(state: &Rc<WindowState>, cmd: &str, title: &str) {
@@ -3371,12 +3393,9 @@ pub fn smoke_test_partial_inventory() {
     let state = build_window_state(&app, WindowGeometry::default(), store.clone(), false);
     let load = || {
         state.btn_reload.emit_clicked();
-        let context = glib::MainContext::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while store.is_loading() && std::time::Instant::now() < deadline {
-            while context.pending() {
-                context.iteration(false);
-            }
+            drain_events();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(!store.is_loading());
@@ -3419,9 +3438,12 @@ pub fn smoke_test_pending_review() {
     app.register(gio::Cancellable::NONE).unwrap();
     let state = build_window_state(&app, WindowGeometry::default(), store.clone(), false);
     store.load_async();
-    while store.is_loading() {
-        glib::MainContext::default().iteration(true);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while store.is_loading() && std::time::Instant::now() < deadline {
+        drain_events();
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    assert!(!store.is_loading());
     store.set_mark("candidate", PkgMark::Remove);
     pending_review_lifecycle(&state, &store);
     state.window.close();
@@ -3433,20 +3455,15 @@ pub fn smoke_test_pending_review() {
 #[cfg(all(test, feature = "xbps"))]
 fn pending_review_lifecycle(state: &Rc<WindowState>, store: &PackageStore) {
     let pump = || {
-        let context = glib::MainContext::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
-            while context.pending() {
-                context.iteration(false);
-            }
+            drain_events();
             if !store.is_loading() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        while context.pending() {
-            context.iteration(false);
-        }
+        drain_events();
     };
     let loads = Rc::new(Cell::new(0u32));
     {
@@ -3517,6 +3534,21 @@ fn pending_review_lifecycle(state: &Rc<WindowState>, store: &PackageStore) {
     pump();
 }
 
+/// Runs what is ready on the main context, with a limit so a source that
+/// keeps it busy fails a test instead of hanging it.
+#[cfg(test)]
+fn drain_events() {
+    let context = glib::MainContext::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while context.pending() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the main context never became idle"
+        );
+        context.iteration(false);
+    }
+}
+
 /// Runs inside the existing single-thread GTK smoke test with an unprivileged
 /// fixture store. Preview failures are exercised without starting privileged transactions.
 #[cfg(test)]
@@ -3540,13 +3572,19 @@ pub fn smoke_test_compact_layout() {
     use crate::backend::package::PackageObject;
 
     fn settle() {
-        let context = glib::MainContext::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(160);
         while std::time::Instant::now() < deadline {
-            while context.pending() {
-                context.iteration(false);
-            }
+            drain_events();
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// For changes that take several frames, whose length depends on the machine.
+    fn settle_until(condition: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        settle();
+        while !condition() && std::time::Instant::now() < deadline {
+            settle();
         }
     }
 
@@ -3682,9 +3720,7 @@ pub fn smoke_test_compact_layout() {
     for _ in 0..100 {
         for name in ["firefox", "firefox-esr", "firefox-esr-i18n-de"] {
             assert!(state.pkg_list.select_package_by_name(name));
-            while glib::MainContext::default().pending() {
-                glib::MainContext::default().iteration(false);
-            }
+            drain_events();
         }
     }
     assert!(state.pkg_list.select_package_by_name("firefox"));
@@ -3711,6 +3747,48 @@ pub fn smoke_test_compact_layout() {
     );
     state.pkg_list.assert_compact_layout();
     capture(&state.window, "compact-wide");
+
+    // Esc and Ctrl+F belong to an open store tab before the package search.
+    let tab = || state.workflows.stack.visible_child_name();
+    #[cfg(feature = "appimage")]
+    {
+        let store_pages = state.workflows.appimage_page.open_app_for_test();
+        state.workflows.stack.set_visible_child_name("appimage");
+        settle();
+        assert_eq!(store_pages.visible_child_name().as_deref(), Some("app"));
+        assert!(escape(&state));
+        assert_eq!(store_pages.visible_child_name().as_deref(), Some("explore"));
+        assert_eq!(state.search_entry.text(), "firefox");
+        assert_eq!(tab().as_deref(), Some("appimage"));
+
+        find(&state);
+        settle();
+        assert_eq!(tab().as_deref(), Some("appimage"));
+        assert!(
+            gtk::prelude::GtkWindowExt::focus(&state.window)
+                .and_then(|focus| focus.ancestor(gtk::SearchEntry::static_type()))
+                .is_some_and(|entry| entry.is_ancestor(state.workflows.appimage_page.widget())),
+            "Ctrl+F must focus the store tab's own search"
+        );
+    }
+    state.workflows.stack.set_visible_child_name("packages");
+    settle();
+    find(&state);
+    settle();
+    assert!(search_has_focus(&state));
+    assert!(escape(&state));
+    assert_eq!(state.search_entry.text(), "");
+    assert!(!escape(&state), "nothing is left to undo");
+    // The focused entry keeps Esc from the window and clears itself.
+    state.search_entry.set_text("firefox");
+    state.pkg_list.set_search("firefox");
+    state.search_entry.emit_by_name::<()>("stop-search", &[]);
+    assert_eq!(state.search_entry.text(), "");
+    assert_eq!(state.pkg_list.visible_counts().0, store.list().n_items());
+    state.search_entry.emit_by_name::<()>("stop-search", &[]);
+    assert_eq!(tab().as_deref(), Some("packages"));
+    state.search_entry.set_text("firefox");
+    state.pkg_list.set_search("firefox");
 
     // Desktop filters live in the restored sidebar and remain live after resizing.
     assert!(state.sidebar.widget().is_visible());
@@ -3853,7 +3931,14 @@ pub fn smoke_test_compact_layout() {
     );
 
     state.window.set_default_size(1440, 940);
-    settle();
+    // The first wide frame still has the divider placed from an estimate; the
+    // next one corrects it against the real width.
+    let details_restored = || {
+        !state.narrow.get()
+            && state.right_paned.position()
+                == state.right_paned.width() - VERTICAL_PANEL_DETAIL_WIDTH
+    };
+    settle_until(details_restored);
     assert!(!state.narrow.get());
     assert_eq!(
         state.detail_pane.widget().parent(),
@@ -3864,6 +3949,31 @@ pub fn smoke_test_compact_layout() {
         state.detail_pane.widget().width() >= 260,
         "returning to wide layout must restore room for package details: inspector {}, paned {}, position {}",
         state.detail_pane.widget().width(), state.right_paned.width(), state.right_paned.position(),
+    );
+    // Widening behind another page must not size the hidden paned from its
+    // stale narrow width. By way of 900x760 again: the wide header does not
+    // fit in 640, and only the narrow layout lets the window get that small.
+    state.window.set_default_size(900, 760);
+    settle();
+    state.window.set_default_size(640, 760);
+    let narrowed = || state.narrow.get() && state.right_paned.width() <= 660;
+    settle_until(narrowed);
+    assert!(narrowed(), "the window must be narrow before it widens");
+    state.workflows.stack.set_visible_child_name("updates");
+    settle();
+    state.window.set_default_size(1440, 940);
+    settle_until(|| !state.narrow.get());
+    assert!(!state.narrow.get(), "the window must widen behind Updates");
+    settle();
+    state.workflows.stack.set_visible_child_name("packages");
+    settle_until(|| state.right_paned.width() > 1000 && details_restored());
+    let details = state.detail_pane.widget().width();
+    assert!(
+        (260..=VERTICAL_PANEL_DETAIL_WIDTH).contains(&details),
+        "widening on another page must keep the details width: inspector {}, paned {}, position {}",
+        details,
+        state.right_paned.width(),
+        state.right_paned.position(),
     );
     assert!(state.pkg_list.select_package_by_name("firefox"));
     #[cfg(feature = "adwaita")]

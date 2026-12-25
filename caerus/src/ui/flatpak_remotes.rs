@@ -5,7 +5,7 @@
 use crate::backend::flatpak_args::{valid_remote_name, valid_repo_url};
 use crate::backend::flatpak_session::FlatpakScope;
 use crate::backend::session::Session;
-use crate::ui::dialog_util::{cancel_button_row, close_button, modal_window, present_focused};
+use crate::ui::dialog_util::{close_button, confirm, modal_window, present_focused, Confirm, Line};
 use crate::ui::flatpak_page::{run_flatpak, scope_toggle_row, SystemActionGuard};
 use gtk::glib;
 use gtk::prelude::*;
@@ -60,59 +60,6 @@ fn list_remotes(scope: FlatpakScope) -> Result<Vec<FlatpakRemote>, String> {
         ));
     }
     Ok(parse_remote_list(&String::from_utf8_lossy(&output.stdout)))
-}
-
-fn confirm_remove_remote(parent: Option<&gtk::Window>, name: &str, cb: impl Fn(bool) + 'static) {
-    let cb: Rc<dyn Fn(bool)> = Rc::new(cb);
-    let (dlg, outer) = modal_window("Remove Remote?", parent, false, (420, -1), 10);
-
-    let heading = gtk::Label::new(Some(
-        "Removal fails while apps installed from this remote remain. Remove those apps first \
-         if flatpak refuses.",
-    ));
-    heading.set_xalign(0.0);
-    heading.set_wrap(true);
-    outer.append(&heading);
-
-    let name_label = gtk::Label::new(Some(name));
-    name_label.set_xalign(0.0);
-    name_label.set_selectable(true);
-    name_label.add_css_class("dim-label");
-    outer.append(&name_label);
-
-    let (btn_box, cancel_btn) = cancel_button_row(4);
-    let remove_btn = gtk::Button::with_label("Remove Remote");
-    remove_btn.add_css_class("destructive-action");
-    btn_box.append(&remove_btn);
-    outer.append(&btn_box);
-
-    dlg.set_default_widget(Some(&cancel_btn));
-
-    {
-        let cb = cb.clone();
-        let dlg = dlg.clone();
-        cancel_btn.connect_clicked(move |_| {
-            cb(false);
-            dlg.destroy();
-        });
-    }
-    {
-        let cb = cb.clone();
-        let dlg = dlg.clone();
-        remove_btn.connect_clicked(move |_| {
-            cb(true);
-            dlg.destroy();
-        });
-    }
-    {
-        let cb = cb.clone();
-        dlg.connect_close_request(move |_| {
-            cb(false);
-            glib::Propagation::Proceed
-        });
-    }
-
-    present_focused(&dlg, &cancel_btn);
 }
 
 struct Inner {
@@ -304,7 +251,19 @@ fn render_remotes(inner: &Rc<Inner>, add_flathub: &gtk::Button, remotes: Vec<Fla
             let inner_weak = Rc::downgrade(&inner2);
             let add_flathub = add_flathub.clone();
             let name2 = name.clone();
-            confirm_remove_remote(Some(&dlg), &name, move |confirmed| {
+            let ask = Confirm {
+                title: "Remove Remote?",
+                body: &[
+                    Line::Text(
+                        "Removal fails while apps installed from this remote remain. \
+                         Remove those apps first if flatpak refuses.",
+                    ),
+                    Line::Detail(&name),
+                ],
+                action: "Remove Remote",
+                destructive: true,
+            };
+            confirm(Some(&dlg), &ask, move |confirmed| {
                 if !confirmed {
                     return;
                 }
