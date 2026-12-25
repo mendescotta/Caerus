@@ -217,13 +217,13 @@ struct Inner {
     category: Cell<&'static str>,
     category_title: gtk::Label,
     category_count: gtk::Label,
-    /// The category page's apps, as `BoxedAnyObject`s holding `HubApp`s.
+    /// The category page's apps, as `BoxedAnyObject`s holding `GridItem`s.
     category_apps: gio::ListStore,
     /// The page the app page's back button returns to.
     app_return: Cell<&'static str>,
     results_title: gtk::Label,
     status: gtk::Label,
-    /// The current search's apps, as `BoxedAnyObject`s holding `HubApp`s.
+    /// The current search's apps, as `BoxedAnyObject`s holding `GridItem`s.
     results: gio::ListStore,
     page: AppPage,
     /// The app the app page shows.
@@ -340,9 +340,39 @@ fn detail_tiles(app: &HubApp) -> Vec<(&'static str, String, &'static str)> {
     tiles
 }
 
-fn app_of(obj: &glib::Object) -> Option<HubApp> {
+/// What the grid models box. GTK binds a row again only when its object
+/// changes, so the install state travels with the app.
+#[derive(Clone)]
+struct GridItem {
+    app: HubApp,
+    installed: bool,
+}
+
+fn grid_object(inner: &Inner, app: &HubApp) -> glib::BoxedAnyObject {
+    glib::BoxedAnyObject::new(GridItem {
+        app: app.clone(),
+        installed: installed_for(inner, app).is_some(),
+    })
+}
+
+fn grid_item(obj: &glib::Object) -> Option<GridItem> {
     obj.downcast_ref::<glib::BoxedAnyObject>()
-        .and_then(|boxed| boxed.try_borrow::<HubApp>().ok().map(|app| app.clone()))
+        .and_then(|boxed| boxed.try_borrow::<GridItem>().ok().map(|item| item.clone()))
+}
+
+/// Replaces the items whose install state is out of date, and only those, so
+/// the grid keeps its scroll position.
+fn update_chips(model: &gio::ListStore, installed: impl Fn(&HubApp) -> bool) {
+    for position in 0..model.n_items() {
+        let Some(mut item) = model.item(position).as_ref().and_then(grid_item) else {
+            continue;
+        };
+        let now = installed(&item.app);
+        if item.installed != now {
+            item.installed = now;
+            model.splice(position, 1, &[glib::BoxedAnyObject::new(item)]);
+        }
+    }
 }
 
 fn scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
@@ -443,9 +473,9 @@ fn card_grid(inner: &Rc<Inner>, model: &gio::ListStore, from: &'static str) -> g
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
         };
-        let (Some(inner), Some(app), Some(card)) = (
+        let (Some(inner), Some(entry), Some(card)) = (
             weak.upgrade(),
-            item.item().as_ref().and_then(app_of),
+            item.item().as_ref().and_then(grid_item),
             item.child()
                 .and_downcast::<gtk::Box>()
                 .as_ref()
@@ -453,7 +483,7 @@ fn card_grid(inner: &Rc<Inner>, model: &gio::ListStore, from: &'static str) -> g
         ) else {
             return;
         };
-        fill_card(&inner, &card, &app);
+        fill_card(&inner, &card, &entry.app, entry.installed);
     });
     let view = gtk::GridView::new(
         Some(gtk::NoSelection::new(Some(model.clone()))),
@@ -465,16 +495,16 @@ fn card_grid(inner: &Rc<Inner>, model: &gio::ListStore, from: &'static str) -> g
     view.add_css_class("store-grid");
     let weak = Rc::downgrade(inner);
     view.connect_activate(move |view, position| {
-        let (Some(inner), Some(app)) = (
+        let (Some(inner), Some(item)) = (
             weak.upgrade(),
             view.model()
                 .and_then(|m| m.item(position))
                 .as_ref()
-                .and_then(app_of),
+                .and_then(grid_item),
         ) else {
             return;
         };
-        show_app(&inner, &app, from);
+        show_app(&inner, &item.app, from);
     });
     view
 }
@@ -482,7 +512,7 @@ fn card_grid(inner: &Rc<Inner>, model: &gio::ListStore, from: &'static str) -> g
 /// A card as a button, for the Explore page's small sections.
 fn card_button(inner: &Rc<Inner>, app: &HubApp) -> gtk::Button {
     let card = AppCard::new();
-    fill_card(inner, &card, app);
+    fill_card(inner, &card, app, installed_for(inner, app).is_some());
     card.root.remove_css_class("app-card");
     let button = gtk::Button::new();
     button.set_child(Some(&card.root));
@@ -543,11 +573,11 @@ fn app_count(count: usize) -> String {
     }
 }
 
-fn fill_card(inner: &Rc<Inner>, card: &AppCard, app: &HubApp) {
+fn fill_card(inner: &Rc<Inner>, card: &AppCard, app: &HubApp, installed: bool) {
     card.name.set_text(&app.name);
     card.developer.set_text(&card_subtitle(app));
     card.summary.set_text(&app.description);
-    card.chip.set_visible(installed_for(inner, app).is_some());
+    card.chip.set_visible(installed);
     card.root.set_tooltip_text(
         app.github
             .as_ref()
@@ -924,7 +954,7 @@ fn fill_category(inner: &Rc<Inner>, name: &'static str) {
     let apps = inner.apps.borrow().clone();
     let items: Vec<glib::BoxedAnyObject> = in_section(&apps, name)
         .into_iter()
-        .map(|app| glib::BoxedAnyObject::new(app.clone()))
+        .map(|app| grid_object(inner, app))
         .collect();
     inner.category_title.set_text(name);
     inner.category_count.set_text(&app_count(items.len()));
@@ -949,17 +979,15 @@ fn update_results(inner: &Rc<Inner>) {
     inner.status.set_visible(!status.is_empty());
     let items: Vec<glib::BoxedAnyObject> = found
         .into_iter()
-        .map(|app| glib::BoxedAnyObject::new(app.clone()))
+        .map(|app| grid_object(inner, app))
         .collect();
     inner.results.splice(0, inner.results.n_items(), &items);
 }
 
 /// Brings the cards and the app page up to date with install state.
 fn refresh(inner: &Rc<Inner>) {
-    // Rebinding every card re-reads its "Installed" chip.
     for model in [&inner.results, &inner.category_apps] {
-        let n = model.n_items();
-        model.items_changed(0, n, n);
+        update_chips(model, |app| installed_for(inner, app).is_some());
     }
     if inner.current.borrow().is_some() {
         fill_app(inner);
@@ -969,10 +997,15 @@ fn refresh(inner: &Rc<Inner>) {
 /// The integrated app a result stands for: one updating from its
 /// repository, or one installed from it in this session.
 fn installed_for(inner: &Inner, app: &HubApp) -> Option<AppImageApp> {
-    let products = products(inner, app);
-    let products: Vec<&str> = products.iter().map(String::as_str).collect();
-    if let Some(found) = installed_app(app, &products, &inner.integrated.borrow()) {
-        return Some(found.clone());
+    // Finding the repository's products scans the whole catalogue, and this
+    // is asked for every card: only do it when something from the repository
+    // is integrated at all. With no products named, any of its installs match.
+    if installed_app(app, &[], &inner.integrated.borrow()).is_some() {
+        let products = products(inner, app);
+        let products: Vec<&str> = products.iter().map(String::as_str).collect();
+        if let Some(found) = installed_app(app, &products, &inner.integrated.borrow()) {
+            return Some(found.clone());
+        }
     }
     let key = repo_key(app)?;
     installed_job(&inner.jobs.borrow(), &key).cloned()
@@ -1801,6 +1834,109 @@ mod tests {
         });
     }
 
+    /// Runs the main loop until `done`, or for `limit` at most.
+    fn pump_until(limit: std::time::Duration, done: impl Fn() -> bool) {
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + limit;
+        while !done() && Instant::now() < deadline {
+            if !context.iteration(false) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// The cards on screen under `root`, as (name, chip shown), by name.
+    fn cards_on_screen(root: &gtk::Widget) -> Vec<(String, bool)> {
+        let mut cards = Vec::new();
+        let mut pending = vec![root.clone()];
+        while let Some(widget) = pending.pop() {
+            if !widget.is_mapped() {
+                continue;
+            }
+            if let Some(card) = widget.downcast_ref::<gtk::Box>().and_then(AppCard::find) {
+                cards.push((card.name.text().to_string(), card.chip.is_visible()));
+                continue;
+            }
+            pending.extend(std::iter::successors(
+                widget.first_child(),
+                gtk::Widget::next_sibling,
+            ));
+        }
+        cards.sort();
+        cards
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn installing_an_app_updates_its_card() {
+        crate::ui::run_on_gtk_thread(|| {
+            let second = std::time::Duration::from_secs(1);
+            let view = HubView::new(|| {}, |_| {});
+            let apps = ["One", "Two"].map(|name| {
+                let mut app = hub(Some(("me", name)));
+                app.name = name.into();
+                app.description = "A tool".into();
+                app.categories = vec!["Game".into()];
+                app
+            });
+            set_apps(&view.inner, apps.to_vec());
+            let window = gtk::Window::new();
+            window.set_default_size(1100, 820);
+            window.set_child(Some(view.widget()));
+            window.present();
+            view.inner.entry.set_text("tool");
+            // The entry reports the search after a delay, which refills the
+            // grid; let that happen before installing anything.
+            pump_until(second / 2, || false);
+
+            let shows = |expected: [bool; 2]| {
+                let expected = vec![
+                    ("One".to_string(), expected[0]),
+                    ("Two".to_string(), expected[1]),
+                ];
+                pump_until(second, || cards_on_screen(view.widget()) == expected);
+                assert_eq!(cards_on_screen(view.widget()), expected);
+            };
+            let one = AppImageApp {
+                desktop_path: "/nonexistent/one.desktop".into(),
+                update_source: "github:me/One:One-*.AppImage".into(),
+                ..Default::default()
+            };
+            shows([false, false]);
+            let untouched = view.inner.results.item(1);
+            view.set_integrated(vec![one.clone()]);
+            shows([true, false]);
+            assert_eq!(
+                view.inner.results.item(1),
+                untouched,
+                "a card whose state did not change was replaced"
+            );
+            view.set_integrated(Vec::new());
+            shows([false, false]);
+
+            // The category grid is a second model, filled before the change.
+            view.inner.entry.set_text("");
+            pump_until(second / 2, || false);
+            show_category(&view.inner, "Games");
+            shows([false, false]);
+            view.set_integrated(vec![one]);
+            shows([true, false]);
+            let grid = view
+                .inner
+                .stack
+                .visible_child()
+                .and_then(|page| page.last_child())
+                .and_downcast::<gtk::ScrolledWindow>()
+                .and_then(|scroller| scroller.child())
+                .and_downcast::<gtk::GridView>()
+                .expect("the category page ends with its grid");
+            grid.emit_by_name::<()>("activate", &[&0u32]);
+            assert_eq!(view.inner.page.name.text(), "One");
+            assert_eq!(view.inner.page.primary.label().as_deref(), Some("Open"));
+            window.destroy();
+        });
+    }
+
     /// Writes PNGs of the Find view to `CAERUS_SCREENSHOT_DIR` from the
     /// saved AppImageHub catalogue, for a visual check.
     #[test]
@@ -1857,8 +1993,8 @@ mod tests {
             view.inner.entry.set_text("image");
             update_results(&view.inner);
             shoot("search");
-            let first = app_of(&view.inner.results.item(0).unwrap()).unwrap();
-            show_app(&view.inner, &first, "results");
+            let first = grid_item(&view.inner.results.item(0).unwrap()).unwrap();
+            show_app(&view.inner, &first.app, "results");
             shoot("app");
             window.destroy();
         });
