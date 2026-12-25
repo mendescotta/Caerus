@@ -1097,7 +1097,37 @@ fn connect_update(state: &Rc<State>, parts: &CardParts, app: &AppImageApp) {
             return;
         };
         let window = button.root().and_downcast::<gtk::Window>();
-        start_update(&state, &parts, &app, release, window);
+        if release.sha256.is_some() {
+            return start_update(&state, &parts, &app, release, window);
+        }
+        let ask = gtk::AlertDialog::builder()
+            .modal(true)
+            .message("Update without a digest check?")
+            .detail(format!(
+                "The {} release of {} publishes no SHA-256 digest, so Caerus cannot check \
+                 that the download is the file the project published.",
+                release.tag, app.name
+            ))
+            .buttons(["Cancel", "Update Anyway"])
+            .cancel_button(0)
+            .default_button(0)
+            .build();
+        let state = Rc::downgrade(&state);
+        let weak_parts = weak_parts.clone();
+        let app = app.clone();
+        ask.choose(
+            window.clone().as_ref(),
+            gio::Cancellable::NONE,
+            move |choice| {
+                let (Some(state), 1) = (state.upgrade(), choice.unwrap_or(0)) else {
+                    return;
+                };
+                // A reload may have rebuilt the card while the question was open.
+                if let Some(parts) = state.card_for(&app).or_else(|| weak_parts.upgrade()) {
+                    start_update(&state, &parts, &app, release, window);
+                }
+            },
+        );
     });
 }
 
@@ -1487,6 +1517,47 @@ impl AppImagePage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn an_update_without_a_digest_asks_before_downloading() {
+        crate::ui::run_on_gtk_thread(|| {
+            for (sha256, starts) in [(None, false), (Some("ab".to_string()), true)] {
+                let me = std::env::current_exe().unwrap();
+                let app = AppImageApp {
+                    name: "App".into(),
+                    desktop_path: "/nonexistent/app.desktop".into(),
+                    appimage_path: me.clone(),
+                    update_source: "github:a/b@latest:*.AppImage".into(),
+                    version: "v1".into(),
+                    identity: crate::backend::appimage::InstallIdentity::for_fixture(&me),
+                    ..Default::default()
+                };
+                let store = AppImageStore::new();
+                let list = store.list();
+                list.remove_all();
+                let page = AppImagePage::build(store);
+                let state = page.inner.state.clone();
+                let release = Release {
+                    tag: "v2".into(),
+                    // Refused by curl's protocol list: nothing is fetched.
+                    download_url: "file:///nonexistent/a.AppImage".into(),
+                    revision: String::new(),
+                    sha256,
+                    size: None,
+                };
+                {
+                    let mut checks = state.checks.borrow_mut();
+                    let request = checks.begin(&app);
+                    checks.finish(&app, request, UpdateCheck::Available(release));
+                }
+                list.append(&AppImageAppObject::new(app.clone()));
+                let card = state.card_for(&app).expect("the app has a card");
+                card.update.emit_clicked();
+                assert_eq!(state.busy.get(&app.desktop_path).is_some(), starts);
+            }
+        });
+    }
 
     #[test]
     #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
