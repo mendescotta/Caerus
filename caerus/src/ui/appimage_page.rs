@@ -1490,11 +1490,16 @@ mod tests {
             assert!(!page.inner.find_button.is_active());
             page.focus_search();
             assert!(page.inner.find_button.is_active());
-            let focus = gtk::prelude::GtkWindowExt::focus(&window);
-            assert!(
-                focus.is_some_and(|w| w.ancestor(gtk::SearchEntry::static_type()).is_some()),
-                "the search entry did not take the focus"
-            );
+            let search = gtk::prelude::GtkWindowExt::focus(&window)
+                .and_then(|w| w.ancestor(gtk::SearchEntry::static_type()))
+                .and_downcast::<gtk::SearchEntry>()
+                .expect("the search entry did not take the focus");
+
+            // Esc on Installed leaves the search typed in Find alone.
+            search.set_text("krita");
+            page.inner.find_button.set_active(false);
+            assert!(!page.handle_escape());
+            assert_eq!(search.text(), "krita");
             window.destroy();
         });
     }

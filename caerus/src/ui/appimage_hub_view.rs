@@ -914,7 +914,11 @@ fn status_text(inner: &Inner) -> String {
 fn set_apps(inner: &Rc<Inner>, apps: Vec<HubApp>) {
     inner.apps.replace(Rc::new(apps));
     render_explore(inner);
-    if inner.stack.visible_child_name().as_deref() == Some("category") {
+    let page = inner.stack.visible_child_name();
+    // Also behind an app page opened from it, for Back to return to.
+    if page.as_deref() == Some("category")
+        || (page.as_deref() == Some("app") && inner.app_return.get() == "category")
+    {
         fill_category(inner, inner.category.get());
     }
     show_list(inner);
@@ -1857,9 +1861,20 @@ mod tests {
                 .set_visible_child_name(view.inner.app_return.get());
             assert_eq!(page(&view).as_deref(), Some("category"));
 
-            // A reload leaves the open category page alone; typing searches.
+            // A reload leaves the open page alone, and Back from an app page
+            // shows the new catalogue; typing searches.
+            show_app(&view.inner, &game, "category");
+            let mut chess = game.clone();
+            chess.name = "Chess".into();
+            set_apps(&view.inner, vec![game.clone(), chess]);
+            assert_eq!(page(&view).as_deref(), Some("app"));
+            assert!(view.handle_escape());
+            assert_eq!(page(&view).as_deref(), Some("category"));
+            assert_eq!(view.inner.category_apps.n_items(), 2);
+            assert_eq!(view.inner.category_count.text(), "2 apps");
             set_apps(&view.inner, vec![game]);
             assert_eq!(page(&view).as_deref(), Some("category"));
+            assert_eq!(view.inner.category_apps.n_items(), 1);
             view.inner.entry.set_text("game");
             update_results(&view.inner);
             show_list(&view.inner);

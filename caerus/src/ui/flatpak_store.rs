@@ -572,7 +572,7 @@ impl StoreView {
     }
 
     /// Shows the apps matching `query`, or Explore when it is empty.
-    pub fn set_query(&self, query: &str) {
+    fn set_query(&self, query: &str) {
         let inner = &self.inner;
         let query = query.trim().to_lowercase();
         if *inner.query.borrow() == query {
