@@ -130,8 +130,8 @@ pub fn flatpak_available() -> bool {
 /// its messages, and the parsers only know the English text, so the locale is
 /// pinned. `G_MESSAGES_DEBUG` is dropped because GLib prints debug and info
 /// messages to stdout, where they would be read as catalogue rows, remote
-/// names or progress lines (Caerus started with `G_MESSAGES_DEBUG=all`, as
-/// `tools/debug-run.sh` does, otherwise lists none of the remotes).
+/// names or progress lines (Caerus started with `G_MESSAGES_DEBUG=all`
+/// otherwise lists none of the remotes).
 pub fn command() -> Command {
     let mut command = Command::new("flatpak");
     command.env("LC_ALL", "C").env_remove("G_MESSAGES_DEBUG");
