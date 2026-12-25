@@ -663,7 +663,7 @@ mod tests {
 
     fn wait_until(what: &str, done: impl Fn() -> bool) {
         let context = glib::MainContext::default();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while !done() {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             if !context.iteration(false) {
@@ -672,15 +672,23 @@ mod tests {
         }
     }
 
-    /// Lets GTK lay out and draw what was just changed.
-    fn settle() {
-        let context = glib::MainContext::default();
-        let deadline = Instant::now() + Duration::from_millis(200);
-        while Instant::now() < deadline {
-            if !context.iteration(false) {
-                std::thread::sleep(Duration::from_millis(5));
+    /// Lets GTK lay out and draw what was just changed. Counts frames, since
+    /// a busy machine may not draw any in a fixed time.
+    fn settle(discover: &Discover) {
+        let frames = Rc::new(Cell::new(0));
+        let counted = frames.clone();
+        discover.widget().add_tick_callback(move |_, _| {
+            counted.set(counted.get() + 1);
+            if counted.get() < 10 {
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
             }
-        }
+        });
+        let start = Instant::now();
+        wait_until("ten frames", || {
+            frames.get() >= 10 && start.elapsed() >= Duration::from_millis(200)
+        });
     }
 
     fn scroll(grid: &gtk::GridView) -> f64 {
@@ -707,7 +715,7 @@ mod tests {
                 grid.vadjustment().is_some_and(|adj| adj.upper() > 2000.0)
             });
             grid.vadjustment().unwrap().set_value(900.0);
-            settle();
+            settle(&discover);
             let place = scroll(grid);
             assert!(place > 500.0, "{place}");
             let chips = || -> Vec<_> {
@@ -720,7 +728,7 @@ mod tests {
 
             store.set_mark("browser-40", PkgMark::Upgrade);
             discover.refresh_marks();
-            settle();
+            settle(&discover);
             assert_eq!(scroll(grid), place);
             let after = chips();
             let changed: Vec<_> = (0..90).filter(|&i| before[i] != after[i]).collect();
@@ -731,7 +739,7 @@ mod tests {
 
             // Another category starts at its top.
             show_category(inner, "Video");
-            settle();
+            settle(&discover);
             assert_eq!(scroll(grid), 0.0);
             window.destroy();
         });
@@ -819,12 +827,12 @@ mod tests {
     /// Queues or cancels the shown app's change, then leaves its page.
     fn queue_and_leave(discover: &Discover, by_escape: bool) {
         let pages = &discover.inner.pages;
-        settle();
+        settle(discover);
         let button = pages.app.actions.first_child();
         let button = button.and_downcast::<gtk::Button>().unwrap();
         assert!(button.grab_focus());
         button.emit_clicked();
-        settle();
+        settle(discover);
         if by_escape {
             assert!(discover.handle_escape());
         } else {
@@ -833,7 +841,7 @@ mod tests {
             assert!(back.grab_focus());
             back.emit_clicked();
         }
-        settle();
+        settle(discover);
     }
 
     #[test]
@@ -858,11 +866,11 @@ mod tests {
                 for by_escape in [false, true] {
                     grid.scroll_to(40, gtk::ListScrollFlags::FOCUS, None);
                     assert!(grid.grab_focus());
-                    settle();
+                    settle(&discover);
                     // Away from the edge, where merely showing it would put it.
                     let edge = scroll(grid);
                     grid.vadjustment().unwrap().set_value(edge + 120.0);
-                    settle();
+                    settle(&discover);
                     let place = scroll(grid);
                     assert!(place > 500.0 && place > edge, "{place}");
                     let card = focused_card(&window);
@@ -915,17 +923,17 @@ mod tests {
             let window = in_window(&discover);
             let inner = &discover.inner;
             show_category(inner, "Web");
-            settle();
+            settle(&discover);
             show_app(inner, "browser-40", "category");
-            settle();
+            settle(&discover);
             assert!(inner.search.grab_focus());
             set_query(inner, "browser");
-            settle();
+            settle(&discover);
             assert!(focus_of(&window).is_some_and(|f| f.is_ancestor(&inner.search)));
             assert_eq!(scroll(&inner.results_grid), 0.0);
             set_query(inner, "");
             show_category(inner, "Web");
-            settle();
+            settle(&discover);
             assert_eq!(scroll(&inner.category_grid), 0.0);
             window.destroy();
         });
@@ -939,12 +947,12 @@ mod tests {
             let window = in_window(&discover);
             let inner = &discover.inner;
             show_app(inner, "browser-03", "explore");
-            settle();
+            settle(&discover);
             let details = || inner.pages.app.actions.last_child().unwrap();
             assert!(details().grab_focus());
             store.set_mark("browser-40", PkgMark::Upgrade);
             discover.refresh_marks();
-            settle();
+            settle(&discover);
             assert_eq!(focus_of(&window), Some(details()));
             window.destroy();
         });
@@ -959,7 +967,7 @@ mod tests {
             show_category(&discover.inner, "Web");
             set_query(&discover.inner, "browser");
             show_app(&discover.inner, "browser-01", "results");
-            settle();
+            settle(&discover);
             window.destroy();
             drop(window);
             let weak = Rc::downgrade(&discover.inner);
