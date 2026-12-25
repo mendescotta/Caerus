@@ -556,8 +556,13 @@ fn show_entries(model: &gio::ListStore, cards: &ShownCards, entries: &[&Entry]) 
     }
 }
 
-/// A grid given other items would keep its place among them.
+/// A grid given other items would keep its place among them. `scroll_to`
+/// alone can stop a row short (GTK 4.20), and the adjustment alone is
+/// overruled by the grid's own place.
 fn scroll_to_top(grid: &gtk::GridView) {
+    if let Some(adjustment) = grid.vadjustment() {
+        adjustment.set_value(0.0);
+    }
     if grid.model().is_some_and(|model| model.n_items() > 0) {
         grid.scroll_to(0, gtk::ListScrollFlags::NONE, None);
     }
@@ -737,10 +742,46 @@ mod tests {
             assert_eq!(shown_chip(grid, "browser-40"), "Update queued");
             assert_eq!(shown_chip(grid, "browser-41"), "Update available");
 
-            // Another category starts at its top.
-            show_category(inner, "Video");
-            settle(&discover);
-            assert_eq!(scroll(grid), 0.0);
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn another_category_or_search_starts_at_its_top() {
+        crate::ui::run_on_gtk_thread(|| {
+            let (discover, _store) = discover(&packages());
+            let window = in_window(&discover);
+            let inner = &discover.inner;
+            let go = |page: &str, second: bool| match (page, second) {
+                ("category", false) => show_category(inner, "Web"),
+                ("category", true) => show_category(inner, "Video"),
+                (_, false) => set_query(inner, "browser"),
+                (_, true) => set_query(inner, "player"),
+            };
+            for (page, grid) in [
+                ("category", &inner.category_grid),
+                ("results", &inner.results_grid),
+            ] {
+                // Also from further down, and while another page is shown.
+                for (place, elsewhere) in [(900.0, false), (3000.0, false), (900.0, true)] {
+                    go(page, false);
+                    wait_until("a long grid", || {
+                        grid.vadjustment().is_some_and(|adj| adj.upper() > 2000.0)
+                    });
+                    settle(&discover);
+                    grid.vadjustment().unwrap().set_value(place);
+                    settle(&discover);
+                    assert!(scroll(grid) > 500.0);
+                    if elsewhere {
+                        inner.pages.stack.set_visible_child_name("explore");
+                        settle(&discover);
+                    }
+                    go(page, true);
+                    settle(&discover);
+                    assert_eq!(scroll(grid), 0.0, "{page} from {place}, {elsewhere}");
+                }
+            }
             window.destroy();
         });
     }
