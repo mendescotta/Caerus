@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use super::apply::on_apply_clicked;
 use super::busy::{actions_blocked, BLOCKED_MESSAGE};
 use super::external_changes::resume_db_check;
 use super::status::{show_toast, update_status_bar};
-use super::{on_apply_clicked, WindowState};
+use super::WindowState;
 use crate::backend::package::PkgMark;
 use gtk::prelude::*;
 use std::rc::Rc;

@@ -274,7 +274,7 @@ pub fn smoke_test_compact_layout() {
     // APK has no reinstall: its preview refuses one before any dialog.
     #[cfg(feature = "xbps")]
     {
-        use crate::ui::window::on_reinstall_requested;
+        use crate::ui::window::apply::on_reinstall_requested;
         use crate::ui::window::smoke::button_named;
         let marked_before = state.store.count_marked();
         on_reinstall_requested(&state, "caerus-nonexistent-preview-fixture");
