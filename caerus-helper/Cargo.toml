@@ -1,19 +1,14 @@
 [package]
 name = "caerus-helper"
 version.workspace = true
-edition.workspace = true
-description = "Privileged line-protocol executor for caerus, spawned via pkexec"
+edition = "2024"
+description = "Runs the privileged commands of Caerus as root"
 license.workspace = true
 repository.workspace = true
 
 [lints]
 workspace = true
 
-# Deliberately zero dependencies: this binary runs as root (via pkexec)
-# — the smaller its dependency graph, the smaller its attack surface as
-# the one privileged component in the whole project.
+# This program runs as root, so it uses no code from others.
 [dependencies]
-
-[[bin]]
-name = "caerus-helper"
-path = "src/main.rs"
+caerus-core = { path = "../core" }

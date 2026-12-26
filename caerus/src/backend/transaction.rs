@@ -684,7 +684,7 @@ fn owner_is_trusted(owner: u32, current_user: u32, allow_user_owned: bool) -> bo
 
 fn helper_is_trusted(path: &Path, allow_user_owned: bool) -> bool {
     // Unreadable IDs trust only root-owned helpers.
-    let current_user = crate::backend::proc_ids::uids().map_or(0, |(_, effective)| effective);
+    let current_user = crate::backend::user::effective_id().unwrap_or(0);
     helper_is_trusted_under(path, Path::new("/"), current_user, allow_user_owned)
 }
 
@@ -942,7 +942,7 @@ mod tests {
 
     fn fixture_helper_is_trusted(root: &Path, path: &Path, allow_user_owned: bool) -> bool {
         let root = root.canonicalize().unwrap();
-        let (_, effective) = crate::backend::proc_ids::uids().unwrap();
+        let effective = crate::backend::user::effective_id().unwrap();
         helper_is_trusted_under(path, &root, effective, allow_user_owned)
     }
 

@@ -1,0 +1,10 @@
+[package]
+name = "caerus-core"
+version.workspace = true
+edition = "2024"
+description = "Formats and checks shared by caerus and caerus-helper"
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

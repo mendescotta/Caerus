@@ -2352,7 +2352,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        if crate::backend::proc_ids::uids().is_some_and(|(_, effective)| effective == 0) {
+        if crate::backend::user::effective_id() == Some(0) {
             // Root bypasses the directory's write-permission check, so the
             // delete (or `gio trash`'s rename) succeeds anyway and the
             // injected failure this test relies on never happens — this CI

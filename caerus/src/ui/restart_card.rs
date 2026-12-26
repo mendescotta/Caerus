@@ -1,7 +1,7 @@
 //! Report-only "restart recommended" card shown after a successful package
 //! transaction. It only names what is affected and may show the command to
 //! run; nothing is ever restarted from here.
-use crate::backend::progress::Restart;
+use caerus_core::event::Restart;
 use gtk::prelude::*;
 use std::collections::BTreeSet;
 
@@ -57,11 +57,15 @@ pub fn describe(events: &[Restart]) -> Option<Notice> {
     let mut programs = BTreeSet::new();
     for event in events {
         match event {
-            Restart::Service { manager, name, dir } => {
-                if seen.insert((dir, name)) {
+            Restart::Service {
+                manager,
+                name,
+                folder,
+            } => {
+                if seen.insert((folder, name)) {
                     notice.services.push(ServiceItem {
                         name: name.clone(),
-                        command: (manager == "runit").then(|| restart_command(dir, name)),
+                        command: (manager == "runit").then(|| restart_command(folder, name)),
                     });
                 }
             }
@@ -171,7 +175,7 @@ mod tests {
         Restart::Service {
             manager: "runit".into(),
             name: name.into(),
-            dir: "/run/runit/runsvdir/current".into(),
+            folder: "/run/runit/runsvdir/current".into(),
         }
     }
 
@@ -189,7 +193,7 @@ mod tests {
             Restart::Service {
                 manager: "dinit".into(),
                 name: "sshd".into(),
-                dir: "/etc/dinit.d".into(),
+                folder: "/etc/dinit.d".into(),
             },
             Restart::Program {
                 name: "Xorg".into(),
@@ -241,7 +245,7 @@ mod tests {
         let other = Restart::Service {
             manager: "runit".into(),
             name: "dbus".into(),
-            dir: "/var/service".into(),
+            folder: "/var/service".into(),
         };
         let notice = describe(&[svc("dbus"), other]).unwrap();
         assert_eq!(notice.services.len(), 2);
@@ -254,7 +258,7 @@ mod tests {
             Restart::Service {
                 manager: "runit-inactive".into(),
                 name: "x".into(),
-                dir: "/var/service".into(),
+                folder: "/var/service".into(),
             },
             Restart::Incomplete,
         ])

@@ -1,10 +1,10 @@
-use crate::backend::progress::{self, Event};
 use crate::backend::session::Session;
 use crate::backend::transaction::DisconnectReason;
 #[cfg(test)]
 use crate::backend::transaction::Transaction;
 use crate::ui::dialog_util::modal_window;
 use crate::ui::widgets::{set_pill, status_pill, PillKind};
+use caerus_core::event::{Event, Restart};
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
@@ -285,7 +285,7 @@ impl ProgressSource {
         if line == "OK" {
             return Some(Event::Finished(true));
         }
-        progress::observe(line.strip_prefix("LOG ")?)
+        caerus_core::observe::observe(line.strip_prefix("LOG ")?)
     }
 }
 
@@ -297,12 +297,10 @@ impl ProgressSource {
 /// its progress events report against. Remote management has no rows.
 #[cfg(feature = "flatpak")]
 fn flatpak_requested_app(verb: &str, rest: &str) -> Option<String> {
-    use crate::backend::flatpak_args::{parse, Command};
-    let app_ref = match parse(verb, rest)?.ok()? {
-        Command::Install { app_ref, .. }
-        | Command::Update { app_ref }
-        | Command::Remove { app_ref } => app_ref,
-        Command::RemoteAdd { .. } | Command::RemoteRemove { .. } => return None,
+    use caerus_core::flatpak::Command;
+    let app_ref = match Command::parse(verb, rest)?.ok()? {
+        Command::Install { app, .. } | Command::Update { app } | Command::Remove { app } => app,
+        Command::AddRemote { .. } | Command::RemoveRemote { .. } => return None,
     };
     let id = crate::backend::flatpak_progress::ref_id(app_ref);
     (!id.is_empty()).then(|| id.to_string())
@@ -516,7 +514,7 @@ fn run_inner(
         })
     };
     let active = Rc::new(RefCell::new(HashSet::<String>::new()));
-    let restarts: Rc<RefCell<Vec<progress::Restart>>> = Rc::default();
+    let restarts: Rc<RefCell<Vec<Restart>>> = Rc::default();
     let apply_event: Rc<dyn Fn(Event)> = {
         let rows = rows.clone();
         let active = active.clone();

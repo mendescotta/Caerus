@@ -2,12 +2,12 @@
 //! process per command, no persistent helper and no idle timer (unlike
 //! `Transaction`, which keeps one alive to amortize pkexec auth cost — a
 //! cost that doesn't exist for unprivileged flatpak calls).
-use crate::backend::flatpak_args;
 use crate::backend::flatpak_progress;
-use crate::backend::progress::Event;
 pub use crate::backend::session::FlatpakScope;
 use crate::backend::session::Session;
 use crate::backend::transaction::DisconnectReason;
+use caerus_core::event::Event;
+use caerus_core::flatpak::{Command as FlatpakCommand, Output};
 use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader, Read};
 use std::process::Stdio;
@@ -15,26 +15,14 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
 
-pub(crate) trait FlatpakScopeExt {
-    fn flag(self) -> &'static str;
-}
-
-impl FlatpakScopeExt for FlatpakScope {
-    fn flag(self) -> &'static str {
-        match self {
-            Self::User => "--user",
-            Self::System => "--system",
-        }
-    }
-}
-
 /// The `flatpak` arguments for one command line, built and validated by
 /// the same shared protocol module caerus-helper uses for system scope.
 /// `-v` is kept on transaction verbs for the progress parser.
 fn argv_for(verb: &str, rest: &str, scope: FlatpakScope) -> Option<Vec<String>> {
-    let command = flatpak_args::parse(verb, rest)?.ok()?;
+    let command = FlatpakCommand::parse(verb, rest)?.ok()?;
     Some(
-        flatpak_args::args(&command, scope.flag(), true)
+        command
+            .arguments(scope, Output::Progress)
             .into_iter()
             .map(String::from)
             .collect(),
@@ -290,7 +278,7 @@ mod tests {
         assert!(!FlatpakSession::new(FlatpakScope::User).may_need_authorization());
         assert!(FlatpakSession::new(FlatpakScope::System).may_need_authorization());
     }
-    use crate::backend::progress::Event;
+    use caerus_core::event::Event;
     use std::cell::Cell;
     use std::os::unix::fs::PermissionsExt;
 

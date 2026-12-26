@@ -1,6 +1,7 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
+    "core",
     "xbps-sys",
     "caerus",
     "caerus-helper",
@@ -12,33 +13,35 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/mendescotta/Caerus"
 
-# Applies to every workspace member via `[lints] workspace = true` in
-# each crate's own Cargo.toml — including caerus-helper, the one crate
-# that most needs a lint bar enforced automatically rather than relying
-# on remembering to pass `--all-targets` by hand.
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+unreachable_pub = "warn"
+
 [workspace.lints.clippy]
-all = "warn"
-# Curated clippy::pedantic subset — pedantic lints are NOT part of
-# `all`, so each one we want enforced is opted into by name (which also
-# means no `priority` juggling). Selection criteria: mechanical,
-# low-churn lints that match this codebase's existing style; noisy ones
-# (doc_markdown, needless_pass_by_value, module_name_repetitions,
-# too_many_lines, similar_names) are deliberately absent. CI promotes all
-# of these to errors via `-D warnings`.
-semicolon_if_nothing_returned = "warn"
-redundant_closure_for_method_calls = "warn"
+all = { level = "warn", priority = -1 }
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+as_conversions = "warn"
+dbg_macro = "warn"
+expect_used = "warn"
 explicit_iter_loop = "warn"
-manual_let_else = "warn"
-match_same_arms = "warn"
-map_unwrap_or = "warn"
 implicit_clone = "warn"
-cloned_instead_of_copied = "warn"
-inefficient_to_string = "warn"
-unnecessary_wraps = "warn"
-ignored_unit_patterns = "warn"
-items_after_statements = "warn"
-manual_string_new = "warn"
+manual_let_else = "warn"
+map_unwrap_or = "warn"
+match_same_arms = "warn"
+multiple_unsafe_ops_per_block = "warn"
+needless_pass_by_value = "warn"
+panic = "warn"
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+todo = "warn"
+too_many_lines = "warn"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
 uninlined_format_args = "warn"
+unwrap_used = "warn"
+wildcard_imports = "warn"
 
 [profile.release]
 opt-level = 2

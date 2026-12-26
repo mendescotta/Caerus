@@ -3,18 +3,19 @@
 //! user's file, APK writes `<path>.apk-new`. This module finds them and
 //! diffs them against the current file, all unprivileged and read-only;
 //! accepting or discarding goes through the helper (`CONFNEW_*`).
-use crate::backend::confnew::{parse_pending_name, validate_pending_path, Flavor, Identity};
+use caerus_core::backend::Backend;
+use caerus_core::pending::{self, Identity, Name};
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// The naming scheme of the backend this build drives.
-pub const FLAVOR: Flavor = if cfg!(feature = "apk") {
-    Flavor::Apk
+pub const BACKEND: Backend = if cfg!(feature = "apk") {
+    Backend::Apk
 } else {
-    Flavor::Xbps
+    Backend::Xbps
 };
 
 /// Directories below `/etc` that are searched (`/etc/a/b/c/d/x` is depth 4).
@@ -131,12 +132,23 @@ fn describe_kind(kind: fs::FileType) -> &'static str {
     }
 }
 
+fn identify(meta: &fs::Metadata) -> Identity {
+    let time = |seconds, ns| i128::from(seconds) * 1_000_000_000 + i128::from(ns);
+    Identity {
+        device: meta.dev(),
+        inode: meta.ino(),
+        size: meta.size(),
+        modified_ns: time(meta.mtime(), meta.mtime_nsec()),
+        changed_ns: time(meta.ctime(), meta.ctime_nsec()),
+    }
+}
+
 /// Classifies the base path without following links.
 fn base_state_of(base: &Path) -> (BaseState, Option<Identity>) {
     match fs::symlink_metadata(base) {
         Ok(meta) if meta.file_type().is_file() => (
             BaseState::Regular(info_of(base, &meta)),
-            Some(Identity::from_metadata(&meta)),
+            Some(identify(&meta)),
         ),
         Ok(meta) => (
             BaseState::Unsupported(describe_kind(meta.file_type()).to_string()),
@@ -154,28 +166,28 @@ fn base_state_of(base: &Path) -> (BaseState, Option<Identity>) {
 /// Symbolic links are neither followed nor reported, unreadable directories
 /// below `etc` are skipped, and the search is bounded in depth and size. An
 /// `etc` that cannot be listed is an error, not an empty result.
-pub fn try_scan(root: &Path, flavor: Flavor) -> Result<Vec<PendingConfig>, String> {
+pub fn try_scan(root: &Path, backend: Backend) -> Result<Vec<PendingConfig>, String> {
     let etc = root.join("etc");
-    scan_listing(root, flavor).map_err(|e| format!("Cannot read {}: {e}", etc.display()))
+    scan_listing(root, backend).map_err(|e| format!("Cannot read {}: {e}", etc.display()))
 }
 
 /// [`try_scan`] without the root check: an unreadable `etc` yields nothing.
 #[cfg(test)]
-pub fn scan(root: &Path, flavor: Flavor) -> Vec<PendingConfig> {
-    scan_listing(root, flavor).unwrap_or_default()
+pub fn scan(root: &Path, backend: Backend) -> Vec<PendingConfig> {
+    scan_listing(root, backend).unwrap_or_default()
 }
 
 /// The scan itself. The only error is the listing of `<root>/etc` that the
 /// scan actually uses (a single open, so there is no second attempt whose
 /// failure could be mistaken for "nothing pending"); child directories
 /// that cannot be listed are skipped.
-fn scan_listing(root: &Path, flavor: Flavor) -> io::Result<Vec<PendingConfig>> {
+fn scan_listing(root: &Path, backend: Backend) -> io::Result<Vec<PendingConfig>> {
     let mut found = Vec::new();
     let mut budget = MAX_ENTRIES;
     let mut chain = Vec::new();
     walk(
         &root.join("etc"),
-        flavor,
+        backend,
         1,
         &mut budget,
         &mut found,
@@ -186,12 +198,12 @@ fn scan_listing(root: &Path, flavor: Flavor) -> io::Result<Vec<PendingConfig>> {
 }
 
 pub fn scan_system() -> Result<Vec<PendingConfig>, String> {
-    try_scan(Path::new("/"), FLAVOR)
+    try_scan(Path::new("/"), BACKEND)
 }
 
 fn walk(
     dir: &Path,
-    flavor: Flavor,
+    backend: Backend,
     depth: usize,
     budget: &mut usize,
     found: &mut Vec<PendingConfig>,
@@ -204,14 +216,14 @@ fn walk(
         return fs::read_dir(dir).map(drop);
     };
     chain.push(id);
-    let result = walk_entries(dir, flavor, depth, budget, found, chain);
+    let result = walk_entries(dir, backend, depth, budget, found, chain);
     chain.pop();
     result
 }
 
 fn walk_entries(
     dir: &Path,
-    flavor: Flavor,
+    backend: Backend,
     depth: usize,
     budget: &mut usize,
     found: &mut Vec<PendingConfig>,
@@ -234,14 +246,11 @@ fn walk_entries(
         if kind.is_dir() {
             if depth < MAX_DEPTH && chain_intact(chain) {
                 // A child directory that cannot be listed is skipped.
-                let _ = walk(&path, flavor, depth + 1, budget, found, chain);
+                let _ = walk(&path, backend, depth + 1, budget, found, chain);
             }
         } else if kind.is_file() {
             let name = entry.file_name();
-            let Some(pending) = name
-                .to_str()
-                .and_then(|name| parse_pending_name(name, flavor))
-            else {
+            let Some(pending) = name.to_str().and_then(|name| Name::parse(name, backend)) else {
                 continue;
             };
             let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -254,7 +263,7 @@ fn walk_entries(
                 base,
                 base_state,
                 base_identity,
-                new_identity: Identity::from_metadata(&meta),
+                new_identity: identify(&meta),
                 new_info: info_of(&path, &meta),
                 version: pending.version.map(str::to_owned),
                 new_path: path,
@@ -268,7 +277,7 @@ impl PendingConfig {
     /// The absolute path in the form the helper accepts, if it does.
     pub fn helper_path(&self) -> Option<&str> {
         let path = self.new_path.to_str()?;
-        validate_pending_path(path, FLAVOR).ok()?;
+        pending::base_path(path, BACKEND).ok()?;
         Some(path)
     }
 
@@ -350,7 +359,7 @@ fn read_limited(path: &Path, file: fs::File) -> Loaded {
 fn load(path: &Path, expected: &Identity) -> Result<Vec<u8>, Diff> {
     let (file, meta) =
         open_regular(path).map_err(|e| Diff::Unreadable(describe_open_error(path, &e)))?;
-    if Identity::from_metadata(&meta) != *expected {
+    if identify(&meta) != *expected {
         return Err(Diff::Changed);
     }
     match read_limited(path, file) {
@@ -615,14 +624,14 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let fx = Fixture::new();
         let _ = fs::remove_dir_all(fx.0.join("etc"));
-        let err = try_scan(&fx.0, Flavor::Xbps).unwrap_err();
+        let err = try_scan(&fx.0, Backend::Xbps).unwrap_err();
         assert!(err.contains("Cannot read"), "{err}");
         fx.write("etc/hosts", b"a\n");
-        assert_eq!(try_scan(&fx.0, Flavor::Xbps).unwrap().len(), 0);
+        assert_eq!(try_scan(&fx.0, Backend::Xbps).unwrap().len(), 0);
         // Listing denied (not meaningful for root, which ignores modes).
         fs::set_permissions(fx.0.join("etc"), fs::Permissions::from_mode(0o000)).unwrap();
         if fs::read_dir(fx.0.join("etc")).is_err() {
-            assert!(try_scan(&fx.0, Flavor::Xbps).is_err());
+            assert!(try_scan(&fx.0, Backend::Xbps).is_err());
         }
         fs::set_permissions(fx.0.join("etc"), fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -635,7 +644,7 @@ mod tests {
         let missing = fx.0.join("etc/missing");
         let err = walk_entries(
             &missing,
-            Flavor::Xbps,
+            Backend::Xbps,
             1,
             &mut budget,
             &mut found,
@@ -647,7 +656,7 @@ mod tests {
         fx.write("etc/a.conf.new-1.0_1", b"x\n");
         fs::create_dir_all(fx.0.join("etc/locked")).unwrap();
         fs::set_permissions(fx.0.join("etc/locked"), fs::Permissions::from_mode(0o000)).unwrap();
-        let result = try_scan(&fx.0, Flavor::Xbps);
+        let result = try_scan(&fx.0, Backend::Xbps);
         fs::set_permissions(fx.0.join("etc/locked"), fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(result.unwrap().len(), 1);
     }
@@ -660,7 +669,7 @@ mod tests {
         fx.write("etc/ssh/sshd_config.new-9.8_1", b"c\n");
         fx.write("etc/not-pending.new-latest", b"x");
         fx.write("etc/other.apk-new", b"x");
-        let found = scan(&fx.0, Flavor::Xbps);
+        let found = scan(&fx.0, Backend::Xbps);
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].base, fx.0.join("etc/hosts"));
         assert_eq!(found[0].version.as_deref(), Some("0.146_4"));
@@ -678,7 +687,7 @@ mod tests {
         fx.write("etc/fstab", b"a\n");
         fx.write("etc/fstab.apk-new", b"b\n");
         fx.write("etc/hosts.new-1_1", b"x");
-        let found = scan(&fx.0, Flavor::Apk);
+        let found = scan(&fx.0, Backend::Apk);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].version, None);
     }
@@ -692,7 +701,7 @@ mod tests {
         fx.write("etc/locked/a.new-1_1", b"x");
         fs::set_permissions(fx.0.join("etc/locked"), fs::Permissions::from_mode(0o000)).unwrap();
         fx.write("etc/1/2/3/4/5/6/deep.new-1_1", b"x");
-        let found = scan(&fx.0, Flavor::Xbps);
+        let found = scan(&fx.0, Backend::Xbps);
         fs::set_permissions(fx.0.join("etc/locked"), fs::Permissions::from_mode(0o755)).unwrap();
         // Running as root would read the locked directory, which is fine too.
         assert!(found.iter().all(|p| !p.new_path.ends_with("link.new-1_1")));
@@ -708,7 +717,7 @@ mod tests {
         let base = fx.write("etc/shadow", b"a\n");
         let new = fx.write("etc/shadow.new-1_1", b"b\n");
         fs::set_permissions(&new, fs::Permissions::from_mode(0o000)).unwrap();
-        let found = scan(&fx.0, Flavor::Xbps);
+        let found = scan(&fx.0, Backend::Xbps);
         assert_eq!(found[0].base, base);
         if fs::File::open(&new).is_ok() {
             return; // root ignores modes
@@ -733,7 +742,7 @@ mod tests {
         fx.write("etc/c", b"same\n");
         fx.write("etc/c.new-1_1", b"same\n");
         fx.write("etc/d.new-1_1", b"fresh\n");
-        let found = scan(&fx.0, Flavor::Xbps);
+        let found = scan(&fx.0, Backend::Xbps);
         assert!(matches!(diff_pending(&found[0]), Diff::Text(t) if t.contains("-two\n+2\n")));
         assert_eq!(diff_pending(&found[1]), Diff::Binary);
         assert_eq!(diff_pending(&found[2]), Diff::Identical);
@@ -750,7 +759,7 @@ mod tests {
         fs::create_dir(fx.0.join("etc/dir")).unwrap();
         fx.write("etc/dir.new-1_1", b"y\n");
         fx.write("etc/gone.new-1_1", b"y\n");
-        let found = scan(&fx.0, Flavor::Xbps);
+        let found = scan(&fx.0, Backend::Xbps);
         let by = |name: &str| found.iter().find(|p| p.new_path.ends_with(name)).unwrap();
         for name in ["hosts.new-1_1", "dir.new-1_1"] {
             let entry = by(name);
@@ -777,7 +786,7 @@ mod tests {
         let base = fx.write("etc/secret", b"x\n");
         fx.write("etc/secret.new-1_1", b"y\n");
         fs::set_permissions(&base, fs::Permissions::from_mode(0o000)).unwrap();
-        let found = scan(&fx.0, Flavor::Xbps);
+        let found = scan(&fx.0, Backend::Xbps);
         if fs::File::open(&base).is_ok() {
             return; // root ignores modes
         }
@@ -791,7 +800,7 @@ mod tests {
         let fx = Fixture::new();
         fx.write("etc/a", b"one\n");
         fx.write("etc/a.new-1_1", b"two\n");
-        let found = scan(&fx.0, Flavor::Xbps);
+        let found = scan(&fx.0, Backend::Xbps);
         let entry = &found[0];
         assert!(matches!(diff_pending(entry), Diff::Text(_)));
 
@@ -819,12 +828,12 @@ mod tests {
         assert_eq!(diff_pending(entry), Diff::Changed);
         // The base changed.
         fx.write("etc/a.new-1_1", b"two\n");
-        let found = scan(&fx.0, Flavor::Xbps);
+        let found = scan(&fx.0, Backend::Xbps);
         fx.write("etc/a", b"edited\n");
         assert_eq!(diff_pending(&found[0]), Diff::Changed);
         // A base that appeared after the scan.
         fx.write("etc/b.new-1_1", b"x\n");
-        let found = scan(&fx.0, Flavor::Xbps);
+        let found = scan(&fx.0, Backend::Xbps);
         fx.write("etc/b", b"appeared\n");
         let entry = found.iter().find(|p| p.base.ends_with("b")).unwrap();
         assert_eq!(diff_pending(entry), Diff::Changed);
@@ -835,7 +844,7 @@ mod tests {
         let fx = Fixture::new();
         fx.write("etc/sub/a", b"one\n");
         fx.write("etc/sub/a.new-1_1", b"two\n");
-        let found = scan(&fx.0, Flavor::Xbps);
+        let found = scan(&fx.0, Backend::Xbps);
         assert_eq!(found.len(), 1);
         assert!(matches!(diff_pending(&found[0]), Diff::Text(_)));
         // Same names and contents elsewhere, reached through a symlink.
@@ -845,7 +854,7 @@ mod tests {
         std::os::unix::fs::symlink(fx.0.join("elsewhere"), fx.0.join("etc/sub")).unwrap();
         assert_eq!(diff_pending(&found[0]), Diff::Changed);
         // A fresh scan neither follows the link nor reports through it.
-        assert!(scan(&fx.0, Flavor::Xbps)
+        assert!(scan(&fx.0, Backend::Xbps)
             .iter()
             .all(|p| !p.new_path.starts_with(fx.0.join("etc/sub/"))));
         // A directory replaced by another real directory is a different one.
@@ -863,7 +872,7 @@ mod tests {
         let fx = Fixture::new();
         fx.write("etc/big", &vec![b'a'; MAX_DIFF_BYTES as usize + 1]);
         fx.write("etc/big.new-1_1", b"x\n");
-        let found = scan(&fx.0, Flavor::Xbps);
+        let found = scan(&fx.0, Backend::Xbps);
         assert_eq!(diff_pending(&found[0]), Diff::TooLarge);
     }
 
@@ -959,11 +968,11 @@ mod tests {
             base_state: BaseState::Missing,
             base_identity: None,
             new_identity: Identity {
-                dev: 1,
-                ino: 1,
+                device: 1,
+                inode: 1,
                 size: 0,
-                mtime_ns: 0,
-                ctime_ns: 0,
+                modified_ns: 0,
+                changed_ns: 0,
             },
             new_path: "/etc/hosts.new-1_1".into(),
             new_info: FileInfo {
@@ -974,6 +983,6 @@ mod tests {
             version: Some("1_1".into()),
         };
         // The suffix is XBPS-style, so only an XBPS build offers it to the helper.
-        assert_eq!(ok.helper_path().is_some(), FLAVOR == Flavor::Xbps);
+        assert_eq!(ok.helper_path().is_some(), BACKEND == Backend::Xbps);
     }
 }
