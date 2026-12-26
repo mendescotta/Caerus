@@ -3,6 +3,7 @@
 pub mod compact;
 #[cfg(feature = "xbps")]
 pub mod review;
+mod startup;
 
 use gtk::prelude::*;
 
