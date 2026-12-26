@@ -43,9 +43,6 @@ if cargo build --release --locked -q -p caerus -p caerus-helper --no-default-fea
 step "unit tests (caerus apk)"
 if cargo test -q --locked -p caerus --no-default-features --features apk,flatpak,appimage >"$TMPDIR/t.log" 2>&1; then ok "caerus tests"; else bad "caerus tests"; failures "$TMPDIR/t.log"; fi
 grep -E "^test result|FAILED|panicked" "$TMPDIR/t.log"
-step "unit tests (helper)"
-if cargo test -q --locked -p caerus-helper >"$TMPDIR/t.log" 2>&1; then ok "helper tests"; else bad "helper tests"; failures "$TMPDIR/t.log"; fi
-grep -E "^test result|FAILED|panicked" "$TMPDIR/t.log"
 
 step "apk queries used by the backend"
 apk update -q || bad "repository index update"

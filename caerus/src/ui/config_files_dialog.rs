@@ -3,7 +3,6 @@
 //! difference and lets the user take the new version or keep the current
 //! one. Listing and diffing are unprivileged (`backend::pending_configs`);
 //! both actions run through the helper (`CONFNEW_ACCEPT` / `CONFNEW_DISCARD`).
-use crate::backend::confnew::{accept_command, discard_command};
 use crate::backend::pending_configs::{
     classify_line, diff_pending, scan_system, BaseState, Diff, FileInfo, LineKind, PendingConfig,
 };
@@ -13,6 +12,7 @@ use crate::ui::dialog_util::{
     close_button, confirm, modal_window, present_focused, run_async, Confirm, Line,
 };
 use crate::ui::widgets::EmptyState;
+use caerus_core::pending::{Command, Decision};
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -308,11 +308,18 @@ fn run_action(inner: &Rc<Inner>, accept: bool) {
         return;
     };
     // The helper only acts on the very files that were listed and compared.
-    let command = if accept {
-        accept_command(&path, &item.new_identity, item.base_identity.as_ref())
-    } else {
-        discard_command(&path, &item.new_identity)
-    };
+    let command = Command {
+        path: &path,
+        pending: item.new_identity,
+        decision: if accept {
+            Decision::Accept {
+                base: item.base_identity,
+            }
+        } else {
+            Decision::Discard
+        },
+    }
+    .line();
     let base = item.base.display().to_string();
     let (title, message, label, destructive, progress) = if accept {
         (

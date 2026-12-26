@@ -9,8 +9,10 @@ image=${2:-alpine:3.24}
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 repo=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
-rustc --edition 2021 -C target-feature=+crt-static "$repo/caerus-helper/src/main.rs" -o "$scratch/helper"
-"$engine" run --rm --network="${CONTAINER_NETWORK:-none}" -i -v "$scratch/helper:/fixture/helper:ro" "$image" sh -eu <<'INNER'
+# Static, to run in any image.
+RUSTFLAGS='-C target-feature=+crt-static' cargo build --locked --manifest-path "$repo/Cargo.toml" \
+    -p caerus-helper --target-dir "$scratch/target"
+"$engine" run --rm --network="${CONTAINER_NETWORK:-none}" -i -v "$scratch/target/debug/caerus-helper:/fixture/helper:ro" "$image" sh -eu <<'INNER'
 : > /etc/apk/repositories
 # Build the same dependency graph on both distros using installed packages.
 apk add --no-network --interactive=no --virtual .caerus-held apk-tools

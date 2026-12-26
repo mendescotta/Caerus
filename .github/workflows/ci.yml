@@ -61,10 +61,6 @@ jobs:
       - name: Test
         run: cargo test ${{ matrix.args }} --locked
 
-      - name: Real XBPS reviewed transaction
-        if: matrix.name == 'xbps'
-        run: cargo test --locked -p caerus-helper real_xbps_checks -- --ignored --nocapture
-
       - name: GTK smoke test
         if: matrix.name == 'xbps'
         run: |

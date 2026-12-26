@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 /// The signing key picked for the repository being added (APK builds).
 #[cfg(feature = "apk")]
-type PickedKey = Rc<RefCell<Option<crate::backend::apk_key::ApkKey>>>;
+type PickedKeyCell = Rc<RefCell<Option<crate::backend::apk_key::PickedKey>>>;
 
 /// `(file name, fingerprint)` of a key to show in the confirmation.
 type KeyShown<'a> = Option<(&'a str, &'a str)>;
@@ -104,13 +104,13 @@ pub(crate) fn configured_repo_urls() -> std::collections::HashSet<String> {
     // origins use them), together with the Caerus-owned base URLs.
     #[cfg(feature = "apk")]
     if let Some(resolved) = resolved_apk_repositories() {
-        use crate::backend::apk_repo_line::parse_line;
+        use caerus_core::apk::repository::Repository;
         let mut urls: std::collections::HashSet<String> = resolved.into_iter().collect();
         urls.extend(
             apk_owned_repos()
                 .iter()
-                .filter_map(|l| parse_line(l))
-                .map(|(_, url)| url),
+                .filter_map(|l| Repository::parse(l))
+                .map(|repository| repository.url().to_string()),
         );
         return urls;
     }
@@ -182,17 +182,14 @@ fn merge_apk_repos(
     owned: &[String],
     system: &[String],
 ) -> Vec<(String, bool, bool)> {
-    use crate::backend::apk_repo_line::{line, parse_line, same_base};
-    let owned: Vec<_> = owned.iter().filter_map(|l| parse_line(l)).collect();
-    let system: Vec<_> = system.iter().filter_map(|l| parse_line(l)).collect();
+    use caerus_core::apk::repository::{is_same, Repository};
+    let owned: Vec<_> = owned.iter().filter_map(|l| Repository::parse(l)).collect();
+    let system: Vec<_> = system.iter().filter_map(|l| Repository::parse(l)).collect();
     let mut rows: Vec<(String, bool, bool)> = resolved
         .into_iter()
         .filter(|base| {
-            let ours = owned.iter().filter(|(_, url)| same_base(base, url)).count();
-            let others = system
-                .iter()
-                .filter(|(_, url)| same_base(base, url))
-                .count();
+            let ours = owned.iter().filter(|r| is_same(base, r.url())).count();
+            let others = system.iter().filter(|r| is_same(base, r.url())).count();
             !(ours == 1 && others == 0)
         })
         .map(|url| (url, false, true))
@@ -200,7 +197,7 @@ fn merge_apk_repos(
     rows.extend(
         owned
             .iter()
-            .map(|(format, url)| (line(*format, url), true, true)),
+            .map(|repository| (repository.line(), true, true)),
     );
     rows.sort();
     rows.dedup_by(|a, b| a.0 == b.0);
@@ -515,7 +512,7 @@ fn repo_row(row_box: gtk::Box) -> gtk::ListBoxRow {
 #[derive(Clone)]
 struct ApkAddForm {
     format: gtk::DropDown,
-    picked: PickedKey,
+    picked: PickedKeyCell,
     status: gtk::Label,
     clear: gtk::Button,
     row: gtk::Box,
@@ -530,12 +527,12 @@ struct ApkAddForm {
 #[cfg(feature = "apk")]
 impl ApkAddForm {
     fn new(dlg: &gtk::Window) -> Self {
-        use crate::backend::apk_key::{read_key, ApkKey};
+        use crate::backend::apk_key::read_key;
         let format = gtk::DropDown::from_strings(&["APKINDEX (v2, default)", "Packages.adb (v3)"]);
         format.set_tooltip_text(Some(
             "Which index the repository publishes: APKINDEX.tar.gz (v2) or Packages.adb (v3)",
         ));
-        let picked: Rc<RefCell<Option<ApkKey>>> = Rc::new(RefCell::new(None));
+        let picked: PickedKeyCell = Rc::new(RefCell::new(None));
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let title = gtk::Label::new(Some("Signing key (optional)"));
         let status = gtk::Label::new(Some("None"));
@@ -616,9 +613,9 @@ impl ApkAddForm {
         form
     }
 
-    fn show_key(&self, key: crate::backend::apk_key::ApkKey) {
+    fn show_key(&self, key: crate::backend::apk_key::PickedKey) {
         self.status
-            .set_text(&format!("{}\nSHA-256: {}", key.filename, key.fingerprint));
+            .set_text(&format!("{}\nSHA-256: {}", key.key.name(), key.fingerprint));
         self.status.remove_css_class("error");
         self.status.add_css_class("dim-label");
         *self.picked.borrow_mut() = Some(key);
@@ -644,12 +641,12 @@ impl ApkAddForm {
         self.clear.set_sensitive(false);
     }
 
-    fn selected_format(&self) -> crate::backend::apk_key::RepoFormat {
-        use crate::backend::apk_key::RepoFormat;
+    fn selected_format(&self) -> caerus_core::apk::repository::Format {
+        use caerus_core::apk::repository::Format;
         if self.format.selected() == 1 {
-            RepoFormat::V3
+            Format::V3
         } else {
-            RepoFormat::V2
+            Format::V2
         }
     }
 }
@@ -658,20 +655,22 @@ impl ApkAddForm {
 /// failed sync is reported separately: the repository and key stay.
 #[cfg(feature = "apk")]
 fn apk_add(inner: &Rc<Inner>, entry: &gtk::Entry, form: &ApkAddForm) {
-    use crate::backend::apk_key::add_repo_command;
-    use crate::backend::apk_repo_line::{check_url, line};
+    use caerus_core::apk::{self, repository::Repository};
     let url = entry.text().trim().to_string();
     if url.is_empty() {
         return;
     }
-    if let Err(reason) = check_url(&url) {
-        gtk::AlertDialog::builder()
-            .message("Invalid repository URL")
-            .detail(reason)
-            .build()
-            .show(Some(&inner.dlg));
-        return;
-    }
+    let repository = match Repository::new(form.selected_format(), &url) {
+        Ok(repository) => repository,
+        Err(reason) => {
+            gtk::AlertDialog::builder()
+                .message("Invalid repository URL")
+                .detail(reason.to_string())
+                .build()
+                .show(Some(&inner.dlg));
+            return;
+        }
+    };
     if form.reading.get() {
         gtk::AlertDialog::builder()
             .message("Signing key still loading")
@@ -680,21 +679,18 @@ fn apk_add(inner: &Rc<Inner>, entry: &gtk::Entry, form: &ApkAddForm) {
             .show(Some(&inner.dlg));
         return;
     }
-    let format = form.selected_format();
     let key = form.picked.borrow().clone();
-    let shown = line(format, &url);
-    let confirm_key = key
-        .as_ref()
-        .map(|k| (k.filename.as_str(), k.fingerprint.as_str()));
+    let shown = repository.line();
+    let command = apk::add_command(repository, key.as_ref().map(|picked| &picked.key));
+    let confirm_key = key.as_ref().map(|k| (k.key.name(), k.fingerprint.as_str()));
     let (inner, entry, form) = (inner.clone(), entry.clone(), form.clone());
     let parent = inner.dlg.clone();
     confirm_add_repo(Some(&parent), &shown, confirm_key, {
-        let key = key.clone();
         move |confirmed| {
             if !confirmed {
                 return;
             }
-            let commands = vec![add_repo_command(format, &url, key.as_ref())];
+            let commands = vec![command.clone()];
             let (inner, entry, form) = (inner.clone(), entry.clone(), form.clone());
             crate::ui::apply_dialog::run_recorded_until_closed(
                 Some(&inner.dlg.clone()),

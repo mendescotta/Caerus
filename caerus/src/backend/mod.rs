@@ -1,9 +1,5 @@
 #[cfg(feature = "apk")]
 pub mod apk_key;
-#[cfg(feature = "apk")]
-#[allow(dead_code)] // the helper-side writing helpers are not used here
-#[path = "../../../shared/apk_repo.rs"]
-pub mod apk_repo_line;
 #[cfg(any(feature = "flatpak", feature = "appimage"))]
 pub mod app_sections;
 pub mod custom_filters;
@@ -24,21 +20,12 @@ pub mod repo_names;
 pub mod table_columns;
 pub mod transaction;
 pub mod transaction_preview;
+pub mod user;
 pub mod user_dirs;
 /// The only module allowed `unsafe`: Caerus's libxbps FFI.
 #[cfg(feature = "xbps")]
 #[allow(unsafe_code)]
 mod xbps_ffi;
-
-#[path = "../../../shared/confnew.rs"]
-pub mod confnew;
-#[cfg(feature = "flatpak")]
-#[path = "../../../shared/flatpak_args.rs"]
-pub mod flatpak_args;
-#[path = "../../../shared/proc_ids.rs"]
-pub mod proc_ids;
-#[path = "../../../shared/progress.rs"]
-pub mod progress;
 
 pub mod session;
 

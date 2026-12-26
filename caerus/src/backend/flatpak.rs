@@ -80,7 +80,7 @@ fn parse_size(value: &str) -> u64 {
     }
 }
 
-use crate::backend::flatpak_session::{FlatpakScope, FlatpakScopeExt};
+use crate::backend::flatpak_session::FlatpakScope;
 use gio::prelude::*;
 use glib::subclass::prelude::*;
 use std::cell::{Cell, RefCell};

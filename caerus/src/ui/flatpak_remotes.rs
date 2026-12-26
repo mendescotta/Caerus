@@ -2,11 +2,11 @@
 //! shell, but with no fingerprint/key-trust step — Flatpak remotes use a
 //! different trust model (GPG signing baked into the repo itself), not the
 //! XBPS rpool fingerprint-confirmation flow.
-use crate::backend::flatpak_args::{valid_remote_name, valid_repo_url};
 use crate::backend::flatpak_session::FlatpakScope;
 use crate::backend::session::Session;
 use crate::ui::dialog_util::{close_button, confirm, modal_window, present_focused, Confirm, Line};
 use crate::ui::flatpak_page::{run_flatpak, scope_toggle_row, SystemActionGuard};
+use caerus_core::flatpak::{is_remote, is_repository_url};
 use gtk::glib;
 use gtk::prelude::*;
 use std::cell::Cell;
@@ -106,7 +106,7 @@ fn run_in_scope(
 /// Whether the add-remote form holds something the protocol will accept,
 /// so Add is only enabled when the command can actually be sent.
 fn valid_new_remote(name: &str, url: &str) -> bool {
-    valid_remote_name(name) && valid_repo_url(url)
+    is_remote(name) && is_repository_url(url)
 }
 
 /// Upgrades `inner.dlg`. `None` only if the dialog window itself has
@@ -372,7 +372,7 @@ pub fn show(
                 let name = name.trim();
                 add_btn.set_sensitive(valid_new_remote(name, url_entry.text().trim()));
                 if let Some(name_error) = name_error.upgrade() {
-                    name_error.set_visible(!name.is_empty() && !valid_remote_name(name));
+                    name_error.set_visible(!name.is_empty() && !is_remote(name));
                 }
             }
         };
