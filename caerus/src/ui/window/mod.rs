@@ -12,6 +12,7 @@ mod loading;
 mod maintenance;
 mod menu;
 mod packages;
+mod pages;
 mod removal;
 mod resources;
 mod review;
@@ -30,7 +31,6 @@ use crate::ui::dialog_util::Unfinished;
 use crate::ui::filter_sidebar::FilterSidebar;
 use crate::ui::package_list::PackageList;
 use crate::ui::theme::{self, BuiltinTheme, ColorScheme};
-use crate::ui::updates_page::UpgradeRequest;
 use busy::wire_flatpak_guard;
 use external_changes::start_db_watch;
 use geometry::WindowGeometry;
@@ -41,13 +41,13 @@ use loading::{trigger_update, wire_store};
 use maintenance::{wire_actions, wire_details};
 use menu::populate_menu_popover;
 use packages::{wire_filters, wire_package_requests, wire_search, wire_selection};
+use pages::{wire_page_actions, wire_pages};
 use resources::{ensure_icon_theme_fallback, install_css};
 use review::show_pending_changes;
 use shortcuts::wire_keyboard_shortcuts;
 use status::{show_toast, update_status_bar, wire_session};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use upgrade::{on_full_upgrade_clicked, on_upgrade_selected};
 
 struct WindowState {
     window: gtk::ApplicationWindow,
@@ -571,78 +571,4 @@ fn wire_workflows(state: &Rc<WindowState>) {
     wire_package_requests(state);
     wire_resize(state);
     name_controls(state);
-}
-
-fn wire_pages(state: &Rc<WindowState>) {
-    {
-        let weak = Rc::downgrade(state);
-        state
-            .workflows
-            .stack
-            .connect_visible_child_name_notify(move |_| {
-                if let Some(state) = weak.upgrade() {
-                    update_status_bar(&state);
-                }
-            });
-    }
-
-    {
-        let weak = Rc::downgrade(state);
-        state
-            .workflows
-            .discover_button
-            .connect_visible_notify(move |button| {
-                if let Some(state) = weak.upgrade() {
-                    if !button.get_visible()
-                        && state.workflows.stack.visible_child_name().as_deref() == Some("discover")
-                    {
-                        state.workflows.stack.set_visible_child_name("packages");
-                    }
-                }
-            });
-    }
-}
-
-fn wire_page_actions(state: &Rc<WindowState>) {
-    {
-        let weak = Rc::downgrade(state);
-        state.workflows.refresh.connect_clicked(move |_| {
-            if let Some(state) = weak.upgrade() {
-                trigger_update(&state, true, false);
-            }
-        });
-    }
-    {
-        let weak = Rc::downgrade(state);
-        state.workflows.connect_upgrade(move |request| {
-            let Some(state) = weak.upgrade() else {
-                return;
-            };
-            match request {
-                // Everything included: today's full system upgrade and review.
-                UpgradeRequest::All => on_full_upgrade_clicked(&state),
-                UpgradeRequest::Selected(names) => on_upgrade_selected(&state, &names),
-            }
-        });
-    }
-    {
-        let weak = Rc::downgrade(state);
-        state.workflows.history.connect_clicked(move |_| {
-            if let Some(state) = weak.upgrade() {
-                crate::ui::history_dialog::show(Some(state.window.upcast_ref()));
-            }
-        });
-    }
-    {
-        let weak = Rc::downgrade(state);
-        state
-            .workflows
-            .discovery
-            .connect_store(state.store.clone(), move || {
-                if let Some(state) = weak.upgrade() {
-                    state.detail_pane.refresh_actions();
-                    update_status_bar(&state);
-                }
-            });
-    }
 }
