@@ -243,7 +243,7 @@ impl<'a> Request<'a> {
             return Ok(run(name, arguments, failure));
         }
         match self.verb {
-            "UPGRADE" => Ok(Action::UpgradeXbps),
+            "UPGRADE" if self.arguments.is_empty() => Ok(Action::UpgradeXbps),
             "VKPURGE" => self.purge_kernels(),
             "ALTERNATIVE" => self.set_alternative(),
             "SYNC_TRUST" => fingerprint::parse(self.arguments)
