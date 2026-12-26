@@ -19,7 +19,7 @@ pub(crate) fn stage(root: &Root, key: &Key) -> Result<Option<Staged>, Error> {
     let target = root.join(FOLDER).join(key.name());
     let is_ours = trusted::regular_file(&target)?.is_some();
     let vendor = root.join(VENDOR_FOLDER).join(key.name());
-    let is_vendors = vendor.exists();
+    let is_vendors = is_vendor_key(&vendor)?;
     for (path, exists) in [(&vendor, is_vendors), (&target, is_ours)] {
         if exists && !has_content(path, key.file())? {
             return Err(Error::refused(path, OTHER_KEY));
@@ -58,6 +58,16 @@ pub(crate) fn take_back(key: &Path, source: Error) -> Error {
             published: vec![key],
             source,
         },
+    }
+}
+
+/// The vendor may link to its keys.
+fn is_vendor_key(path: &Path) -> Result<bool, Error> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(Error::refused(path, "is not a regular file")),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(Error::file(path)(error)),
     }
 }
 
