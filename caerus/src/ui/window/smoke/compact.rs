@@ -3,10 +3,11 @@
 use crate::backend::package::{Package, PkgMark, PkgState};
 use crate::backend::package_store::PackageStore;
 use crate::ui::dialog_util::Unfinished;
+use crate::ui::window::geometry::WindowGeometry;
 use crate::ui::window::smoke::{capture, drain_events, settle, settle_until};
 use crate::ui::window::{
     build_window_state, dispatch_action, escape, find, search_has_focus, set_action_busy,
-    update_status_bar, WindowGeometry, VERTICAL_PANEL_DETAIL_WIDTH,
+    update_status_bar, VERTICAL_PANEL_DETAIL_WIDTH,
 };
 use gtk::prelude::*;
 use std::rc::Rc;

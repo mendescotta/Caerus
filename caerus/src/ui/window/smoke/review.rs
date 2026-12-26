@@ -2,9 +2,10 @@
 
 use crate::backend::package::{Package, PkgMark, PkgState};
 use crate::backend::package_store::PackageStore;
+use crate::ui::window::geometry::WindowGeometry;
 use crate::ui::window::smoke::drain_events;
 use crate::ui::window::{
-    build_window_state, check_external_db_change, show_pending_changes, WindowGeometry, WindowState,
+    build_window_state, check_external_db_change, show_pending_changes, WindowState,
 };
 use gtk::prelude::*;
 use std::cell::Cell;
