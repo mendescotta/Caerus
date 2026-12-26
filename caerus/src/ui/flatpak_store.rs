@@ -940,6 +940,12 @@ mod tests {
             assert_eq!(page(&view), "explore");
             assert_eq!(entry.text(), "");
             assert!(!view.handle_escape(&entry));
+
+            entry.set_text("  ");
+            pump_past_search_delay();
+            assert!(view.handle_escape(&entry));
+            assert_eq!(entry.text(), "");
+            assert!(!view.handle_escape(&entry));
         });
     }
 
