@@ -6,6 +6,7 @@ mod apply_plan;
 mod busy;
 mod external_changes;
 mod geometry;
+mod header;
 mod layout;
 mod loading;
 mod maintenance;
@@ -20,7 +21,7 @@ mod upgrade;
 #[cfg(test)]
 pub mod smoke;
 
-use crate::backend::package::{Package, PkgMark, PkgState};
+use crate::backend::package::Package;
 use crate::backend::package_store::PackageStore;
 use crate::backend::transaction::Transaction;
 use crate::ui::detail_pane::DetailPane;
@@ -33,6 +34,7 @@ use busy::wire_flatpak_guard;
 use external_changes::start_db_watch;
 use geometry::WindowGeometry;
 use gtk::prelude::*;
+use header::{name_controls, wire_header_buttons};
 use layout::{set_right_paned_position, update_adaptive_layout, wire_panels, wire_resize};
 use loading::{trigger_update, wire_store};
 use maintenance::{wire_actions, wire_details};
@@ -587,65 +589,6 @@ fn wire_selection(state: &Rc<WindowState>) {
     }
 }
 
-fn wire_header_buttons(state: &Rc<WindowState>) {
-    {
-        let btn_update = state.btn_update.clone();
-        let weak = Rc::downgrade(state);
-        btn_update.connect_clicked(move |_| {
-            let Some(state) = weak.upgrade() else { return };
-            trigger_update(&state, true, false);
-        });
-    }
-    {
-        let btn_reload = state.btn_reload.clone();
-        let weak = Rc::downgrade(state);
-        btn_reload.connect_clicked(move |_| {
-            let Some(state) = weak.upgrade() else { return };
-            trigger_update(&state, false, false);
-        });
-    }
-    {
-        let btn_mark_upgrades = state.btn_mark_upgrades.clone();
-        let weak = Rc::downgrade(state);
-        btn_mark_upgrades.connect_clicked(move |_| {
-            let Some(state) = weak.upgrade() else { return };
-            if !state.store.allows_mark(PkgMark::Upgrade) {
-                return;
-            }
-            let mut names = std::collections::HashSet::new();
-            let list = state.store.list();
-            let n = list.n_items();
-            for i in 0..n {
-                if let Some(obj) = crate::backend::package_store::package_obj_at(&list, i) {
-                    let p = obj.pkg();
-                    if p.state == PkgState::Upgradable && p.mark == PkgMark::None {
-                        names.insert(p.name.clone());
-                    }
-                }
-            }
-            state.store.set_marks(&names, PkgMark::Upgrade);
-            update_status_bar(&state);
-        });
-    }
-    {
-        let btn_unmark_all = state.btn_unmark_all.clone();
-        let weak = Rc::downgrade(state);
-        btn_unmark_all.connect_clicked(move |_| {
-            let Some(state) = weak.upgrade() else { return };
-            state.store.clear_all_marks();
-            update_status_bar(&state);
-        });
-    }
-    {
-        let btn_apply = state.btn_apply.clone();
-        let weak = Rc::downgrade(state);
-        btn_apply.connect_clicked(move |_| {
-            let Some(state) = weak.upgrade() else { return };
-            show_pending_changes(&state);
-        });
-    }
-}
-
 fn wire_search(state: &Rc<WindowState>) {
     {
         let search_entry = state.search_entry.clone();
@@ -864,28 +807,4 @@ fn wire_package_requests(state: &Rc<WindowState>) {
             }
         });
     }
-}
-
-fn name_controls(state: &Rc<WindowState>) {
-    // Explicit names cover controls that become icon-only in narrow windows.
-    for (button, label) in [
-        (&state.btn_update, "Refresh repositories"),
-        (&state.btn_reload, "Reload cached package data"),
-        (&state.btn_mark_upgrades, "Mark all updates"),
-        (&state.btn_unmark_all, "Clear pending changes"),
-        (&state.btn_apply, "Review pending changes"),
-    ] {
-        button.update_property(&[gtk::accessible::Property::Label(label)]);
-    }
-    state
-        .btn_toggle_detail_pane
-        .update_property(&[gtk::accessible::Property::Label("Show package details")]);
-    state
-        .btn_search_name_only
-        .update_property(&[gtk::accessible::Property::Label(
-            "Search package names only",
-        )]);
-    state
-        .search_entry
-        .update_property(&[gtk::accessible::Property::Label("Search packages")]);
 }
