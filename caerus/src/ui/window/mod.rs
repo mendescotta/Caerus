@@ -1364,7 +1364,18 @@ fn wire_keyboard_shortcuts(state: &Rc<WindowState>) {
 }
 
 fn wire_up(state: &Rc<WindowState>) {
-    use crate::ui::filter_sidebar::Section;
+    wire_store(state);
+    wire_filters(state);
+    wire_selection(state);
+    wire_details(state);
+    wire_actions(state);
+    wire_session(state);
+    wire_header_buttons(state);
+    wire_search(state);
+    wire_quit(state);
+}
+
+fn wire_store(state: &Rc<WindowState>) {
     {
         let store = state.store.clone();
         let state = Rc::downgrade(state);
@@ -1442,7 +1453,9 @@ fn wire_up(state: &Rc<WindowState>) {
             show_toast(&state, &format!("Error loading packages: {msg}"));
         });
     }
+}
 
+fn wire_filters(state: &Rc<WindowState>) {
     {
         let sidebar = state.sidebar.clone();
         let weak = Rc::downgrade(state);
@@ -1472,6 +1485,9 @@ fn wire_up(state: &Rc<WindowState>) {
             update_status_bar(&state);
         });
     }
+}
+
+fn wire_selection(state: &Rc<WindowState>) {
     {
         let pkg_list = state.pkg_list.clone();
         let weak = Rc::downgrade(state);
@@ -1528,6 +1544,9 @@ fn wire_up(state: &Rc<WindowState>) {
             update_status_bar(&state);
         });
     }
+}
+
+fn wire_details(state: &Rc<WindowState>) {
     {
         let detail_pane = state.detail_pane.clone();
         let weak = Rc::downgrade(state);
@@ -1604,41 +1623,43 @@ fn wire_up(state: &Rc<WindowState>) {
             run_maintenance_command(&state, &cmd, title);
         });
     }
+}
 
-    {
-        let weak = Rc::downgrade(state);
-        state.sidebar.connect_action(move |action| {
-            let Some(state) = weak.upgrade() else { return };
-            dispatch_action(&state, action);
-        });
-    }
+fn wire_actions(state: &Rc<WindowState>) {
+    let weak = Rc::downgrade(state);
+    state.sidebar.connect_action(move |action| {
+        let Some(state) = weak.upgrade() else { return };
+        dispatch_action(&state, action);
+    });
+}
 
-    {
-        let session = state.session.clone();
-        let weak = Rc::downgrade(state);
-        session.connect_disconnected(move |reason| {
-            let Some(state) = weak.upgrade() else { return };
-            match reason {
-                crate::backend::transaction::DisconnectReason::Expected => {}
-                crate::backend::transaction::DisconnectReason::Unexpected => {
-                    show_toast(
-                        &state,
-                        "Privileged helper disconnected — the next action will re-authenticate.",
-                    );
-                }
-                crate::backend::transaction::DisconnectReason::AuthFailed => {
-                    show_toast(
-                        &state,
-                        "Could not authenticate as root — is a polkit authentication agent \
-                     running for this session? Most desktop environments start one \
-                     automatically; a bare window manager setup may need one added to \
-                     its startup (e.g. polkit-gnome, lxqt-policykit, polkit-mate).",
-                    );
-                }
+fn wire_session(state: &Rc<WindowState>) {
+    let session = state.session.clone();
+    let weak = Rc::downgrade(state);
+    session.connect_disconnected(move |reason| {
+        let Some(state) = weak.upgrade() else { return };
+        match reason {
+            crate::backend::transaction::DisconnectReason::Expected => {}
+            crate::backend::transaction::DisconnectReason::Unexpected => {
+                show_toast(
+                    &state,
+                    "Privileged helper disconnected — the next action will re-authenticate.",
+                );
             }
-        });
-    }
+            crate::backend::transaction::DisconnectReason::AuthFailed => {
+                show_toast(
+                    &state,
+                    "Could not authenticate as root — is a polkit authentication agent \
+                 running for this session? Most desktop environments start one \
+                 automatically; a bare window manager setup may need one added to \
+                 its startup (e.g. polkit-gnome, lxqt-policykit, polkit-mate).",
+                );
+            }
+        }
+    });
+}
 
+fn wire_header_buttons(state: &Rc<WindowState>) {
     {
         let btn_update = state.btn_update.clone();
         let weak = Rc::downgrade(state);
@@ -1695,6 +1716,9 @@ fn wire_up(state: &Rc<WindowState>) {
             show_pending_changes(&state);
         });
     }
+}
+
+fn wire_search(state: &Rc<WindowState>) {
     {
         let search_entry = state.search_entry.clone();
         let weak = Rc::downgrade(state);
@@ -1723,50 +1747,50 @@ fn wire_up(state: &Rc<WindowState>) {
             update_status_bar(&state);
         });
     }
+}
 
-    {
-        let window = state.window.clone();
-        let weak = Rc::downgrade(state);
-        let quit_anyway = Rc::new(Cell::new(false));
-        window.connect_close_request(move |win| {
-            let Some(state) = weak.upgrade() else {
-                return glib::Propagation::Proceed;
-            };
-            if state.action_busy.get() {
-                return glib::Propagation::Stop;
-            }
-            if state.workflows.firmware_page.is_installing() {
-                show_toast(&state, "Wait for the firmware update to finish.");
-                return glib::Propagation::Stop;
-            }
-            if Unfinished::any() && !quit_anyway.get() {
-                ask_to_quit(win, &quit_anyway);
-                return glib::Propagation::Stop;
-            }
-            WindowGeometry {
-                width: win.width(),
-                height: win.height(),
-                sync_at_launch: state.sync_at_launch.get(),
-                search_name_only_default: state.search_name_only_default.get(),
-                section_expanded: Section::ALL.map(|s| state.sidebar.is_expanded(s)),
-                section_visible: Section::ALL
-                    .map(|s| state.sidebar.section_widget(s).get_visible()),
-                detail_pane_visible: state.btn_toggle_detail_pane.is_active(),
-                status_bar_visible: state.status_bar.get_visible(),
-                stale_repos_visible: state.sidebar.show_stale_repositories(),
-                auto_close_on_success: state.auto_close_on_success.get(),
-                discovery_visible: state.workflows.discover_button.get_visible(),
-                color_scheme: state.color_scheme.get(),
-                theme: state.theme.get(),
-                desktop_accent: state.desktop_accent.get(),
-                flatpak_scope: state.flatpak_scope.get(),
-            }
-            .save();
-            state.pkg_list.flush_column_layout();
-            state.session.shutdown();
-            glib::Propagation::Proceed
-        });
-    }
+fn wire_quit(state: &Rc<WindowState>) {
+    use crate::ui::filter_sidebar::Section;
+    let window = state.window.clone();
+    let weak = Rc::downgrade(state);
+    let quit_anyway = Rc::new(Cell::new(false));
+    window.connect_close_request(move |win| {
+        let Some(state) = weak.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
+        if state.action_busy.get() {
+            return glib::Propagation::Stop;
+        }
+        if state.workflows.firmware_page.is_installing() {
+            show_toast(&state, "Wait for the firmware update to finish.");
+            return glib::Propagation::Stop;
+        }
+        if Unfinished::any() && !quit_anyway.get() {
+            ask_to_quit(win, &quit_anyway);
+            return glib::Propagation::Stop;
+        }
+        WindowGeometry {
+            width: win.width(),
+            height: win.height(),
+            sync_at_launch: state.sync_at_launch.get(),
+            search_name_only_default: state.search_name_only_default.get(),
+            section_expanded: Section::ALL.map(|s| state.sidebar.is_expanded(s)),
+            section_visible: Section::ALL.map(|s| state.sidebar.section_widget(s).get_visible()),
+            detail_pane_visible: state.btn_toggle_detail_pane.is_active(),
+            status_bar_visible: state.status_bar.get_visible(),
+            stale_repos_visible: state.sidebar.show_stale_repositories(),
+            auto_close_on_success: state.auto_close_on_success.get(),
+            discovery_visible: state.workflows.discover_button.get_visible(),
+            color_scheme: state.color_scheme.get(),
+            theme: state.theme.get(),
+            desktop_accent: state.desktop_accent.get(),
+            flatpak_scope: state.flatpak_scope.get(),
+        }
+        .save();
+        state.pkg_list.flush_column_layout();
+        state.session.shutdown();
+        glib::Propagation::Proceed
+    });
 }
 
 /// Asks before quitting cuts off AppImage work. Not a plain refusal: a
@@ -3003,6 +3027,15 @@ fn open_package(state: &Rc<WindowState>, name: &str) {
 }
 
 fn wire_workflows(state: &Rc<WindowState>) {
+    wire_pages(state);
+    wire_panels(state);
+    wire_page_actions(state);
+    wire_package_requests(state);
+    wire_resize(state);
+    name_controls(state);
+}
+
+fn wire_pages(state: &Rc<WindowState>) {
     {
         let weak = Rc::downgrade(state);
         state
@@ -3030,7 +3063,9 @@ fn wire_workflows(state: &Rc<WindowState>) {
                 }
             });
     }
+}
 
+fn wire_panels(state: &Rc<WindowState>) {
     {
         let weak = Rc::downgrade(state);
         state.btn_toggle_detail_pane.connect_toggled(move |button| {
@@ -3059,6 +3094,9 @@ fn wire_workflows(state: &Rc<WindowState>) {
             }
         });
     }
+}
+
+fn wire_page_actions(state: &Rc<WindowState>) {
     {
         let weak = Rc::downgrade(state);
         state.workflows.refresh.connect_clicked(move |_| {
@@ -3100,6 +3138,9 @@ fn wire_workflows(state: &Rc<WindowState>) {
                 }
             });
     }
+}
+
+fn wire_package_requests(state: &Rc<WindowState>) {
     {
         let weak = Rc::downgrade(state);
         state.pkg_list.connect_force_remove(move |names| {
@@ -3127,6 +3168,9 @@ fn wire_workflows(state: &Rc<WindowState>) {
             }
         });
     }
+}
+
+fn wire_resize(state: &Rc<WindowState>) {
     let weak = Rc::downgrade(state);
     state.window.connect_realize(move |window| {
         if let Some(surface) = window.surface() {
@@ -3135,6 +3179,9 @@ fn wire_workflows(state: &Rc<WindowState>) {
         }
         queue_adaptive_layout(weak.clone());
     });
+}
+
+fn name_controls(state: &Rc<WindowState>) {
     // Explicit names cover controls that become icon-only in narrow windows.
     for (button, label) in [
         (&state.btn_update, "Refresh repositories"),
