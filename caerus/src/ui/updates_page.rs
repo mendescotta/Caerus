@@ -7,7 +7,7 @@
 //! because Caerus has a single package source per system.
 //!
 //! The page never starts a transaction itself: it reports an
-//! `UpgradeRequest` and `window.rs` routes it through the existing flows
+//! `UpgradeRequest` and `window` routes it through the existing flows
 //! (the full system upgrade, or marks plus the pending-changes review).
 
 use crate::backend::package::{pkg_format_size, Package, PackageObject, PkgState};

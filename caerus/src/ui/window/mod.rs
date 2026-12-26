@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 use crate::backend::package::{Package, PkgMark, PkgState};
 use crate::backend::package_store::PackageStore;
 use crate::backend::transaction::Transaction;
@@ -682,7 +684,7 @@ fn build_window_state(
 
 fn install_css(window: &gtk::ApplicationWindow) {
     let css = gtk::CssProvider::new();
-    css.load_from_string(include_str!("style.css"));
+    css.load_from_string(include_str!("../style.css"));
     gtk::style_context_add_provider_for_display(
         &gtk::prelude::WidgetExt::display(window),
         &css,

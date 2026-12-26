@@ -1,5 +1,5 @@
 //! Stand-in for `appimage.rs` when the `appimage` feature is off. Exports
-//! the same names so `window.rs`/`workflows.rs` need no feature-gating of
+//! the same names so `window` and `workflows` need no feature-gating of
 //! their own, mirroring `flatpak_stub.rs`.
 
 pub fn appimage_available() -> bool {

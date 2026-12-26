@@ -1,5 +1,5 @@
 //! Stand-in for `backend::flatpak` when the `flatpak` feature is off, so
-//! callers (window.rs, workflows.rs) need no cfg of their own: the type
+//! callers (window, workflows) need no cfg of their own: the type
 //! exists and `flatpak_available()` always reports false, so `FlatpakStore`
 //! is referenced but never actually constructed at runtime.
 use crate::backend::flatpak_session::FlatpakScope;
