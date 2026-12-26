@@ -59,6 +59,12 @@ pub fn smoke_test_partial_inventory() {
     assert!(!state.status_label.text().contains("inventory incomplete"));
     assert!(state.header.btn_mark_upgrades.is_sensitive());
     assert_eq!(store.count_marked(), 1);
+    // The fixture has no third answer: a failed reload keeps the old list usable.
+    load();
+    assert!(!state.status_label.text().contains("Loading"));
+    assert!(state.header.btn_apply.is_sensitive());
+    assert!(state.header.btn_unmark_all.is_sensitive());
+    assert!(state.header.btn_mark_upgrades.is_sensitive());
     state.window.close();
 }
 
