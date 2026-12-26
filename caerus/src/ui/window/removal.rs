@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::busy::{actions_blocked, BLOCKED_MESSAGE};
+use super::maintenance::run_maintenance_command;
 use super::status::show_toast;
-use super::{run_maintenance_command, WindowState};
+use super::WindowState;
 use crate::backend::package::PkgState;
 use gtk::prelude::*;
 use std::rc::Rc;

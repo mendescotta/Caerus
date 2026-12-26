@@ -6,9 +6,10 @@ use crate::ui::dialog_util::Unfinished;
 use crate::ui::window::busy::set_action_busy;
 use crate::ui::window::geometry::WindowGeometry;
 use crate::ui::window::layout::VERTICAL_PANEL_DETAIL_WIDTH;
+use crate::ui::window::maintenance::dispatch_action;
 use crate::ui::window::smoke::{capture, drain_events, settle, settle_until};
 use crate::ui::window::status::update_status_bar;
-use crate::ui::window::{build_window_state, dispatch_action, escape, find, search_has_focus};
+use crate::ui::window::{build_window_state, escape, find, search_has_focus};
 use gtk::prelude::*;
 use std::rc::Rc;
 
