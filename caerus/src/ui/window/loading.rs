@@ -2,8 +2,9 @@
 
 use super::busy::{actions_blocked, set_loading};
 use super::external_changes::resume_db_check;
+use super::review::close_review_after_reload;
 use super::status::{show_toast, update_status_bar};
-use super::{close_review_after_reload, WindowState};
+use super::WindowState;
 use crate::ui::apply_dialog;
 use gtk::prelude::*;
 use std::rc::Rc;
