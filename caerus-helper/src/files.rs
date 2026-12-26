@@ -172,10 +172,10 @@ pub fn sync_folder(folder: &Path) -> Result<(), Error> {
     })
 }
 
-/// A hidden name beside `path` that nothing else has.
+/// A hidden name beside `path` that nothing else has. It leaves out the name of
+/// the file, which may be as long as names can be.
 pub fn private_name(path: &Path) -> PathBuf {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let now = now.unwrap_or_default().as_nanos();
-    path.with_file_name(format!(".{name}.caerus-{}-{now:x}.tmp", process::id()))
+    path.with_file_name(format!(".caerus-{}-{now:x}.tmp", process::id()))
 }
