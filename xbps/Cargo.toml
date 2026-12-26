@@ -1,0 +1,15 @@
+[package]
+name = "caerus-xbps"
+version.workspace = true
+edition = "2024"
+description = "Safe access to the parts of libxbps that Caerus uses"
+license.workspace = true
+repository.workspace = true
+links = "xbps"
+
+[lints]
+workspace = true
+
+[build-dependencies]
+bindgen = "0.73"
+pkg-config = "0.3"

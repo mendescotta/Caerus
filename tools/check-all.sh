@@ -31,7 +31,7 @@ done
 apk_features=caerus/apk,caerus/flatpak,caerus/appimage
 gtk_args='-p caerus'
 if [ -n "$apk" ]; then
-    # caerus-helper has no features; the APK sets leave out xbps-sys.
+    # caerus-helper has no features; the APK sets leave out caerus-xbps.
     set -- "-p caerus -p caerus-helper --no-default-features --features $apk_features"
     if [ -z "$quick" ] && pkg-config --exists libadwaita-1 2>/dev/null; then
         set -- "$@" "-p caerus --no-default-features --features $apk_features,caerus/adwaita"

@@ -73,6 +73,12 @@ pub struct PackageStore {
     inner: Rc<Inner>,
 }
 
+impl Default for PackageStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PackageStore {
     pub fn new() -> Self {
         let list = gio::ListStore::new::<PackageObject>();
