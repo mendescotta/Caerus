@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::apply_plan::{
-    apply_steps, reviewed_command, ApplyDecision, ApplyEvent, ApplyFlow, ApplyKind,
+    apply_steps, previewed_changes, reviewed_command, ApplyDecision, ApplyEvent, ApplyFlow,
+    ApplyKind,
 };
 use super::busy::{actions_blocked, set_action_busy};
 use super::status::{show_toast, update_status_bar};
@@ -44,10 +45,7 @@ fn run_next_apply_step(state: &Rc<WindowState>, flow: &Rc<RefCell<ApplyFlow>>) {
         let flow_for_confirm = flow_for_preview.clone();
         let command = reviewed_command(&step.command, preview.as_ref());
         let names_for_command = step.names.clone();
-        let changes = preview.as_ref().and_then(|p| p.as_ref().ok()).map_or_else(
-            String::new,
-            crate::backend::transaction_preview::TransactionPreview::changes,
-        );
+        let changes = previewed_changes(preview.as_ref());
         let (installs, upgrades, removes, purges): (&[String], &[String], &[String], &[String]) =
             match step.kind {
                 ApplyKind::Install => (
@@ -163,10 +161,7 @@ pub(super) fn on_reinstall_requested(state: &Rc<WindowState>, pkgname: &str) {
     state.store.clone().preview_transaction_async(
         vec![PreviewOp::Reinstall(name.clone())],
         move |preview| {
-            let changes = preview.as_ref().and_then(|p| p.as_ref().ok()).map_or_else(
-                String::new,
-                crate::backend::transaction_preview::TransactionPreview::changes,
-            );
+            let changes = previewed_changes(preview.as_ref());
             let state_for_confirm = state.clone();
             let command = reviewed_command(&format!("REINSTALL {name}"), preview.as_ref());
             apply_confirm::confirm(

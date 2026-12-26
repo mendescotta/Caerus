@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use crate::backend::transaction_preview::PreviewOp;
+use crate::backend::transaction_preview::{PreviewOp, TransactionError, TransactionPreview};
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,12 +133,7 @@ impl ApplyFlow {
 /// Carry every displayed action to the helper's transaction confirmation.
 pub(super) fn reviewed_command(
     command: &str,
-    preview: Option<
-        &Result<
-            crate::backend::transaction_preview::TransactionPreview,
-            crate::backend::transaction_preview::TransactionError,
-        >,
-    >,
+    preview: Option<&Result<TransactionPreview, TransactionError>>,
 ) -> String {
     use crate::backend::transaction_preview::TransAction;
     let entries = preview
@@ -172,6 +167,15 @@ pub(super) fn reviewed_command(
             &entries
         }
     )
+}
+
+/// The changes a preview lists, as text; empty without a usable preview.
+pub(super) fn previewed_changes(
+    preview: Option<&Result<TransactionPreview, TransactionError>>,
+) -> String {
+    preview
+        .and_then(|result| result.as_ref().ok())
+        .map_or_else(String::new, TransactionPreview::changes)
 }
 
 #[cfg(test)]

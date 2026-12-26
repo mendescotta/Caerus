@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use super::apply_plan::reviewed_command;
+use super::apply_plan::{previewed_changes, reviewed_command};
 use super::busy::{actions_blocked, set_action_busy};
 use super::review::show_pending_changes;
 use super::status::{show_toast, update_status_bar};
@@ -126,10 +126,7 @@ fn preview_full_upgrade(state: &Rc<WindowState>) {
         .store
         .preview_transaction_async(preview_ops, move |preview| {
             let state_for_confirm = state_for_preview.clone();
-            let changes = preview.as_ref().and_then(|p| p.as_ref().ok()).map_or_else(
-                String::new,
-                crate::backend::transaction_preview::TransactionPreview::changes,
-            );
+            let changes = previewed_changes(preview.as_ref());
             if matches!(&preview, Some(Ok(p)) if p.items.is_empty()) {
                 set_action_busy(&state_for_preview, false);
                 state_for_preview
