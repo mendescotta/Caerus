@@ -318,10 +318,7 @@ fn build_window_state(
             }
         });
     }
-    wire_workflows(&state);
-    wire_flatpak_guard(&state);
     wire_up(&state);
-    wire_keyboard_shortcuts(&state);
 
     for (i, section) in crate::ui::filter_sidebar::Section::ALL
         .into_iter()
@@ -388,6 +385,13 @@ fn build_window_state(
 }
 
 fn wire_up(state: &Rc<WindowState>) {
+    wire_pages(state);
+    wire_panels(state);
+    wire_page_actions(state);
+    wire_package_requests(state);
+    wire_resize(state);
+    name_controls(state);
+    wire_flatpak_guard(state);
     wire_store(state);
     wire_filters(state);
     wire_selection(state);
@@ -397,13 +401,5 @@ fn wire_up(state: &Rc<WindowState>) {
     wire_header_buttons(state);
     wire_search(state);
     wire_quit(state);
-}
-
-fn wire_workflows(state: &Rc<WindowState>) {
-    wire_pages(state);
-    wire_panels(state);
-    wire_page_actions(state);
-    wire_package_requests(state);
-    wire_resize(state);
-    name_controls(state);
+    wire_keyboard_shortcuts(state);
 }
