@@ -325,10 +325,6 @@ fn build_window_state(
         state
             .sidebar
             .set_expanded(section, geometry.section_expanded[i]);
-        state
-            .sidebar
-            .section_widget(section)
-            .set_visible(i < 2 || geometry.section_visible[i]);
     }
     state
         .detail_pane
@@ -351,9 +347,6 @@ fn build_window_state(
         .btn_search_name_only
         .set_active(geometry.search_name_only_default);
 
-    for section in crate::ui::filter_sidebar::Section::ALL {
-        state.sidebar.section_widget(section).set_visible(true);
-    }
     // Restore a saved narrow window in its narrow layout before measuring it.
     update_adaptive_layout(&state, geometry.width);
     crate::startup::trace("window widgets and callbacks constructed");

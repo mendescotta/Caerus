@@ -8,7 +8,6 @@ pub(super) struct WindowGeometry {
     pub(super) sync_at_launch: bool,
     pub(super) search_name_only_default: bool,
     pub(super) section_expanded: [bool; 4],
-    pub(super) section_visible: [bool; 4],
     pub(super) detail_pane_visible: bool,
     pub(super) status_bar_visible: bool,
     pub(super) stale_repos_visible: bool,
@@ -30,7 +29,6 @@ impl Default for WindowGeometry {
             sync_at_launch: false,
             search_name_only_default: false,
             section_expanded: [true; 4],
-            section_visible: [true; 4],
             detail_pane_visible: true,
             status_bar_visible: true,
             stale_repos_visible: true,
@@ -134,10 +132,6 @@ impl WindowGeometry {
                     }
                 }
                 if let Some(name) = key.strip_prefix("visible_") {
-                    if let Some(i) = SECTION_KEYS.iter().position(|k| *k == name) {
-                        geometry.section_visible[i] = b;
-                        continue;
-                    }
                     match name {
                         "detail_pane" => geometry.detail_pane_visible = b,
                         "status_bar" => geometry.status_bar_visible = b,
@@ -164,9 +158,8 @@ impl WindowGeometry {
         ));
         for (i, key) in SECTION_KEYS.iter().enumerate() {
             contents.push_str(&format!(
-                "expanded_{key}={}\nvisible_{key}={}\n",
-                i32::from(self.section_expanded[i]),
-                i32::from(self.section_visible[i])
+                "expanded_{key}={}\n",
+                i32::from(self.section_expanded[i])
             ));
         }
         contents.push_str(&format!(
