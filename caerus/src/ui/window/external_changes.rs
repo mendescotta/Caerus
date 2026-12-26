@@ -80,7 +80,7 @@ pub(super) fn resume_db_check(state: &Rc<WindowState>) {
 
 pub(super) fn check_external_db_change(state: &Rc<WindowState>) {
     use crate::backend::db_watch::{now_ms, txn_activity, Step};
-    let blocked = state.review_open.get() || actions_blocked(state);
+    let blocked = state.review_dialog.borrow().is_some() || actions_blocked(state);
     match state.db_changes.step(now_ms(), &txn_activity(), blocked) {
         Step::Wait(ms) => arm_db_timer(state, ms),
         Step::Reload => {

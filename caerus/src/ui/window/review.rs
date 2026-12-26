@@ -13,8 +13,7 @@ use std::rc::Rc;
 /// check runs from an idle callback because "Review transaction" destroys the
 /// dialog first and only then marks the window busy for its preview.
 fn review_closed(state: &Rc<WindowState>) {
-    if state.review_open.replace(false) {
-        *state.review_dialog.borrow_mut() = None;
+    if state.review_dialog.take().is_some() {
         resume_db_check(state);
     }
 }
@@ -44,10 +43,9 @@ pub(super) fn show_pending_changes(state: &Rc<WindowState>) {
         show_toast(state, BLOCKED_MESSAGE);
         return;
     }
-    if state.review_open.get() {
+    if state.review_dialog.borrow().is_some() {
         return;
     }
-    state.review_open.set(true);
     let (dialog, content) = modal_window(
         "Pending Changes",
         Some(state.window.upcast_ref()),
@@ -123,7 +121,7 @@ pub(super) fn show_pending_changes(state: &Rc<WindowState>) {
     content.append(&actions);
     {
         // Weak: the buttons are children of the dialog, so a strong
-        // reference would keep it (and `review_open`) alive forever.
+        // reference would keep it (and `review_dialog`) alive forever.
         let dialog = dialog.downgrade();
         cancel.connect_clicked(move |_| {
             if let Some(dialog) = dialog.upgrade() {

@@ -95,8 +95,7 @@ struct WindowState {
     syncing: Cell<bool>,
     /// Debounce state for package database changes made outside Caerus.
     db_changes: crate::backend::db_watch::ChangeTracker,
-    /// The Pending Changes review dialog is open; an external reload waits.
-    review_open: Cell<bool>,
+    /// The open Pending Changes dialog; an external reload waits for it.
     review_dialog: RefCell<Option<glib::WeakRef<gtk::Window>>>,
     db_watch: RefCell<Option<crate::backend::db_watch::DbWatch>>,
 }
@@ -295,7 +294,6 @@ fn build_window_state(
         action_busy: Cell::new(false),
         syncing: Cell::new(false),
         db_changes: crate::backend::db_watch::ChangeTracker::default(),
-        review_open: Cell::new(false),
         review_dialog: RefCell::new(None),
         db_watch: RefCell::new(None),
     });

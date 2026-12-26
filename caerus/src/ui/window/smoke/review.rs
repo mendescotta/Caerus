@@ -151,7 +151,10 @@ fn pending_review_lifecycle(state: &Rc<WindowState>, store: &PackageStore) {
         let before = loads.get();
         old_change();
         show_pending_changes(state);
-        assert!(state.review_open.get(), "{name}: dialog opens");
+        assert!(
+            state.review_dialog.borrow().is_some(),
+            "{name}: dialog opens"
+        );
         // The kept change must not reload under the open dialog.
         check_external_db_change(state);
         pump();
@@ -162,13 +165,16 @@ fn pending_review_lifecycle(state: &Rc<WindowState>, store: &PackageStore) {
             _ => by_button(name),
         }
         pump();
-        assert!(!state.review_open.get(), "{name}: deferral released");
+        assert!(
+            state.review_dialog.borrow().is_none(),
+            "{name}: deferral released"
+        );
         assert_eq!(loads.get(), before + 1, "{name}: deferred reload runs");
     }
     // No dialog over a reload in flight.
     store.load_async();
     assert!(store.is_loading());
     show_pending_changes(state);
-    assert!(!state.review_open.get());
+    assert!(state.review_dialog.borrow().is_none());
     pump();
 }
