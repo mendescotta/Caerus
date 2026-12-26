@@ -48,10 +48,11 @@ impl<R: Read> Output<R> {
     }
 }
 
-/// XBPS asks "[Y/n]", APK "[Y/n]?".
+/// XBPS asks "...? [Y/n]", APK "... [Y/n]?". Without its question mark, the
+/// rest is still to come.
 fn is_question(text: &[u8]) -> bool {
     let text = text.trim_ascii_end();
-    text.strip_suffix(b"?").unwrap_or(text).ends_with(b"[Y/n]")
+    text.ends_with(b"? [Y/n]") || text.ends_with(b" [Y/n]?")
 }
 
 fn to_string(text: &[u8]) -> String {
