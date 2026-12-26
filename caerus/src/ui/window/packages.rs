@@ -46,7 +46,10 @@ pub(super) fn wire_selection(state: &Rc<WindowState>) {
             let Some(state) = weak.upgrade() else { return };
             *state.selected_pkg.borrow_mut() = pkg.clone();
             state.detail_pane.show_package(pkg.as_ref());
-            if pkg.is_some() && state.narrow.get() && state.btn_toggle_detail_pane.is_active() {
+            if pkg.is_some()
+                && state.narrow.get()
+                && state.header.btn_toggle_detail_pane.is_active()
+            {
                 state.workflows.stack.set_visible_child_name("details");
             }
         });
@@ -59,7 +62,7 @@ pub(super) fn wire_selection(state: &Rc<WindowState>) {
             if state.pkg_list.select_package_by_name(&pkgname) {
                 return;
             }
-            state.search_entry.set_text("");
+            state.header.search_entry.set_text("");
             state.pkg_list.set_search("");
             state.sidebar.reset_to_all();
             state.pkg_list.select_package_by_name(&pkgname);
@@ -99,7 +102,7 @@ pub(super) fn wire_selection(state: &Rc<WindowState>) {
 
 pub(super) fn wire_search(state: &Rc<WindowState>) {
     {
-        let search_entry = state.search_entry.clone();
+        let search_entry = state.header.search_entry.clone();
         let weak = Rc::downgrade(state);
         search_entry.connect_search_changed(move |e| {
             let Some(state) = weak.upgrade() else { return };
@@ -109,10 +112,10 @@ pub(super) fn wire_search(state: &Rc<WindowState>) {
             state.pkg_list.set_search(&e.text());
             update_status_bar(&state);
         });
-        crate::ui::dialog_util::clear_on_escape(&state.search_entry, || {});
+        crate::ui::dialog_util::clear_on_escape(&state.header.search_entry, || {});
     }
     {
-        let btn_search_name_only = state.btn_search_name_only.clone();
+        let btn_search_name_only = state.header.btn_search_name_only.clone();
         let weak = Rc::downgrade(state);
         btn_search_name_only.connect_toggled(move |btn| {
             let Some(state) = weak.upgrade() else { return };
@@ -149,7 +152,7 @@ pub(super) fn wire_package_requests(state: &Rc<WindowState>) {
         let weak = Rc::downgrade(state);
         state.pkg_list.connect_reset_filters(move || {
             if let Some(state) = weak.upgrade() {
-                state.search_entry.set_text("");
+                state.header.search_entry.set_text("");
                 state.pkg_list.set_search("");
                 state.sidebar.reset_to_all();
                 update_status_bar(&state);
@@ -160,10 +163,10 @@ pub(super) fn wire_package_requests(state: &Rc<WindowState>) {
 
 fn open_package(state: &Rc<WindowState>, name: &str) {
     state.workflows.stack.set_visible_child_name("packages");
-    state.search_entry.set_text("");
+    state.header.search_entry.set_text("");
     state.pkg_list.set_search("");
     state.sidebar.reset_to_all();
-    state.btn_toggle_detail_pane.set_active(true);
+    state.header.btn_toggle_detail_pane.set_active(true);
     if state.pkg_list.select_package_by_name(name) && state.narrow.get() {
         state.workflows.stack.set_visible_child_name("details");
     }

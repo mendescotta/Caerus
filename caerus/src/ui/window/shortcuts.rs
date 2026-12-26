@@ -62,8 +62,9 @@ fn show_shortcuts_dialog(parent: &gtk::ApplicationWindow) {
 }
 
 pub(super) fn search_has_focus(state: &WindowState) -> bool {
-    gtk::prelude::GtkWindowExt::focus(&state.window)
-        .is_some_and(|focus| focus == state.search_entry || focus.is_ancestor(&state.search_entry))
+    gtk::prelude::GtkWindowExt::focus(&state.window).is_some_and(|focus| {
+        focus == state.header.search_entry || focus.is_ancestor(&state.header.search_entry)
+    })
 }
 
 /// Ctrl+F: the open store tab's search, else the package search.
@@ -72,8 +73,8 @@ pub(super) fn find(state: &WindowState) {
         return;
     }
     state.workflows.stack.set_visible_child_name("packages");
-    state.search_entry.grab_focus();
-    let entry = state.search_entry.clone();
+    state.header.search_entry.grab_focus();
+    let entry = state.header.search_entry.clone();
     glib::idle_add_local_once(move || {
         entry.grab_focus();
     });
@@ -87,8 +88,8 @@ pub(super) fn escape(state: &WindowState) -> bool {
     if state.workflows.store_escape() {
         return true;
     }
-    if !state.search_entry.text().is_empty() {
-        state.search_entry.set_text("");
+    if !state.header.search_entry.text().is_empty() {
+        state.header.search_entry.set_text("");
     } else if stack.visible_child_name().as_deref() == Some("details") {
         stack.set_visible_child_name("packages");
     } else {
@@ -101,8 +102,9 @@ fn toggle_package_filters(state: &Rc<WindowState>) {
     state.workflows.stack.set_visible_child_name("packages");
     if !state.narrow.get() {
         state
+            .header
             .btn_toggle_sidebar
-            .set_active(!state.btn_toggle_sidebar.is_active());
+            .set_active(!state.header.btn_toggle_sidebar.is_active());
     } else if let Some(popover) = state.filters_button.popover() {
         if popover.is_visible() {
             popover.popdown();
@@ -160,8 +162,8 @@ pub(super) fn wire_keyboard_shortcuts(state: &Rc<WindowState>) {
                 glib::Propagation::Stop
             }
             gtk::gdk::Key::comma if ctrl => {
-                state.menu_stack.set_visible_child_name("settings");
-                state.menu_button.popup();
+                state.header.menu_stack.set_visible_child_name("settings");
+                state.header.menu_button.popup();
                 glib::Propagation::Stop
             }
             gtk::gdk::Key::Delete

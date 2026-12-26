@@ -49,32 +49,32 @@ pub(super) fn set_loading(state: &Rc<WindowState>, loading: bool) {
     state.workflows.set_loading(loading);
     state.pkg_list.set_loading(loading);
     if loading {
-        state.spinner.start();
-        state.btn_update.set_sensitive(false);
-        state.btn_reload.set_sensitive(false);
-        state.menu_button.set_sensitive(false);
-        state.btn_apply.set_sensitive(false);
-        state.btn_unmark_all.set_sensitive(false);
-        state.btn_mark_upgrades.set_sensitive(false);
+        state.header.spinner.start();
+        state.header.btn_update.set_sensitive(false);
+        state.header.btn_reload.set_sensitive(false);
+        state.header.menu_button.set_sensitive(false);
+        state.header.btn_apply.set_sensitive(false);
+        state.header.btn_unmark_all.set_sensitive(false);
+        state.header.btn_mark_upgrades.set_sensitive(false);
     } else {
-        state.spinner.stop();
+        state.header.spinner.stop();
         let available = !actions_blocked(state);
-        state.btn_update.set_sensitive(available);
-        state.btn_reload.set_sensitive(available);
-        state.menu_button.set_sensitive(available);
+        state.header.btn_update.set_sensitive(available);
+        state.header.btn_reload.set_sensitive(available);
+        state.header.menu_button.set_sensitive(available);
     }
 }
 
 pub(super) fn set_action_busy(state: &Rc<WindowState>, busy: bool) {
     state.action_busy.set(busy);
     let available = !actions_blocked(state);
-    state.btn_update.set_sensitive(available);
-    state.btn_reload.set_sensitive(available);
-    state.menu_button.set_sensitive(available);
+    state.header.btn_update.set_sensitive(available);
+    state.header.btn_reload.set_sensitive(available);
+    state.header.menu_button.set_sensitive(available);
     let has_marks = available && state.store.count_marked() > 0;
-    state.btn_apply.set_sensitive(has_marks);
-    state.btn_unmark_all.set_sensitive(has_marks);
-    state.btn_mark_upgrades.set_sensitive(
+    state.header.btn_apply.set_sensitive(has_marks);
+    state.header.btn_unmark_all.set_sensitive(has_marks);
+    state.header.btn_mark_upgrades.set_sensitive(
         available
             && state.store.allows_mark(PkgMark::Upgrade)
             && !state.store.upgradable_names().is_empty(),

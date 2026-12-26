@@ -35,7 +35,7 @@ use busy::wire_flatpak_guard;
 use external_changes::start_db_watch;
 use geometry::WindowGeometry;
 use gtk::prelude::*;
-use header::{name_controls, wire_header_buttons};
+use header::{name_controls, wire_header_buttons, Header};
 use layout::{set_right_paned_position, update_adaptive_layout, wire_panels, wire_resize};
 use loading::{trigger_update, wire_store};
 use maintenance::{wire_actions, wire_details};
@@ -58,14 +58,12 @@ struct WindowState {
     sidebar: FilterSidebar,
     pkg_list: PackageList,
     detail_pane: DetailPane,
-    header: gtk::HeaderBar,
+    header: Header,
     root_box: gtk::Box,
     filters_button: gtk::MenuButton,
     repositories_button: gtk::MenuButton,
     filter_row: gtk::Box,
     right_paned: gtk::Paned,
-    desktop_tools: gtk::Box,
-    btn_toggle_sidebar: gtk::ToggleButton,
     detail_page: gtk::Box,
     workflows: crate::ui::workflows::Workflows,
     pending_bar: gtk::Box,
@@ -73,19 +71,7 @@ struct WindowState {
     narrow: std::cell::Cell<bool>,
     wide_header_min: std::cell::Cell<i32>,
 
-    spinner: gtk::Spinner,
-    btn_update: gtk::Button,
-    btn_reload: gtk::Button,
-    btn_mark_upgrades: gtk::Button,
-    btn_unmark_all: gtk::Button,
-    btn_apply: gtk::Button,
-    apply_count_pill: gtk::Label,
-    menu_button: gtk::MenuButton,
-    menu_stack: gtk::Stack,
-    btn_toggle_detail_pane: gtk::ToggleButton,
     status_bar: gtk::Box,
-    search_entry: gtk::SearchEntry,
-    btn_search_name_only: gtk::ToggleButton,
     status_label: gtk::Label,
 
     #[cfg(feature = "adwaita")]
@@ -154,82 +140,8 @@ fn build_window_state(
     theme::style_toplevel(&window);
     ensure_icon_theme_fallback(&window);
 
-    let header = gtk::HeaderBar::new();
-
-    let btn_toggle_sidebar = gtk::ToggleButton::new();
-    btn_toggle_sidebar.set_icon_name("sidebar-show-symbolic");
-    btn_toggle_sidebar.set_active(true);
-    btn_toggle_sidebar.set_tooltip_text(Some("Show package filters (F9)"));
-
-    let spinner = gtk::Spinner::new();
-    let btn_update = gtk::Button::from_icon_name("software-update-available-symbolic");
-    btn_update.set_tooltip_text(Some("Sync repositories and reload package list"));
-    let btn_reload = gtk::Button::from_icon_name("view-refresh-symbolic");
-    btn_reload.set_tooltip_text(Some("Reload local package list without syncing (F5)"));
-    let btn_mark_upgrades = gtk::Button::from_icon_name("software-update-urgent-symbolic");
-    btn_mark_upgrades.set_tooltip_text(Some("Mark All Updates"));
-    let btn_unmark_all = gtk::Button::from_icon_name("edit-clear-all-symbolic");
-    btn_unmark_all.set_sensitive(false);
-    btn_unmark_all.set_tooltip_text(Some("Unmark All"));
-    let mark_state_group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    mark_state_group.add_css_class("linked");
-    mark_state_group.append(&btn_mark_upgrades);
-    mark_state_group.append(&btn_unmark_all);
-
-    // The 0.7 header toolbar; narrow windows keep only the essentials.
-    let desktop_tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    desktop_tools.append(&btn_toggle_sidebar);
-    header.pack_start(&desktop_tools);
-    header.pack_start(&btn_update);
-    let desktop_marks = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    desktop_marks.append(&btn_reload);
-    desktop_marks.append(&mark_state_group);
-    desktop_tools
-        .bind_property("visible", &desktop_marks, "visible")
-        .sync_create()
-        .build();
-    header.pack_start(&desktop_marks);
-    header.pack_start(&spinner);
-
-    let btn_apply = gtk::Button::new();
-    btn_apply.set_sensitive(false);
-    btn_apply.add_css_class("suggested-action");
-    btn_apply.set_tooltip_text(Some("Review pending changes before applying (Ctrl+Enter)"));
-    let apply_btn_content = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    apply_btn_content.append(&gtk::Image::from_icon_name("object-select-symbolic"));
-    let apply_count_pill = crate::ui::dialog_util::count_pill();
-    apply_btn_content.append(&apply_count_pill);
-    btn_apply.set_child(Some(&apply_btn_content));
-
-    let btn_search_name_only = gtk::ToggleButton::new();
-    btn_search_name_only.set_icon_name("edit-find-symbolic");
-    btn_search_name_only
-        .set_tooltip_text(Some("Search by name only (default: name + description)"));
-
-    let search_entry = gtk::SearchEntry::new();
-    search_entry.set_width_request(180);
-    search_entry.set_placeholder_text(Some("Search packages\u{2026}"));
-
-    let btn_toggle_detail_pane = gtk::ToggleButton::new();
-    btn_toggle_detail_pane.set_icon_name("sidebar-show-right-symbolic");
-    btn_toggle_detail_pane.set_active(geometry.detail_pane_visible);
-    btn_toggle_detail_pane.set_tooltip_text(Some("Show/hide the detail panel"));
-    header.pack_end(&btn_toggle_detail_pane);
-
-    let menu_button = gtk::MenuButton::new();
-    menu_button.set_icon_name("open-menu-symbolic");
-    menu_button.set_tooltip_text(Some("Menu"));
-    let menu_stack = gtk::Stack::new();
-    header.pack_end(&menu_button);
-
-    let search_group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    search_group.add_css_class("linked");
-    search_group.append(&search_entry);
-    search_group.append(&btn_search_name_only);
-    header.pack_end(&search_group);
-    header.pack_end(&btn_apply);
-
-    window.set_titlebar(Some(&header));
+    let header = Header::new(geometry.detail_pane_visible);
+    window.set_titlebar(Some(&header.bar));
 
     let session = Transaction::new();
     let session_dyn: Rc<dyn crate::backend::session::Session> = Rc::new(session.clone());
@@ -328,8 +240,8 @@ fn build_window_state(
     pending_bar.append(&review);
     pending_bar.set_visible(false);
     let root_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    header.set_title_widget(Some(&workflows.navigation));
-    desktop_marks.append(&workflows.history);
+    header.bar.set_title_widget(Some(&workflows.navigation));
+    header.desktop_marks.append(&workflows.history);
     root_box.append(&workflows.stack);
     root_box.append(&pending_bar);
     root_box.append(&status_bar);
@@ -360,27 +272,13 @@ fn build_window_state(
         repositories_button,
         filter_row,
         right_paned,
-        desktop_tools,
-        btn_toggle_sidebar,
         detail_page,
         workflows,
         pending_bar,
         pending_label,
         narrow: std::cell::Cell::new(false),
         wide_header_min: std::cell::Cell::new(0),
-        spinner,
-        btn_update,
-        btn_reload,
-        btn_mark_upgrades,
-        btn_unmark_all,
-        btn_apply,
-        apply_count_pill,
-        menu_button,
-        menu_stack,
-        btn_toggle_detail_pane: btn_toggle_detail_pane.clone(),
         status_bar: status_bar.clone(),
-        search_entry,
-        btn_search_name_only,
         status_label,
         #[cfg(feature = "adwaita")]
         toast_overlay,
@@ -454,6 +352,7 @@ fn build_window_state(
     populate_menu_popover(&state);
 
     state
+        .header
         .btn_search_name_only
         .set_active(geometry.search_name_only_default);
 

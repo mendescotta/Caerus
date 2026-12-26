@@ -121,19 +121,21 @@ pub(super) fn update_status_bar(state: &Rc<WindowState>) {
 
 fn update_apply_button(state: &Rc<WindowState>, marked: u32) {
     crate::ui::dialog_util::set_count(
-        &state.apply_count_pill,
+        &state.header.apply_count_pill,
         (marked > 0).then_some(marked as usize),
     );
     state
+        .header
         .btn_apply
         .set_sensitive(marked > 0 && !actions_blocked(state));
     state
+        .header
         .btn_unmark_all
         .set_sensitive(marked > 0 && !actions_blocked(state));
 }
 
 fn update_mark_upgrades_button(state: &Rc<WindowState>, upgradable: u32) {
-    state.btn_mark_upgrades.set_sensitive(
+    state.header.btn_mark_upgrades.set_sensitive(
         upgradable > 0 && !actions_blocked(state) && state.store.allows_mark(PkgMark::Upgrade),
     );
 }

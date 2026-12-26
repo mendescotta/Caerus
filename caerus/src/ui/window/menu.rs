@@ -105,14 +105,14 @@ fn dropdown_row(label: &str, dropdown: &gtk::DropDown) -> gtk::Box {
 }
 
 pub(super) fn populate_menu_popover(state: &Rc<WindowState>) {
-    let stack = &state.menu_stack;
+    let stack = &state.header.menu_stack;
     stack.set_transition_type(gtk::StackTransitionType::SlideLeftRight);
     stack.set_hhomogeneous(false);
     stack.set_vhomogeneous(false);
 
     let popover = gtk::Popover::new();
     popover.set_child(Some(stack));
-    state.menu_button.set_popover(Some(&popover));
+    state.header.menu_button.set_popover(Some(&popover));
 
     {
         let stack = stack.clone();
@@ -198,6 +198,7 @@ pub(super) fn populate_menu_popover(state: &Rc<WindowState>) {
     view.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     let (detail_row, sw_detail) = switch_row("Detail Pane", None);
     state
+        .header
         .btn_toggle_detail_pane
         .bind_property("active", &sw_detail, "active")
         .bidirectional()

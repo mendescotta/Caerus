@@ -46,31 +46,37 @@ fn correct_right_paned_position(right_paned: &gtk::Paned) {
 pub(super) fn wire_panels(state: &Rc<WindowState>) {
     {
         let weak = Rc::downgrade(state);
-        state.btn_toggle_detail_pane.connect_toggled(move |button| {
-            if let Some(state) = weak.upgrade() {
-                state.detail_pane.widget().set_visible(button.is_active());
-                if state.narrow.get() {
-                    if button.is_active() && state.selected_pkg.borrow().is_some() {
-                        state.workflows.stack.set_visible_child_name("details");
-                    } else if state.workflows.stack.visible_child_name().as_deref()
-                        == Some("details")
-                    {
-                        state.workflows.stack.set_visible_child_name("packages");
+        state
+            .header
+            .btn_toggle_detail_pane
+            .connect_toggled(move |button| {
+                if let Some(state) = weak.upgrade() {
+                    state.detail_pane.widget().set_visible(button.is_active());
+                    if state.narrow.get() {
+                        if button.is_active() && state.selected_pkg.borrow().is_some() {
+                            state.workflows.stack.set_visible_child_name("details");
+                        } else if state.workflows.stack.visible_child_name().as_deref()
+                            == Some("details")
+                        {
+                            state.workflows.stack.set_visible_child_name("packages");
+                        }
                     }
                 }
-            }
-        });
+            });
     }
 
     {
         let weak = Rc::downgrade(state);
-        state.btn_toggle_sidebar.connect_toggled(move |button| {
-            if let Some(state) = weak.upgrade() {
-                if !state.narrow.get() {
-                    state.sidebar.widget().set_visible(button.is_active());
+        state
+            .header
+            .btn_toggle_sidebar
+            .connect_toggled(move |button| {
+                if let Some(state) = weak.upgrade() {
+                    if !state.narrow.get() {
+                        state.sidebar.widget().set_visible(button.is_active());
+                    }
                 }
-            }
-        });
+            });
     }
 }
 
@@ -106,7 +112,7 @@ pub(super) fn update_adaptive_layout(state: &Rc<WindowState>, width: i32) {
     if !state.narrow.get() {
         state
             .wide_header_min
-            .set(state.header.measure(gtk::Orientation::Horizontal, -1).0);
+            .set(state.header.bar.measure(gtk::Orientation::Horizontal, -1).0);
     }
     // `width` is the surface width, which includes client-side shadows.
     let shadow = state
@@ -120,11 +126,12 @@ pub(super) fn update_adaptive_layout(state: &Rc<WindowState>, width: i32) {
     state
         .sidebar
         .widget()
-        .set_visible(!narrow && state.btn_toggle_sidebar.is_active());
+        .set_visible(!narrow && state.header.btn_toggle_sidebar.is_active());
     state.filter_row.set_visible(narrow);
-    state.btn_toggle_sidebar.set_visible(!narrow);
-    state.desktop_tools.set_visible(!narrow);
+    state.header.btn_toggle_sidebar.set_visible(!narrow);
+    state.header.desktop_tools.set_visible(!narrow);
     state
+        .header
         .search_entry
         .set_width_request(if narrow { 140 } else { 180 });
     state.pkg_list.set_narrow(narrow);
@@ -137,12 +144,16 @@ pub(super) fn update_adaptive_layout(state: &Rc<WindowState>, width: i32) {
         let detail = state.detail_pane.widget();
         // The header holds navigation on desktop; narrow windows use a bottom bar.
         if narrow {
-            state.header.set_title_widget(Some(&gtk::Label::new(None)));
+            state
+                .header
+                .bar
+                .set_title_widget(Some(&gtk::Label::new(None)));
             state.root_box.append(&state.workflows.navigation);
         } else {
             state.root_box.remove(&state.workflows.navigation);
             state
                 .header
+                .bar
                 .set_title_widget(Some(&state.workflows.navigation));
         }
         if narrow {

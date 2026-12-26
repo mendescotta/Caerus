@@ -35,7 +35,7 @@ pub(super) fn wire_quit(state: &Rc<WindowState>) {
             search_name_only_default: state.search_name_only_default.get(),
             section_expanded: Section::ALL.map(|s| state.sidebar.is_expanded(s)),
             section_visible: Section::ALL.map(|s| state.sidebar.section_widget(s).get_visible()),
-            detail_pane_visible: state.btn_toggle_detail_pane.is_active(),
+            detail_pane_visible: state.header.btn_toggle_detail_pane.is_active(),
             status_bar_visible: state.status_bar.get_visible(),
             stale_repos_visible: state.sidebar.show_stale_repositories(),
             auto_close_on_success: state.auto_close_on_success.get(),

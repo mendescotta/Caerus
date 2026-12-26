@@ -33,7 +33,7 @@ pub fn smoke_test_partial_inventory() {
     app.register(gio::Cancellable::NONE).unwrap();
     let state = build_window_state(&app, WindowGeometry::default(), store.clone(), false);
     let load = || {
-        state.btn_reload.emit_clicked();
+        state.header.btn_reload.emit_clicked();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while store.is_loading() && std::time::Instant::now() < deadline {
             drain_events();
@@ -48,8 +48,8 @@ pub fn smoke_test_partial_inventory() {
     );
     assert!(state.status_label.text().contains("inventory incomplete"));
     assert!(store.package("candidate").unwrap().candidate_stale);
-    assert!(!state.btn_mark_upgrades.is_sensitive());
-    assert!(state.btn_reload.is_sensitive());
+    assert!(!state.header.btn_mark_upgrades.is_sensitive());
+    assert!(state.header.btn_reload.is_sensitive());
     store.set_mark("candidate", PkgMark::Upgrade);
     assert_eq!(store.count_marked(), 0);
     store.set_mark("candidate", PkgMark::Remove);
@@ -57,7 +57,7 @@ pub fn smoke_test_partial_inventory() {
     load();
     assert!(store.candidate_warning().is_none());
     assert!(!state.status_label.text().contains("inventory incomplete"));
-    assert!(state.btn_mark_upgrades.is_sensitive());
+    assert!(state.header.btn_mark_upgrades.is_sensitive());
     assert_eq!(store.count_marked(), 1);
     state.window.close();
 }

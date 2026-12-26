@@ -104,7 +104,7 @@ pub fn smoke_test_compact_layout() {
         vec!["https://repo-default.voidlinux.org/current".into()],
         &Default::default(),
     );
-    state.search_entry.set_text("firefox");
+    state.header.search_entry.set_text("firefox");
     state.pkg_list.set_search("firefox");
     store.set_mark("ripgrep", PkgMark::Install);
     store.set_mark("fd", PkgMark::Install);
@@ -139,13 +139,13 @@ pub fn smoke_test_compact_layout() {
         Some("firefox")
     );
     assert!(state.pending_bar.is_visible());
-    assert!(state.btn_apply.is_sensitive());
+    assert!(state.header.btn_apply.is_sensitive());
     assert_eq!(state.pkg_list.visible_counts().0, 7);
     assert_eq!(
         state.detail_pane.widget().parent(),
         Some(state.right_paned.clone().upcast())
     );
-    state.search_entry.grab_focus();
+    state.header.search_entry.grab_focus();
     assert!(
         search_has_focus(&state),
         "search delegates keyboard focus to its text child"
@@ -163,7 +163,7 @@ pub fn smoke_test_compact_layout() {
         assert_eq!(store_pages.visible_child_name().as_deref(), Some("app"));
         assert!(escape(&state));
         assert_eq!(store_pages.visible_child_name().as_deref(), Some("explore"));
-        assert_eq!(state.search_entry.text(), "firefox");
+        assert_eq!(state.header.search_entry.text(), "firefox");
         assert_eq!(tab().as_deref(), Some("appimage"));
 
         find(&state);
@@ -182,17 +182,23 @@ pub fn smoke_test_compact_layout() {
     settle();
     assert!(search_has_focus(&state));
     assert!(escape(&state));
-    assert_eq!(state.search_entry.text(), "");
+    assert_eq!(state.header.search_entry.text(), "");
     assert!(!escape(&state), "nothing is left to undo");
     // The focused entry keeps Esc from the window and clears itself.
-    state.search_entry.set_text("firefox");
+    state.header.search_entry.set_text("firefox");
     state.pkg_list.set_search("firefox");
-    state.search_entry.emit_by_name::<()>("stop-search", &[]);
-    assert_eq!(state.search_entry.text(), "");
+    state
+        .header
+        .search_entry
+        .emit_by_name::<()>("stop-search", &[]);
+    assert_eq!(state.header.search_entry.text(), "");
     assert_eq!(state.pkg_list.visible_counts().0, store.list().n_items());
-    state.search_entry.emit_by_name::<()>("stop-search", &[]);
+    state
+        .header
+        .search_entry
+        .emit_by_name::<()>("stop-search", &[]);
     assert_eq!(tab().as_deref(), Some("packages"));
-    state.search_entry.set_text("firefox");
+    state.header.search_entry.set_text("firefox");
     state.pkg_list.set_search("firefox");
 
     // Desktop filters live in the restored sidebar and remain live after resizing.
@@ -246,7 +252,7 @@ pub fn smoke_test_compact_layout() {
     assert!(
         state.window.measure(gtk::Orientation::Horizontal, -1).0 <= 640,
         "the narrow layout must permit a 640px window: header {}",
-        state.header.measure(gtk::Orientation::Horizontal, -1).0,
+        state.header.bar.measure(gtk::Orientation::Horizontal, -1).0,
     );
     state.window.set_default_size(640, 760);
     settle();
@@ -310,7 +316,7 @@ pub fn smoke_test_compact_layout() {
     assert!(
         state.window.width() <= 660,
         "content should fit narrow width: window {}, header {}, filters {}, navigation {}, table {}",
-        state.window.width(), state.header.width(), state.filter_row.width(),
+        state.window.width(), state.header.bar.width(), state.filter_row.width(),
         state.workflows.navigation.width(), state.right_paned.width(),
     );
     crate::ui::filter_sidebar::set_filter_button_label(
