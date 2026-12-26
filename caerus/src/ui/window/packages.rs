@@ -62,9 +62,7 @@ pub(super) fn wire_selection(state: &Rc<WindowState>) {
             if state.pkg_list.select_package_by_name(&pkgname) {
                 return;
             }
-            state.header.search_entry.set_text("");
-            state.pkg_list.set_search("");
-            state.sidebar.reset_to_all();
+            clear_filters(&state);
             state.pkg_list.select_package_by_name(&pkgname);
         });
     }
@@ -152,9 +150,7 @@ pub(super) fn wire_package_requests(state: &Rc<WindowState>) {
         let weak = Rc::downgrade(state);
         state.pkg_list.connect_reset_filters(move || {
             if let Some(state) = weak.upgrade() {
-                state.header.search_entry.set_text("");
-                state.pkg_list.set_search("");
-                state.sidebar.reset_to_all();
+                clear_filters(&state);
                 update_status_bar(&state);
             }
         });
@@ -163,11 +159,15 @@ pub(super) fn wire_package_requests(state: &Rc<WindowState>) {
 
 fn open_package(state: &Rc<WindowState>, name: &str) {
     state.workflows.stack.set_visible_child_name("packages");
-    state.header.search_entry.set_text("");
-    state.pkg_list.set_search("");
-    state.sidebar.reset_to_all();
+    clear_filters(state);
     state.header.btn_toggle_detail_pane.set_active(true);
     if state.pkg_list.select_package_by_name(name) && state.narrow.get() {
         state.workflows.stack.set_visible_child_name("details");
     }
+}
+
+fn clear_filters(state: &WindowState) {
+    state.header.search_entry.set_text("");
+    state.pkg_list.set_search("");
+    state.sidebar.reset_to_all();
 }
