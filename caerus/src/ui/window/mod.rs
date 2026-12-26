@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod about;
+mod busy;
 mod geometry;
 mod resources;
 mod status;
@@ -21,6 +22,7 @@ use crate::ui::package_list::PackageList;
 use crate::ui::theme::{self, BuiltinTheme, ColorScheme};
 use crate::ui::updates_page::UpgradeRequest;
 use about::show_about_dialog;
+use busy::{actions_blocked, set_action_busy, set_loading, wire_flatpak_guard, BLOCKED_MESSAGE};
 use geometry::WindowGeometry;
 use gtk::prelude::*;
 use resources::{ensure_icon_theme_fallback, install_css};
@@ -1460,91 +1462,6 @@ fn ask_to_quit(window: &gtk::ApplicationWindow, quit_anyway: &Rc<Cell<bool>>) {
             window.close();
         }
     });
-}
-
-const BLOCKED_MESSAGE: &str =
-    "Wait for the current sync, reload or transaction to finish, then try again.";
-
-/// Whether a transaction, reload or repository sync currently owns the
-/// package state, so no new action may start.
-fn actions_blocked(state: &WindowState) -> bool {
-    state.action_busy.get() || state.store.is_loading() || state.syncing.get()
-}
-
-/// System-scope Flatpak actions share the privileged session with the
-/// window's own actions, so they obey the same busy rules: refused while a
-/// sync, reload or transaction runs, and blocking those while they run.
-fn wire_flatpak_guard(state: &Rc<WindowState>) {
-    let Some(page) = &state.workflows.flatpak_page else {
-        return;
-    };
-    let for_begin = Rc::downgrade(state);
-    let for_end = Rc::downgrade(state);
-    page.guard_system_actions(
-        move || {
-            let Some(state) = for_begin.upgrade() else {
-                return false;
-            };
-            if actions_blocked(&state) {
-                show_toast(&state, BLOCKED_MESSAGE);
-                return false;
-            }
-            set_action_busy(&state, true);
-            true
-        },
-        move || {
-            if let Some(state) = for_end.upgrade() {
-                set_action_busy(&state, false);
-            }
-        },
-    );
-}
-
-fn set_loading(state: &Rc<WindowState>, loading: bool) {
-    state.workflows.set_loading(loading);
-    state.pkg_list.set_loading(loading);
-    if loading {
-        state.spinner.start();
-        state.btn_update.set_sensitive(false);
-        state.btn_reload.set_sensitive(false);
-        state.menu_button.set_sensitive(false);
-        state.btn_apply.set_sensitive(false);
-        state.btn_unmark_all.set_sensitive(false);
-        state.btn_mark_upgrades.set_sensitive(false);
-    } else {
-        state.spinner.stop();
-        let available = !actions_blocked(state);
-        state.btn_update.set_sensitive(available);
-        state.btn_reload.set_sensitive(available);
-        state.menu_button.set_sensitive(available);
-    }
-}
-
-fn set_action_busy(state: &Rc<WindowState>, busy: bool) {
-    state.action_busy.set(busy);
-    let available = !actions_blocked(state);
-    state.btn_update.set_sensitive(available);
-    state.btn_reload.set_sensitive(available);
-    state.menu_button.set_sensitive(available);
-    let has_marks = available && state.store.count_marked() > 0;
-    state.btn_apply.set_sensitive(has_marks);
-    state.btn_unmark_all.set_sensitive(has_marks);
-    state.btn_mark_upgrades.set_sensitive(
-        available
-            && state.store.allows_mark(PkgMark::Upgrade)
-            && !state.store.upgradable_names().is_empty(),
-    );
-    state.pkg_list.widget().set_sensitive(!busy);
-    state.detail_pane.widget().set_sensitive(!busy);
-    state.sidebar.widget().set_sensitive(!busy);
-    // Every page, the narrow actions menu and the review bar can start or
-    // change marks; keep them locked while a reviewed sequence is running.
-    state.workflows.stack.set_sensitive(!busy);
-    state.filter_row.set_sensitive(!busy);
-    state.pending_bar.set_sensitive(!busy);
-    if !busy {
-        resume_db_check(state);
-    }
 }
 
 /// A reload replaces every list item without a selection-changed signal, so
