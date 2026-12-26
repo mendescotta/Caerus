@@ -285,6 +285,8 @@ pub(super) fn run_store_escape(
     match action {
         StoreEscape::Back(target) => pages.set_visible_child_name(target),
         StoreEscape::ClearSearch => search.set_text(""),
+        // Spaces alone search for nothing, but are still there to clear.
+        StoreEscape::Nothing if !search.text().is_empty() => search.set_text(""),
         StoreEscape::Nothing => return false,
     }
     true
@@ -581,6 +583,10 @@ mod tests {
                 before_duplicate,
                 "delayed duplicate searches must preserve package jumps"
             );
+            // Gimp is up to date, so an upgrade confirmed late is dropped.
+            store.set_mark("gimp", PkgMark::Upgrade);
+            store.set_marks(&["gimp".to_string()].into(), PkgMark::Upgrade);
+            assert_eq!(store.count_marked(), 0);
             store.set_mark("firefox", PkgMark::Upgrade);
             assert_eq!(store.count_marked(), 1);
             list.set_search("definitely-no-matching-package");

@@ -155,28 +155,21 @@ struct SectionWidgets {
     container: gtk::Box,
     revealer: gtk::Revealer,
     triangle: gtk::Label,
-    header: gtk::Box,
-    rail_separator: gtk::Separator,
 }
 
 struct Inner {
     widget: gtk::Box,
     preset_lb: gtk::ListBox,
-    edit_filters_lb: gtk::ListBox,
     custom_filters: Rc<RefCell<CustomFilters>>,
     repo_lb: gtk::ListBox,
     repo_names: RefCell<Vec<String>>,
     all_repos: RefCell<Vec<(String, bool)>>,
     show_stale: std::cell::Cell<bool>,
     display_names: RefCell<RepoNames>,
-    maint_lb: gtk::ListBox,
-    tools_lb: gtk::ListBox,
     on_filter_changed: FilterChangedCbs,
     on_repository_changed: RepositoryChangedCbs,
     on_action: ActionCbs,
     sections: [SectionWidgets; 4],
-    expanded_snapshot: RefCell<[bool; 4]>,
-    minimal: std::cell::Cell<bool>,
 }
 
 /// Keep long custom filter names and repository URLs from widening the window.
@@ -262,21 +255,13 @@ fn build_section(title: &str, content: &impl IsA<gtk::Widget>) -> SectionWidgets
         header.add_controller(gesture);
     }
 
-    let rail_separator = gtk::Separator::new(gtk::Orientation::Horizontal);
-    rail_separator.set_visible(false);
-    rail_separator.set_margin_top(4);
-    rail_separator.set_margin_bottom(4);
-
     container.append(&header);
-    container.append(&rail_separator);
     container.append(&revealer);
 
     SectionWidgets {
         container,
         revealer,
         triangle,
-        header,
-        rail_separator,
     }
 }
 
@@ -499,11 +484,8 @@ fn refresh_custom_rows(inner: &Rc<Inner>) {
     if let Some(row) = inner.preset_lb.row_at_index(restore_index) {
         inner.preset_lb.select_row(Some(&row));
     }
-
-    set_rows_minimal(&inner.preset_lb, inner.minimal.get());
 }
 
-pub(crate) const RAIL_WIDTH: i32 = 56;
 pub(crate) const FULL_WIDTH: i32 = 240;
 
 impl FilterSidebar {
@@ -616,21 +598,16 @@ impl FilterSidebar {
         let inner = Rc::new(Inner {
             widget,
             preset_lb: preset_lb.clone(),
-            edit_filters_lb: edit_filters_lb.clone(),
             custom_filters,
             repo_lb: repo_lb.clone(),
             repo_names: RefCell::new(Vec::new()),
             all_repos: RefCell::new(Vec::new()),
             show_stale: std::cell::Cell::new(true),
             display_names: RefCell::new(RepoNames::load()),
-            maint_lb: maint_lb.clone(),
-            tools_lb: tools_lb.clone(),
             on_filter_changed: RefCell::new(Vec::new()),
             on_repository_changed: RefCell::new(Vec::new()),
             on_action: RefCell::new(Vec::new()),
             sections: [filters_section, repos_section, maint_section, tools_section],
-            expanded_snapshot: RefCell::new([true; 4]),
-            minimal: std::cell::Cell::new(false),
         });
 
         {
@@ -818,7 +795,6 @@ impl FilterSidebar {
 
     /// Reuse the full filter models and custom editor in a bounded dropdown.
     pub fn filter_button(&self, section: Section, label: &str) -> gtk::MenuButton {
-        self.set_minimal(false);
         let content = self.section_widget(section);
         if let Some(parent) = content.parent().and_downcast::<gtk::Box>() {
             parent.remove(content);
@@ -871,13 +847,9 @@ impl FilterSidebar {
     }
 
     pub fn is_expanded(&self, section: Section) -> bool {
-        if self.inner.minimal.get() {
-            self.inner.expanded_snapshot.borrow()[section.index()]
-        } else {
-            self.inner.sections[section.index()]
-                .revealer
-                .reveals_child()
-        }
+        self.inner.sections[section.index()]
+            .revealer
+            .reveals_child()
     }
 
     pub fn set_expanded(&self, section: Section, expanded: bool) {
@@ -886,43 +858,6 @@ impl FilterSidebar {
         widgets
             .triangle
             .set_text(if expanded { "\u{25be}" } else { "\u{25b8}" });
-    }
-
-    pub fn set_minimal(&self, minimal: bool) {
-        if self.inner.minimal.get() == minimal {
-            return;
-        }
-        self.inner.minimal.set(minimal);
-
-        self.inner
-            .widget
-            .set_width_request(if minimal { RAIL_WIDTH } else { FULL_WIDTH });
-
-        if minimal {
-            *self.inner.expanded_snapshot.borrow_mut() =
-                std::array::from_fn(|i| self.inner.sections[i].revealer.reveals_child());
-        }
-
-        for section in &self.inner.sections {
-            section.header.set_visible(!minimal);
-            section.rail_separator.set_visible(minimal);
-            if minimal {
-                section.revealer.set_reveal_child(true);
-            }
-        }
-
-        if !minimal {
-            let snapshot = *self.inner.expanded_snapshot.borrow();
-            for (i, expanded) in snapshot.into_iter().enumerate() {
-                self.set_expanded(Section::ALL[i], expanded);
-            }
-        }
-
-        set_rows_minimal(&self.inner.preset_lb, minimal);
-        set_rows_minimal(&self.inner.edit_filters_lb, minimal);
-        set_rows_minimal(&self.inner.repo_lb, minimal);
-        set_rows_minimal(&self.inner.maint_lb, minimal);
-        set_rows_minimal(&self.inner.tools_lb, minimal);
     }
 
     pub fn set_available_repositories(
@@ -950,25 +885,6 @@ impl FilterSidebar {
         if self.inner.show_stale.replace(show) != show {
             rebuild_repo_rows(&self.inner);
         }
-    }
-}
-
-fn set_rows_minimal(listbox: &gtk::ListBox, minimal: bool) {
-    let mut child = listbox.first_child();
-    while let Some(widget) = child {
-        child = widget.next_sibling();
-        let Some(row) = widget.downcast_ref::<gtk::ListBoxRow>() else {
-            continue;
-        };
-        let Some(row_box) = row.child() else { continue };
-        if let Some(label) = row_box.last_child() {
-            label.set_visible(!minimal);
-        }
-        row_box.set_halign(if minimal {
-            gtk::Align::Center
-        } else {
-            gtk::Align::Fill
-        });
     }
 }
 
@@ -1008,6 +924,4 @@ fn rebuild_repo_rows(inner: &Rc<Inner>) {
     if let Some(row) = inner.repo_lb.row_at_index(restore_index) {
         inner.repo_lb.select_row(Some(&row));
     }
-
-    set_rows_minimal(&inner.repo_lb, inner.minimal.get());
 }

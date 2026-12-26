@@ -430,6 +430,10 @@ impl PackageStore {
             if let Some(obj_ref) = package_obj_at(&self.inner.list, i) {
                 if obj_ref.name() == pkgname {
                     let mut pkg = obj_ref.pkg().clone();
+                    // The package may have changed while a dialog was open.
+                    if !mark_is_valid_for_state(mark, pkg.state) {
+                        return;
+                    }
                     pkg.mark = mark;
                     self.inner.list.splice(i, 1, &[PackageObject::new(pkg)]);
                     return;
@@ -451,6 +455,9 @@ impl PackageStore {
             if let Some(obj_ref) = package_obj_at(&self.inner.list, i) {
                 if pkgnames.contains(&obj_ref.name()) {
                     let mut pkg = obj_ref.pkg().clone();
+                    if !mark_is_valid_for_state(mark, pkg.state) {
+                        continue;
+                    }
                     pkg.mark = mark;
                     self.inner.list.splice(i, 1, &[PackageObject::new(pkg)]);
                 }
