@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-pub(super) enum LoadResult {
+pub enum LoadResult {
     Ok(Vec<Package>),
     /// Installed packages are current, but repository candidate data is incomplete.
     #[cfg(feature = "xbps")]
@@ -85,9 +85,15 @@ pub struct PackageStore {
     inner: Rc<Inner>,
 }
 
+impl Default for PackageStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PackageStore {
     pub fn new() -> Self {
-        Self::with_worker(crate::backend::xbps_ffi::worker_main)
+        Self::with_worker(crate::backend::xbps::run_worker)
     }
 
     fn with_worker(
@@ -581,4 +587,4 @@ impl PackageStore {
     }
 }
 
-pub use crate::backend::xbps_ffi::compare_versions;
+pub use crate::backend::xbps::compare_versions;

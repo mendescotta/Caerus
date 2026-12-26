@@ -75,6 +75,12 @@ fn batch_touches_package_database(commands: &[String]) -> bool {
     })
 }
 
+impl Default for Transaction {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Transaction {
     pub fn new() -> Self {
         let txn = Self::without_poll();

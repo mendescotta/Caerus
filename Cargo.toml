@@ -2,7 +2,7 @@
 resolver = "3"
 members = [
     "core",
-    "xbps-sys",
+    "xbps",
     "caerus",
     "caerus-helper",
 ]

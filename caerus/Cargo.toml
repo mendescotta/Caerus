@@ -36,7 +36,7 @@ gio = "0.20"
 glib = "0.20"
 gdk = { package = "gdk4", version = "0.9", features = ["v4_12"] }
 adw = { package = "libadwaita", version = "0.7", features = ["v1_4"], optional = true }
-xbps-sys = { path = "../xbps-sys", optional = true }
+caerus-xbps = { path = "../xbps", optional = true }
 serde_json = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 sha2 = { version = "0.11", optional = true }
@@ -65,10 +65,6 @@ appimage = ["dep:serde_json", "dep:sha2"]
 # decided by a runtime probe. Updates and metadata refreshes run `fwupdmgr`
 # as the user; no extra crates and no privileged helper involved.
 firmware = []
-xbps = ["dep:xbps-sys"]
+xbps = ["dep:caerus-xbps"]
 apk = ["dep:serde_json", "dep:serde", "dep:sha2"]
 adwaita = ["dep:adw"]
-
-[[bin]]
-name = "caerus"
-path = "src/main.rs"
