@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use super::external_changes::resume_db_check;
 use super::status::show_toast;
-use super::{resume_db_check, WindowState};
+use super::WindowState;
 use crate::backend::package::PkgMark;
 use gtk::prelude::*;
 use std::rc::Rc;
