@@ -61,14 +61,16 @@ pub(crate) fn take_back(key: &Path, source: Error) -> Error {
     }
 }
 
-/// The vendor may link to its keys.
+/// The vendor may link to its keys. A link to nothing still takes the name.
 fn is_vendor_key(path: &Path) -> Result<bool, Error> {
-    match fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => Ok(true),
-        Ok(_) => Err(Error::refused(path, "is not a regular file")),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(Error::file(path)(error)),
-    }
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        found => found.map_err(Error::file(path))?,
+    };
+    let is_file = fs::metadata(path).map_err(Error::file(path))?.is_file();
+    is_file
+        .then_some(true)
+        .ok_or_else(|| Error::refused(path, "is not a regular file"))
 }
 
 fn has_content(path: &Path, content: &[u8]) -> Result<bool, Error> {
