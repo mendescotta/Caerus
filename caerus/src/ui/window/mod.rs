@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+mod about;
+mod apply;
+mod apply_plan;
+mod busy;
+mod external_changes;
+mod geometry;
+mod header;
+mod layout;
+mod loading;
+mod maintenance;
+mod menu;
+mod packages;
+mod pages;
+mod quit;
+mod removal;
+mod resources;
+mod review;
+mod shortcuts;
+mod status;
+mod upgrade;
+
+#[cfg(test)]
+pub mod smoke;
+
+use crate::backend::package::Package;
+use crate::backend::package_store::PackageStore;
+use crate::backend::transaction::Transaction;
+use crate::ui::detail_pane::DetailPane;
+use crate::ui::filter_sidebar::FilterSidebar;
+use crate::ui::package_list::PackageList;
+use crate::ui::theme::{self, BuiltinTheme, ColorScheme};
+use busy::wire_flatpak_guard;
+use external_changes::start_db_watch;
+use geometry::WindowGeometry;
+use gtk::prelude::*;
+use header::{name_controls, wire_header_buttons, Header};
+use layout::{set_right_paned_position, update_adaptive_layout, wire_panels, wire_resize};
+use loading::{trigger_update, wire_store};
+use maintenance::{wire_actions, wire_details};
+use menu::populate_menu_popover;
+use packages::{wire_filters, wire_package_requests, wire_search, wire_selection};
+use pages::{wire_page_actions, wire_pages};
+use quit::wire_quit;
+use resources::{ensure_icon_theme_fallback, install_css};
+use review::show_pending_changes;
+use shortcuts::wire_keyboard_shortcuts;
+use status::{update_status_bar, wire_session};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+struct WindowState {
+    window: gtk::ApplicationWindow,
+    store: PackageStore,
+    session: Transaction,
+    session_dyn: Rc<dyn crate::backend::session::Session>,
+    sidebar: FilterSidebar,
+    pkg_list: PackageList,
+    detail_pane: DetailPane,
+    header: Header,
+    root_box: gtk::Box,
+    filters_button: gtk::MenuButton,
+    repositories_button: gtk::MenuButton,
+    filter_row: gtk::Box,
+    right_paned: gtk::Paned,
+    detail_page: gtk::Box,
+    workflows: crate::ui::workflows::Workflows,
+    pending_bar: gtk::Box,
+    pending_label: gtk::Label,
+    narrow: std::cell::Cell<bool>,
+    wide_header_min: std::cell::Cell<i32>,
+
+    status_bar: gtk::Box,
+    status_label: gtk::Label,
+
+    #[cfg(feature = "adwaita")]
+    toast_overlay: adw::ToastOverlay,
+    #[cfg(not(feature = "adwaita"))]
+    toasts: crate::ui::toast::ToastHost,
+
+    selected_pkg: RefCell<Option<Package>>,
+
+    sync_at_launch: std::cell::Cell<bool>,
+
+    search_name_only_default: std::cell::Cell<bool>,
+    auto_close_on_success: std::cell::Cell<bool>,
+    color_scheme: Cell<ColorScheme>,
+    theme: Cell<BuiltinTheme>,
+    desktop_accent: Cell<bool>,
+    flatpak_scope: Rc<Cell<crate::backend::flatpak_session::FlatpakScope>>,
+    action_busy: Cell<bool>,
+    /// A repository SYNC is in flight. Marks stay editable, but nothing may
+    /// preview or run a transaction against the index it is about to replace.
+    syncing: Cell<bool>,
+    /// Debounce state for package database changes made outside Caerus.
+    db_changes: crate::backend::db_watch::ChangeTracker,
+    /// The open Pending Changes dialog; an external reload waits for it.
+    review_dialog: RefCell<Option<glib::WeakRef<gtk::Window>>>,
+    db_watch: RefCell<Option<crate::backend::db_watch::DbWatch>>,
+}
+
+pub fn build_window(app: &gtk::Application) -> gtk::ApplicationWindow {
+    // Taken before the initial package load starts, so a database write
+    // after that snapshot is recognised once the monitor is attached.
+    let snapshot_started = std::time::SystemTime::now();
+    let state = build_window_state(app, WindowGeometry::load(), PackageStore::new(), true);
+    start_db_watch(&state, snapshot_started);
+    let window = state.window.clone();
+    let handler = Rc::new(Cell::new(None));
+    let connection = handler.clone();
+    let id = app.connect_window_removed(move |app, removed| {
+        if removed == state.window.upcast_ref::<gtk::Window>() {
+            if let Some(id) = connection.take() {
+                app.disconnect(id);
+            }
+        }
+    });
+    handler.set(Some(id));
+    window
+}
+
+fn build_window_state(
+    app: &gtk::Application,
+    geometry: WindowGeometry,
+    store: PackageStore,
+    load_packages: bool,
+) -> Rc<WindowState> {
+    let window = gtk::ApplicationWindow::new(app);
+    window.set_title(Some("Caerus"));
+    window.set_default_size(geometry.width, geometry.height);
+
+    install_css(&window);
+    theme::apply(
+        geometry.color_scheme,
+        geometry.theme,
+        geometry.desktop_accent,
+    );
+    theme::style_toplevel(&window);
+    ensure_icon_theme_fallback(&window);
+
+    let header = Header::new(geometry.detail_pane_visible);
+    window.set_titlebar(Some(&header.bar));
+
+    let session = Transaction::new();
+    let session_dyn: Rc<dyn crate::backend::session::Session> = Rc::new(session.clone());
+
+    let sidebar = FilterSidebar::new();
+    let pkg_list = PackageList::new(store.clone());
+    let detail_pane = DetailPane::new(store.clone());
+    let right_paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+    right_paned.set_resize_start_child(true);
+    right_paned.set_shrink_start_child(false);
+    right_paned.set_resize_end_child(false);
+    right_paned.set_shrink_end_child(false);
+    right_paned.set_start_child(Some(pkg_list.widget()));
+    right_paned.set_end_child(Some(detail_pane.widget()));
+    set_right_paned_position(
+        &right_paned,
+        geometry.width - crate::ui::filter_sidebar::FULL_WIDTH,
+    );
+
+    let filters_button =
+        sidebar.filter_button(crate::ui::filter_sidebar::Section::Filters, "All packages");
+    filters_button.set_tooltip_text(Some("Filter by package state or a custom filter (F9)"));
+    let repositories_button = sidebar.filter_button(
+        crate::ui::filter_sidebar::Section::Repositories,
+        "All repositories",
+    );
+    repositories_button.set_tooltip_text(Some("Filter by repository"));
+    // Narrow windows replace the sidebar with these two dropdowns.
+    let filter_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    filter_row.add_css_class("narrow-filters");
+    filter_row.append(&filters_button);
+    filter_row.append(&repositories_button);
+    // The sidebar's Maintenance and Tools sections, reachable without it.
+    let actions_button = sidebar.actions_menu_button();
+    actions_button.set_hexpand(true);
+    actions_button.set_halign(gtk::Align::End);
+    filter_row.append(&actions_button);
+    filter_row.set_visible(false);
+
+    let main_paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+    main_paned.set_vexpand(true);
+    main_paned.set_position(crate::ui::filter_sidebar::FULL_WIDTH);
+    main_paned.set_resize_start_child(false);
+    main_paned.set_shrink_start_child(false);
+    main_paned.set_resize_end_child(true);
+    main_paned.set_start_child(Some(sidebar.widget()));
+    main_paned.set_end_child(Some(&right_paned));
+
+    let packages_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    packages_page.add_css_class("packages-page");
+    packages_page.append(&filter_row);
+    packages_page.append(&main_paned);
+
+    let status_label = gtk::Label::new(Some("Loading\u{2026}"));
+    status_label.set_xalign(0.0);
+    status_label.set_margin_start(8);
+    status_label.set_margin_top(3);
+    status_label.set_margin_bottom(3);
+    let status_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    status_bar.add_css_class("statusbar");
+    status_bar.append(&status_label);
+
+    let flatpak_store = crate::backend::flatpak::flatpak_available()
+        .then(|| crate::backend::flatpak::FlatpakStore::new(geometry.flatpak_scope));
+    let flatpak_scope = Rc::new(Cell::new(geometry.flatpak_scope));
+    let appimage_store = crate::backend::appimage::AppImageStore::new();
+    let workflows = crate::ui::workflows::Workflows::new(
+        &packages_page,
+        flatpak_store,
+        session_dyn.clone(),
+        flatpak_scope.clone(),
+        appimage_store,
+    );
+    let detail_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let details_back = gtk::Button::with_label("Back to packages");
+    details_back.set_halign(gtk::Align::Start);
+    details_back.set_margin_start(12);
+    details_back.set_margin_top(8);
+    details_back.set_margin_bottom(8);
+    {
+        let stack = workflows.stack.clone();
+        details_back.connect_clicked(move |_| stack.set_visible_child_name("packages"));
+    }
+    detail_page.append(&details_back);
+    let pending_bar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    pending_bar.add_css_class("pending-bar");
+    let pending_label = gtk::Label::new(None);
+    pending_label.set_xalign(0.0);
+    pending_label.set_hexpand(true);
+    pending_label.set_wrap(true);
+    let clear = gtk::Button::with_label("Clear");
+    let review = gtk::Button::with_label("Review changes");
+    review.add_css_class("suggested-action");
+    pending_bar.append(&pending_label);
+    pending_bar.append(&clear);
+    pending_bar.append(&review);
+    pending_bar.set_visible(false);
+    let root_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    header.bar.set_title_widget(Some(&workflows.navigation));
+    header.desktop_marks.append(&workflows.history);
+    root_box.append(&workflows.stack);
+    root_box.append(&pending_bar);
+    root_box.append(&status_bar);
+
+    #[cfg(feature = "adwaita")]
+    let toast_overlay = adw::ToastOverlay::new();
+    #[cfg(feature = "adwaita")]
+    {
+        toast_overlay.set_child(Some(&root_box));
+        window.set_child(Some(&toast_overlay));
+    }
+    #[cfg(not(feature = "adwaita"))]
+    let toasts = crate::ui::toast::ToastHost::new(&root_box);
+    #[cfg(not(feature = "adwaita"))]
+    window.set_child(Some(toasts.widget()));
+
+    let state = Rc::new(WindowState {
+        window: window.clone(),
+        store,
+        session,
+        session_dyn,
+        sidebar,
+        pkg_list,
+        detail_pane,
+        header,
+        root_box,
+        filters_button,
+        repositories_button,
+        filter_row,
+        right_paned,
+        detail_page,
+        workflows,
+        pending_bar,
+        pending_label,
+        narrow: std::cell::Cell::new(false),
+        wide_header_min: std::cell::Cell::new(0),
+        status_bar: status_bar.clone(),
+        status_label,
+        #[cfg(feature = "adwaita")]
+        toast_overlay,
+        #[cfg(not(feature = "adwaita"))]
+        toasts,
+        selected_pkg: RefCell::new(None),
+        sync_at_launch: std::cell::Cell::new(geometry.sync_at_launch),
+        search_name_only_default: std::cell::Cell::new(geometry.search_name_only_default),
+        auto_close_on_success: std::cell::Cell::new(geometry.auto_close_on_success),
+        color_scheme: Cell::new(geometry.color_scheme),
+        theme: Cell::new(geometry.theme),
+        desktop_accent: Cell::new(geometry.desktop_accent),
+        flatpak_scope,
+        action_busy: Cell::new(false),
+        syncing: Cell::new(false),
+        db_changes: crate::backend::db_watch::ChangeTracker::default(),
+        review_dialog: RefCell::new(None),
+        db_watch: RefCell::new(None),
+    });
+
+    {
+        let weak = Rc::downgrade(&state);
+        review.connect_clicked(move |_| {
+            if let Some(state) = weak.upgrade() {
+                show_pending_changes(&state);
+            }
+        });
+    }
+    {
+        let weak = Rc::downgrade(&state);
+        clear.connect_clicked(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.store.clear_all_marks();
+                state.detail_pane.refresh_actions();
+                update_status_bar(&state);
+            }
+        });
+    }
+    wire_up(&state);
+
+    for (i, section) in crate::ui::filter_sidebar::Section::ALL
+        .into_iter()
+        .enumerate()
+    {
+        state
+            .sidebar
+            .set_expanded(section, geometry.section_expanded[i]);
+    }
+    state
+        .detail_pane
+        .widget()
+        .set_visible(geometry.detail_pane_visible);
+    state.status_bar.set_visible(geometry.status_bar_visible);
+    state
+        .sidebar
+        .set_show_stale_repositories(geometry.stale_repos_visible);
+    crate::ui::apply_dialog::set_auto_close_on_success(geometry.auto_close_on_success);
+
+    state
+        .workflows
+        .discover_button
+        .set_visible(geometry.discovery_visible);
+    populate_menu_popover(&state);
+
+    state
+        .header
+        .btn_search_name_only
+        .set_active(geometry.search_name_only_default);
+
+    // Restore a saved narrow window in its narrow layout before measuring it.
+    update_adaptive_layout(&state, geometry.width);
+    crate::startup::trace("window widgets and callbacks constructed");
+    if load_packages {
+        if geometry.sync_at_launch {
+            // Publish local data before authentication or network access begins.
+            let pending = Rc::new(std::cell::Cell::new(true));
+            let weak = Rc::downgrade(&state);
+            let sync = Rc::new(move || {
+                if pending.replace(false) {
+                    let weak = weak.clone();
+                    glib::idle_add_local_once(move || {
+                        if let Some(state) = weak.upgrade() {
+                            trigger_update(&state, true, true);
+                        }
+                    });
+                }
+            });
+            let after_load = sync.clone();
+            state.store.connect_load_finished(move |_| after_load());
+            state.store.connect_load_error(move |_| sync());
+        }
+        trigger_update(&state, false, true);
+    }
+
+    state
+}
+
+fn wire_up(state: &Rc<WindowState>) {
+    wire_pages(state);
+    wire_panels(state);
+    wire_page_actions(state);
+    wire_package_requests(state);
+    wire_resize(state);
+    name_controls(state);
+    wire_flatpak_guard(state);
+    wire_store(state);
+    wire_filters(state);
+    wire_selection(state);
+    wire_details(state);
+    wire_actions(state);
+    wire_session(state);
+    wire_header_buttons(state);
+    wire_search(state);
+    wire_quit(state);
+    wire_keyboard_shortcuts(state);
+}
