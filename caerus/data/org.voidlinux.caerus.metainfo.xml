@@ -41,7 +41,7 @@
   <url type="vcs-browser">https://github.com/mendescotta/Caerus</url>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="0.9.0" date="2026-12-03">
+    <release version="0.9.0" date="2026-12-27">
       <description>
         <p>Apply reviewed native transactions with package-plan verification, see which services need a restart afterwards, and review changed configuration files. Discover and manage Flatpak apps by scope, find and install AppImages from the appimage.github.io catalogue with reviewed extraction and update trust, and update firmware through fwupd.</p>
       </description>
