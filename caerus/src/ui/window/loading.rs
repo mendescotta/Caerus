@@ -84,6 +84,8 @@ pub(super) fn wire_store(state: &Rc<WindowState>) {
             resume_db_check(&state);
             state.workflows.load_error(msg);
             state.pkg_list.set_error(msg);
+            // The old list is still there, so its marks can still be applied.
+            update_status_bar(&state);
             show_toast(&state, &format!("Error loading packages: {msg}"));
         });
     }
