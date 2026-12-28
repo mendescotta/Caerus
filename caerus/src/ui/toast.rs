@@ -2,7 +2,7 @@
 //! cache cleaned, an action that failed).
 //!
 //! Card styling follows Shelly's `.toast-card` (Seafoam-Labs/Shelly-ALPM,
-//! GPL-3.0); the card is styled in `style.css` and by the built-in theme.
+//! GPL-3.0); the card is styled in `style.css`.
 
 use gtk::prelude::*;
 use std::cell::RefCell;

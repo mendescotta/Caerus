@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use crate::ui::theme::{BuiltinTheme, ColorScheme};
-
 pub(super) struct WindowGeometry {
     pub(super) width: i32,
     pub(super) height: i32,
@@ -13,9 +11,6 @@ pub(super) struct WindowGeometry {
     pub(super) stale_repos_visible: bool,
     pub(super) auto_close_on_success: bool,
     pub(super) discovery_visible: bool,
-    pub(super) color_scheme: ColorScheme,
-    pub(super) theme: BuiltinTheme,
-    pub(super) desktop_accent: bool,
     pub(super) flatpak_scope: crate::backend::flatpak_session::FlatpakScope,
 }
 
@@ -34,9 +29,6 @@ impl Default for WindowGeometry {
             stale_repos_visible: true,
             auto_close_on_success: false,
             discovery_visible: true,
-            color_scheme: ColorScheme::System,
-            theme: BuiltinTheme::System,
-            desktop_accent: true,
             flatpak_scope: crate::backend::flatpak_session::FlatpakScope::User,
         }
     }
@@ -70,24 +62,6 @@ impl WindowGeometry {
             let key = key.trim();
             let value = value.trim();
             match key {
-                "color_scheme" => {
-                    if let Some(scheme) = ColorScheme::parse(value) {
-                        geometry.color_scheme = scheme;
-                    }
-                    continue;
-                }
-                "theme" => {
-                    if let Some(theme) = BuiltinTheme::parse(value) {
-                        geometry.theme = theme;
-                    }
-                    continue;
-                }
-                "desktop_accent" => {
-                    if let Ok(b) = value.parse::<i32>() {
-                        geometry.desktop_accent = b != 0;
-                    }
-                    continue;
-                }
                 "flatpak_scope" => {
                     if let Some(scope) = crate::backend::flatpak_session::FlatpakScope::parse(value)
                     {
@@ -168,12 +142,6 @@ impl WindowGeometry {
             i32::from(self.status_bar_visible),
             i32::from(self.stale_repos_visible)
         ));
-        contents.push_str(&format!(
-            "color_scheme={}\ntheme={}\ndesktop_accent={}\n",
-            self.color_scheme.key(),
-            self.theme.key(),
-            i32::from(self.desktop_accent)
-        ));
         contents.push_str(&format!("flatpak_scope={}\n", self.flatpak_scope.key()));
         contents
     }
@@ -188,33 +156,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn appearance_settings_parse_save_and_keep_old_files_loading() {
+    fn settings_of_0_9_still_load() {
         let mut old = WindowGeometry::default();
-        old.apply_contents("width=900\nheight=700\nsync_at_launch=1\n");
-        assert_eq!(old.width, 900);
+        old.apply_contents(
+            "width=1000\ntheme=caerus\ncolor_scheme=dark\ndesktop_accent=0\nsync_at_launch=1\n=\nnoequals\n",
+        );
+        assert_eq!(old.width, 1000);
         assert!(old.sync_at_launch);
-        assert_eq!(old.color_scheme, ColorScheme::System);
-        assert_eq!(old.theme, BuiltinTheme::System);
-
-        assert!(old.desktop_accent, "the accent option defaults on");
-        let mut current = WindowGeometry::default();
-        current.apply_contents("color_scheme=dark\ntheme=caerus\ndesktop_accent=0\nwidth=1000\n");
-        assert!(!current.desktop_accent);
-        assert_eq!(current.color_scheme, ColorScheme::Dark);
-        assert_eq!(current.theme, BuiltinTheme::Caerus);
-        assert_eq!(current.width, 1000);
-
-        let mut bad = WindowGeometry::default();
-        bad.apply_contents("color_scheme=purple\ntheme=\nunknown=1\n=\nnoequals\n");
-        assert_eq!(bad.color_scheme, ColorScheme::System);
-        assert_eq!(bad.theme, BuiltinTheme::System);
-
+        let saved = old.contents();
+        for gone in ["theme=", "color_scheme=", "desktop_accent="] {
+            assert!(!saved.contains(gone), "{gone}");
+        }
         let mut round = WindowGeometry::default();
-        round.apply_contents(&current.contents());
-        assert_eq!(round.color_scheme, ColorScheme::Dark);
-        assert_eq!(round.theme, BuiltinTheme::Caerus);
-        assert!(!round.desktop_accent);
+        round.apply_contents(&saved);
         assert_eq!(round.width, 1000);
-        assert!(current.contents().contains("color_scheme=dark\n"));
+        assert!(round.sync_at_launch);
     }
 }
