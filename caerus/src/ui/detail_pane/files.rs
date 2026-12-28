@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The card listing a package's files, read only once it is opened.
-use super::cards::{card, counted_heading, scroll};
-use super::dependencies::clear;
+use super::cards::{card, clear_list, counted_heading, scroll};
 use super::Inner;
 use crate::ui::dialog_util::set_count;
 use gtk::prelude::*;
@@ -42,7 +41,7 @@ impl FilesCard {
     }
 
     fn show(&self, files: Option<Vec<String>>) {
-        clear(&self.list);
+        clear_list(&self.list);
         set_count(&self.pill, files.as_ref().map(Vec::len));
         let Some(mut files) = files else { return };
         files.sort();

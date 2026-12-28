@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The dependency cards: names that open their package, with a summary shown
 //! over them.
-use super::cards::{card, counted_heading, scroll};
+use super::cards::{card, clear_list, counted_heading, scroll};
 use super::header::{chip, description, state_text};
 use super::Inner;
 use crate::backend::package::{pkg_format_size, pkg_state_icon, Package, PackageObject, PkgState};
@@ -45,14 +45,14 @@ impl DependencyCard {
         self.card.set_visible(true);
         self.placeholder.set_text("Loading\u{2026}");
         set_count(&self.pill, None);
-        clear(&self.list);
+        clear_list(&self.list);
     }
 
     pub(super) fn show(&self, names: Option<Vec<String>>, store: &PackageStore) {
         let names = names.unwrap_or_default();
         self.card.set_visible(!names.is_empty());
         set_count(&self.pill, (!names.is_empty()).then_some(names.len()));
-        clear(&self.list);
+        clear_list(&self.list);
         if names.is_empty() {
             return;
         }
@@ -75,12 +75,6 @@ pub(super) fn wire(inner: &Rc<Inner>) {
                 }
             }
         });
-    }
-}
-
-pub(super) fn clear(list: &gtk::ListBox) {
-    while let Some(child) = list.first_child() {
-        list.remove(&child);
     }
 }
 

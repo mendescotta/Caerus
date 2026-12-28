@@ -18,7 +18,7 @@ pub(super) fn card() -> gtk::Box {
     card
 }
 
-pub(super) fn heading(title: &str) -> gtk::Label {
+fn heading(title: &str) -> gtk::Label {
     let heading = gtk::Label::new(Some(title));
     heading.set_xalign(0.0);
     heading.add_css_class("heading");
@@ -59,6 +59,12 @@ pub(super) fn scroll(child: &impl IsA<gtk::Widget>, max_height: i32) -> gtk::Scr
 pub(super) fn clear(parent: &gtk::Box) {
     while let Some(child) = parent.first_child() {
         parent.remove(&child);
+    }
+}
+
+pub(super) fn clear_list(list: &gtk::ListBox) {
+    while let Some(child) = list.first_child() {
+        list.remove(&child);
     }
 }
 

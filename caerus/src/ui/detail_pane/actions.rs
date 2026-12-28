@@ -33,7 +33,6 @@ pub(super) struct Toggle {
 impl Toggle {
     fn new(icon: &str, name: &str) -> Self {
         let button = icon_button(icon, name);
-        button.set_visible(true);
         let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         dot.add_css_class("state-dot");
         dot.add_css_class("off");
@@ -63,7 +62,6 @@ fn icon_button(icon: &str, name: &str) -> gtk::Button {
     let button = gtk::Button::new();
     button.set_child(Some(&image));
     button.update_property(&[gtk::accessible::Property::Label(name)]);
-    button.set_visible(false);
     button
 }
 
@@ -98,6 +96,8 @@ impl Actions {
         ));
         let reconfigure = icon_button("applications-utilities-symbolic", "Reconfigure");
         reconfigure.set_tooltip_text(Some("Re-run this package's post-install configuration"));
+        reinstall.set_visible(false);
+        reconfigure.set_visible(false);
         let icon_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         icon_row.add_css_class("actions-secondary");
         icon_row.set_margin_top(10);
