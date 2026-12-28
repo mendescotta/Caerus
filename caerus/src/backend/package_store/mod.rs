@@ -1,6 +1,14 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+mod marks;
+mod queries;
+
+pub use crate::backend::xbps::compare_versions;
+
 use crate::backend::package::{Package, PackageExtraInfo, PackageObject, PkgMark, PkgState};
 use crate::backend::transaction_preview::{PreviewOp, TransactionError, TransactionPreview};
 use gio::prelude::*;
+use marks::mark_is_valid_for_state;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -44,21 +52,12 @@ pub fn package_obj_at(list: &gio::ListStore, i: u32) -> Option<PackageObject> {
     Some(po)
 }
 
-fn mark_is_valid_for_state(mark: PkgMark, state: PkgState) -> bool {
-    match mark {
-        PkgMark::None => true,
-        PkgMark::Install => state == PkgState::NotInstalled,
-        PkgMark::Upgrade => state == PkgState::Upgradable,
-        PkgMark::Remove | PkgMark::Purge => matches!(
-            state,
-            PkgState::Installed | PkgState::Upgradable | PkgState::OnHold | PkgState::Broken
-        ),
-    }
-}
-
 type LoadStartedCbs = RefCell<Vec<Box<dyn Fn()>>>;
+
 type LoadFinishedCbs = RefCell<Vec<Box<dyn Fn(u32)>>>;
+
 type LoadErrorCbs = RefCell<Vec<Box<dyn Fn(&str)>>>;
+
 type NextLoadCb = RefCell<Option<Box<dyn FnOnce(Result<(), String>)>>>;
 
 struct Inner {
@@ -273,11 +272,6 @@ impl PackageStore {
         self.inner.candidate_warning.borrow().clone()
     }
 
-    pub fn allows_mark(&self, mark: PkgMark) -> bool {
-        !matches!(mark, PkgMark::Install | PkgMark::Upgrade)
-            || self.inner.candidate_warning.borrow().is_none()
-    }
-
     pub fn connect_load_started(&self, f: impl Fn() + 'static) {
         self.inner.on_load_started.borrow_mut().push(Box::new(f));
     }
@@ -411,187 +405,4 @@ impl PackageStore {
         });
         out
     }
-    pub fn count_marked(&self) -> u32 {
-        let mut c = 0;
-        self.for_each(|o| {
-            if o.pkg().mark != PkgMark::None {
-                c += 1;
-            }
-        });
-        c
-    }
-
-    pub fn set_mark(&self, pkgname: &str, mark: PkgMark) {
-        if !self.allows_mark(mark) {
-            return;
-        }
-        let n = self.inner.list.n_items();
-        for i in 0..n {
-            if let Some(obj_ref) = package_obj_at(&self.inner.list, i) {
-                if obj_ref.name() == pkgname {
-                    let mut pkg = obj_ref.pkg().clone();
-                    // The package may have changed while a dialog was open.
-                    if !mark_is_valid_for_state(mark, pkg.state) {
-                        return;
-                    }
-                    pkg.mark = mark;
-                    self.inner.list.splice(i, 1, &[PackageObject::new(pkg)]);
-                    return;
-                }
-            }
-        }
-        eprintln!(
-            "caerus: set_mark({pkgname:?}, {mark:?}) found no matching package — likely a \
-             virtual/provides-based dependency name rather than a real package"
-        );
-    }
-
-    pub fn set_marks(&self, pkgnames: &std::collections::HashSet<String>, mark: PkgMark) {
-        if pkgnames.is_empty() || !self.allows_mark(mark) {
-            return;
-        }
-        let n = self.inner.list.n_items();
-        for i in 0..n {
-            if let Some(obj_ref) = package_obj_at(&self.inner.list, i) {
-                if pkgnames.contains(&obj_ref.name()) {
-                    let mut pkg = obj_ref.pkg().clone();
-                    if !mark_is_valid_for_state(mark, pkg.state) {
-                        continue;
-                    }
-                    pkg.mark = mark;
-                    self.inner.list.splice(i, 1, &[PackageObject::new(pkg)]);
-                }
-            }
-        }
-    }
-
-    pub fn marked_names(&self, mark: PkgMark) -> Vec<String> {
-        let mut out = Vec::new();
-        self.for_each(|o| {
-            if o.pkg().mark == mark {
-                out.push(o.name());
-            }
-        });
-        out
-    }
-
-    pub fn clear_all_marks(&self) {
-        let n = self.inner.list.n_items();
-        for i in 0..n {
-            if let Some(obj_ref) = package_obj_at(&self.inner.list, i) {
-                if obj_ref.pkg().mark != PkgMark::None {
-                    let mut pkg = obj_ref.pkg().clone();
-                    pkg.mark = PkgMark::None;
-                    self.inner.list.splice(i, 1, &[PackageObject::new(pkg)]);
-                }
-            }
-        }
-    }
-
-    fn request<T: Send + 'static>(
-        &self,
-        make_cmd: impl FnOnce(mpsc::Sender<T>) -> Cmd,
-        on_reply: impl FnOnce(Option<T>) + 'static,
-    ) {
-        let (tx, rx) = mpsc::channel();
-        if self.inner.cmd_tx.send(make_cmd(tx)).is_err() {
-            on_reply(None);
-            return;
-        }
-        let cb = Cell::new(Some(Box::new(on_reply) as Box<dyn FnOnce(Option<T>)>));
-        glib::source::timeout_add_local(Duration::from_millis(15), move || match rx.try_recv() {
-            Ok(v) => {
-                if let Some(f) = cb.take() {
-                    f(Some(v));
-                }
-                glib::ControlFlow::Break
-            }
-            Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                if let Some(f) = cb.take() {
-                    f(None);
-                }
-                glib::ControlFlow::Break
-            }
-        });
-    }
-
-    pub fn get_deps_async(&self, pkgname: &str, f: impl FnOnce(Option<Vec<String>>) + 'static) {
-        let name = pkgname.to_string();
-        self.request(|tx| Cmd::GetDeps(name, tx), move |r| f(r.flatten()));
-    }
-
-    pub fn get_rdeps_async(&self, pkgname: &str, f: impl FnOnce(Option<Vec<String>>) + 'static) {
-        let name = pkgname.to_string();
-        self.request(|tx| Cmd::GetRdeps(name, tx), move |r| f(r.flatten()));
-    }
-
-    pub fn get_files_async(&self, pkgname: &str, f: impl FnOnce(Option<Vec<String>>) + 'static) {
-        let name = pkgname.to_string();
-        self.request(|tx| Cmd::GetFiles(name, tx), move |r| f(r.flatten()));
-    }
-
-    pub fn get_extra_info_async(
-        &self,
-        pkgname: &str,
-        f: impl FnOnce(Option<PackageExtraInfo>) + 'static,
-    ) {
-        let name = pkgname.to_string();
-        self.request(|tx| Cmd::GetExtraInfo(name, tx), move |r| f(r.flatten()));
-    }
-
-    pub fn get_missing_deps_async(
-        &self,
-        pkgname: &str,
-        f: impl FnOnce(Option<Vec<String>>) + 'static,
-    ) {
-        let mut snapshot = HashMap::new();
-        self.for_each(|o| {
-            let p = o.pkg();
-            snapshot.insert(p.name.clone(), p.state);
-        });
-        let name = pkgname.to_string();
-        self.request(
-            |tx| Cmd::GetMissingDeps(name, snapshot, tx),
-            move |r| f(r.flatten()),
-        );
-    }
-
-    pub fn get_rdeps_transitive_async(
-        &self,
-        pkgname: &str,
-        f: impl FnOnce(Option<Vec<(String, String)>>) + 'static,
-    ) {
-        self.get_rdeps_transitive_many_async(vec![pkgname.to_string()], f);
-    }
-
-    pub fn get_rdeps_transitive_many_async(
-        &self,
-        pkgnames: Vec<String>,
-        f: impl FnOnce(Option<Vec<(String, String)>>) + 'static,
-    ) {
-        self.request(
-            |tx| Cmd::GetRdepsTransitiveMany(pkgnames, tx),
-            move |r| f(r.flatten()),
-        );
-    }
-
-    pub fn preview_transaction_async(
-        &self,
-        ops: Vec<PreviewOp>,
-        f: impl FnOnce(Option<Result<TransactionPreview, TransactionError>>) + 'static,
-    ) {
-        if ops
-            .iter()
-            .any(|op| !matches!(op, PreviewOp::Remove(_) | PreviewOp::Purge(_)))
-        {
-            if let Some(warning) = self.candidate_warning() {
-                f(Some(Err(TransactionError::Other(warning))));
-                return;
-            }
-        }
-        self.request(|tx| Cmd::PreviewTransaction(ops, tx), f);
-    }
 }
-
-pub use crate::backend::xbps::compare_versions;

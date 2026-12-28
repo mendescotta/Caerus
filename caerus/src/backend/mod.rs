@@ -9,7 +9,7 @@ pub mod pending_configs;
 compile_error!("features `apk` and `xbps` are mutually exclusive; select one package backend");
 
 #[cfg(feature = "xbps")]
-#[path = "package_store.rs"]
+#[path = "package_store/mod.rs"]
 pub mod package_store;
 #[cfg(feature = "apk")]
 #[path = "package_store_apk.rs"]
