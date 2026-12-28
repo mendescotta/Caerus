@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Runs `fwupdmgr` as the current user and streams its output. fwupdmgr does
 //! the metadata/cabinet downloads and asks fwupd (which asks polkit) for
 //! authorization itself; Caerus's privileged helper is not involved.
@@ -40,6 +41,7 @@ fn send_line(tx: &mpsc::Sender<CliEvent>, closed: &Closed, line: String) -> bool
     if *guard {
         return false;
     }
+    // Fails only if nobody listens any more.
     let _ = tx.send(CliEvent::Line(line));
     true
 }
@@ -55,6 +57,7 @@ fn terminate_group(pgid: u32) {
     } else {
         "kill"
     };
+    // The group may have ended already.
     let _ = Command::new(program)
         .arg("-TERM")
         .arg("--")
@@ -98,6 +101,7 @@ fn read_lines(
                 Ok(n) => {
                     for line in splitter.push(&buf[..n]) {
                         if !send_line(tx, closed, line) {
+                            // Fails only if the other side has stopped waiting.
                             let _ = done.send(());
                             return;
                         }
@@ -109,6 +113,7 @@ fn read_lines(
             send_line(tx, closed, line);
         }
     }
+    // Fails only if the other side has stopped waiting.
     let _ = done.send(());
 }
 
@@ -154,6 +159,7 @@ fn spawn_with(
             }
             if !timed_out && timeout.is_some_and(|limit| started.elapsed() >= limit) {
                 timed_out = true;
+                // It may have ended already.
                 let _ = child.kill();
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -192,6 +198,7 @@ fn spawn_with(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *closed = true;
+        // Fails only if nobody listens any more.
         let _ = waiter_tx.send(CliEvent::Done(outcome));
     };
     start_waiter(Box::new(job)).map_err(|e| format!("could not start a worker thread: {e}"))?;
@@ -214,12 +221,14 @@ fn spawn_with(
     ];
     for (sender, stream) in stream_senders.into_iter().zip(streams) {
         if let Some(stream) = stream {
+            // Fails only if the other side has stopped waiting.
             let _ = sender.send(stream);
         }
     }
     // The waiter owns the child from here on; if it is gone, nothing is
     // left supervising it, so it must not keep running.
     if let Err(mpsc::SendError(mut orphan)) = child_tx.send(child) {
+        // It may have ended already.
         let _ = orphan.kill();
         let _ = orphan.wait();
         return Err("could not supervise fwupdmgr".to_string());

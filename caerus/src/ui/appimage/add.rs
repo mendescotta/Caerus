@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Taking AppImages under Caerus's management: files the user picks, and ones
 //! other tools set up.
 use super::{ask, Actions, Ask};
@@ -21,7 +22,7 @@ fn runtime_warning(path: &Path) -> String {
 
 impl Actions {
     /// Asks for a file and adds it. `button` stays off meanwhile.
-    pub fn choose_and_add(self: &Rc<Self>, button: &gtk::Button) {
+    pub(crate) fn choose_and_add(self: &Rc<Self>, button: &gtk::Button) {
         let dialog = gtk::FileDialog::new();
         dialog.set_title("Add AppImage");
         let filter = gtk::FileFilter::new();
@@ -193,7 +194,7 @@ impl Actions {
 
 /// "Not managed by Caerus": AppImages other tools set up, hidden while there
 /// are none.
-pub fn foreign_section(actions: &Rc<Actions>) -> gtk::Box {
+pub(crate) fn foreign_section(actions: &Rc<Actions>) -> gtk::Box {
     let section = gtk::Box::new(gtk::Orientation::Vertical, 8);
     section.append(&heading("Not managed by Caerus"));
     let note = gtk::Label::new(Some(

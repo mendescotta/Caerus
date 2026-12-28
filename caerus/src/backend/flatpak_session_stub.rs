@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Stand-in for `backend::flatpak_session` when the `flatpak` feature is
 //! off. `FlatpakScope` (re-exported from `backend::session`, the
 //! always-compiled module that owns its persisted-format `key()`/`parse()`)
@@ -9,11 +10,9 @@ pub use crate::backend::session::FlatpakScope;
 use crate::backend::session::Session;
 use crate::backend::transaction::DisconnectReason;
 
-#[allow(dead_code)]
 pub struct FlatpakSession;
 
 impl FlatpakSession {
-    #[allow(dead_code)]
     pub fn new(_scope: FlatpakScope) -> Self {
         Self
     }

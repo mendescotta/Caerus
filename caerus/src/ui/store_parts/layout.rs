@@ -40,7 +40,6 @@ pub(crate) fn clamped(child: &impl IsA<gtk::Widget>) -> gtk::Box {
 /// narrower than the child's minimum.
 pub(super) mod clamp {
     use gtk::glib;
-    use gtk::prelude::*;
     use gtk::subclass::prelude::*;
 
     glib::wrapper! {
@@ -56,7 +55,8 @@ pub(super) mod clamp {
     }
 
     mod imp {
-        use super::*;
+        use gtk::prelude::*;
+        use gtk::subclass::prelude::*;
         use std::cell::Cell;
 
         #[derive(Default)]

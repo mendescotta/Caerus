@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-pub struct PrivateDir(PathBuf);
+pub(crate) struct PrivateDir(PathBuf);
 
 impl PrivateDir {
-    pub fn new(tag: &str) -> Self {
+    pub(crate) fn new(tag: &str) -> Self {
         for _ in 0..100 {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -30,13 +30,14 @@ impl PrivateDir {
         panic!("no free private temp directory name");
     }
 
-    pub fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
 
 impl Drop for PrivateDir {
     fn drop(&mut self) {
+        // A left-over file only takes space.
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }

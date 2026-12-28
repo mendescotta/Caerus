@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::backend::package::FilterMode;
 use std::path::PathBuf;
 

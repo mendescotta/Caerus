@@ -76,12 +76,12 @@ struct Inner {
 }
 
 #[derive(Clone)]
-pub struct Discover {
+pub(crate) struct Discover {
     inner: Rc<Inner>,
 }
 
 impl Discover {
-    pub fn new(open: OpenPackage) -> Self {
+    pub(crate) fn new(open: OpenPackage) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.add_css_class("discover-headed");
 
@@ -207,11 +207,11 @@ impl Discover {
         Self { inner }
     }
 
-    pub fn widget(&self) -> &gtk::Box {
+    pub(crate) fn widget(&self) -> &gtk::Box {
         &self.inner.root
     }
 
-    pub fn set_flatpak(&self, source: Rc<FlatpakSource>) {
+    pub(crate) fn set_flatpak(&self, source: Rc<FlatpakSource>) {
         let inner = &self.inner;
         inner.head.append(source.status());
         inner.tools.append(source.tools());
@@ -225,7 +225,7 @@ impl Discover {
         refresh(inner);
     }
 
-    pub fn set_appimage(&self, source: Rc<AppImageSource>) {
+    pub(crate) fn set_appimage(&self, source: Rc<AppImageSource>) {
         let inner = &self.inner;
         inner.head.append(source.status());
         inner.tools.append(source.tools());
@@ -239,12 +239,12 @@ impl Discover {
         refresh(inner);
     }
 
-    pub fn focus_search(&self) {
+    pub(crate) fn focus_search(&self) {
         self.inner.search.grab_focus();
     }
 
     /// Lets the application page queue changes in the shared store.
-    pub fn connect_store(&self, store: PackageStore, on_marks_changed: impl Fn() + 'static) {
+    pub(crate) fn connect_store(&self, store: PackageStore, on_marks_changed: impl Fn() + 'static) {
         self.inner.system.connect_store(store, on_marks_changed);
     }
 
@@ -252,17 +252,17 @@ impl Discover {
     /// visible application page and badges in step.
     /// Called on every status-bar update while Discover is shown; it only
     /// touches cards and the app page when a catalog app's mark changed.
-    pub fn refresh_marks(&self) {
+    pub(crate) fn refresh_marks(&self) {
         refresh_marks(&self.inner);
     }
 
-    pub fn set_narrow(&self, narrow: bool) {
+    pub(crate) fn set_narrow(&self, narrow: bool) {
         if self.inner.narrow.replace(narrow) != narrow {
             set_columns(&self.inner);
         }
     }
 
-    pub fn set_packages(&self, packages: &[Package]) {
+    pub(crate) fn set_packages(&self, packages: &[Package]) {
         // Until now it says that they are loading.
         self.inner.empty.set_text(
             "No catalog applications are available in your enabled repositories. \
@@ -274,13 +274,13 @@ impl Discover {
 
     /// Goes back a page or clears the search; false when there was nothing
     /// to do.
-    pub fn handle_escape(&self) -> bool {
+    pub(crate) fn handle_escape(&self) -> bool {
         let query = self.inner.query.borrow().clone();
         self.inner.pages.escape(&self.inner.search, &query)
     }
 
     #[cfg(test)]
-    pub fn show_for_test(&self, category: &str, package: &str) -> bool {
+    pub(crate) fn show_for_test(&self, category: &str, package: &str) -> bool {
         if package.is_empty() {
             show_category(&self.inner, category);
             return true;
@@ -294,12 +294,12 @@ impl Discover {
     }
 
     #[cfg(test)]
-    pub fn available_count(&self) -> usize {
+    pub(crate) fn available_count(&self) -> usize {
         self.inner.entries.borrow().len()
     }
 
     #[cfg(test)]
-    pub fn smoke_test_sections_and_search(&self, packages: &[Package]) {
+    pub(crate) fn smoke_test_sections_and_search(&self, packages: &[Package]) {
         let inner = &self.inner;
         let page = || inner.pages.stack.visible_child_name().unwrap_or_default();
         assert!(

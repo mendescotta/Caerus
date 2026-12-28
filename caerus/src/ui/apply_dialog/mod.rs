@@ -17,11 +17,11 @@ use progress::ProgressSource;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 #[cfg(test)]
-pub use tests::smoke_test_transaction_history;
+pub(crate) use tests::smoke_test_transaction_history;
 
 thread_local! { static AUTO_CLOSE_ON_SUCCESS: Cell<bool> = const { Cell::new(false) }; }
 
-pub fn set_auto_close_on_success(enabled: bool) {
+pub(crate) fn set_auto_close_on_success(enabled: bool) {
     AUTO_CLOSE_ON_SUCCESS.set(enabled);
 }
 
@@ -154,7 +154,7 @@ fn connect_closing(
     });
 }
 
-pub fn run_recorded(
+pub(crate) fn run_recorded(
     parent: Option<&gtk::Window>,
     session: &Rc<dyn Session>,
     commands: &[String],
@@ -175,7 +175,7 @@ pub fn run_recorded(
 /// Records the command result and its previewed changes when it finishes,
 /// then calls `done_cb` after the progress window closes so another modal
 /// can be opened safely.
-pub fn run_recorded_until_closed(
+pub(crate) fn run_recorded_until_closed(
     parent: Option<&gtk::Window>,
     session: &Rc<dyn Session>,
     commands: &[String],

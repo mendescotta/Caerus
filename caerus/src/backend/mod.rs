@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #[cfg(feature = "apk")]
 pub mod apk_key;
 pub mod custom_filters;

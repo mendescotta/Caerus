@@ -44,7 +44,7 @@ struct Inner {
 }
 
 #[derive(Clone)]
-pub struct PackageList {
+pub(crate) struct PackageList {
     inner: Rc<Inner>,
 }
 
@@ -55,7 +55,7 @@ fn pkg_of(obj: &glib::Object) -> PackageObject {
 }
 
 impl PackageList {
-    pub fn new(store: PackageStore) -> Self {
+    pub(crate) fn new(store: PackageStore) -> Self {
         let custom_filter = gtk::CustomFilter::new(|_| true);
         let inner = Rc::new(Inner {
             widget: gtk::Box::new(gtk::Orientation::Vertical, 0),
@@ -86,24 +86,24 @@ impl PackageList {
         Self { inner }
     }
 
-    pub fn connect_reset_filters(&self, callback: impl Fn() + 'static) {
+    pub(crate) fn connect_reset_filters(&self, callback: impl Fn() + 'static) {
         self.inner
             .on_reset_filters
             .borrow_mut()
             .push(Box::new(callback));
     }
-    pub fn set_loading(&self, loading: bool) {
+    pub(crate) fn set_loading(&self, loading: bool) {
         *self.inner.load_message.borrow_mut() = loading.then(|| "Loading packages…".into());
         results::update_results(&self.inner);
     }
-    pub fn set_error(&self, message: &str) {
+    pub(crate) fn set_error(&self, message: &str) {
         *self.inner.load_message.borrow_mut() = Some(format!(
             "Could not load packages: {message}. Use Refresh to try again."
         ));
         results::update_results(&self.inner);
     }
     #[cfg(test)]
-    pub fn assert_compact_layout(&self) {
+    pub(crate) fn assert_compact_layout(&self) {
         fn label_y(widget: &gtk::Widget, root: &gtk::ColumnView, text: &str) -> Option<f32> {
             if let Some(label) = widget.downcast_ref::<gtk::Label>() {
                 if label.text() == text && label.is_mapped() {
@@ -170,7 +170,7 @@ impl PackageList {
     }
 
     #[cfg(test)]
-    pub fn assert_cached_rows_survive_refresh(&self) {
+    pub(crate) fn assert_cached_rows_survive_refresh(&self) {
         let before = self.visible_counts().0;
         self.set_loading(true);
         assert_eq!(
@@ -188,7 +188,7 @@ impl PackageList {
 
     /// Expects an unmarked upgradable package at row 0.
     #[cfg(test)]
-    pub fn assert_activation_toggles_marks(&self) {
+    pub(crate) fn assert_activation_toggles_marks(&self) {
         let before = self.inner.store.count_marked();
         let view = self.inner.column_view.borrow().clone().unwrap();
         view.emit_by_name::<()>("activate", &[&0u32]);
@@ -206,14 +206,14 @@ impl PackageList {
     }
 
     /// Force removal runs immediately, so the window owns it.
-    pub fn connect_force_remove(&self, callback: impl Fn(Vec<String>) + 'static) {
+    pub(crate) fn connect_force_remove(&self, callback: impl Fn(Vec<String>) + 'static) {
         self.inner
             .on_force_remove
             .borrow_mut()
             .push(Box::new(callback));
     }
 
-    pub fn selected(&self) -> Vec<Package> {
+    pub(crate) fn selected(&self) -> Vec<Package> {
         self.inner
             .selection
             .borrow()
@@ -222,14 +222,14 @@ impl PackageList {
             .unwrap_or_default()
     }
 
-    pub fn set_narrow(&self, narrow: bool) {
+    pub(crate) fn set_narrow(&self, narrow: bool) {
         layout::set_narrow(&self.inner, narrow);
     }
 
     /// Saves a column layout change still waiting out its debounce and waits
     /// for every queued write (one the debounce already handed to the
     /// writer included); for window close.
-    pub fn flush_column_layout(&self) {
+    pub(crate) fn flush_column_layout(&self) {
         if let Some(pending) = self.inner.column_save.take() {
             pending.remove();
             layout::save_now(&self.inner);
@@ -237,27 +237,27 @@ impl PackageList {
         table_columns::flush();
     }
 
-    pub fn widget(&self) -> &gtk::Box {
+    pub(crate) fn widget(&self) -> &gtk::Box {
         &self.inner.widget
     }
 
-    pub fn connect_package_selected(&self, f: impl Fn(Option<Package>) + 'static) {
+    pub(crate) fn connect_package_selected(&self, f: impl Fn(Option<Package>) + 'static) {
         self.inner
             .on_package_selected
             .borrow_mut()
             .push(Box::new(f));
     }
-    pub fn connect_marks_changed(&self, f: impl Fn() + 'static) {
+    pub(crate) fn connect_marks_changed(&self, f: impl Fn() + 'static) {
         self.inner.on_marks_changed.borrow_mut().push(Box::new(f));
     }
 
-    pub fn select_all(&self) {
+    pub(crate) fn select_all(&self) {
         if let Some(selection) = self.inner.selection.borrow().as_ref() {
             selection.select_all();
         }
     }
 
-    pub fn select_package_by_name(&self, pkgname: &str) -> bool {
+    pub(crate) fn select_package_by_name(&self, pkgname: &str) -> bool {
         let (Some(selection), Some(column_view)) = (
             self.inner.selection.borrow().clone(),
             self.inner.column_view.borrow().clone(),
@@ -278,7 +278,7 @@ impl PackageList {
         false
     }
 
-    pub fn request_remove(&self, root: Option<gtk::Window>, pkg: &Package) {
+    pub(crate) fn request_remove(&self, root: Option<gtk::Window>, pkg: &Package) {
         if marks::mark_applies_to(pkg, PkgMark::Remove) {
             marks::request_remove_with_confirm(
                 root,
@@ -290,7 +290,7 @@ impl PackageList {
         }
     }
 
-    pub fn delete_selected(&self, root: Option<gtk::Window>) {
+    pub(crate) fn delete_selected(&self, root: Option<gtk::Window>) {
         let pkgs = {
             let selection = self.inner.selection.borrow();
             let Some(selection) = selection.as_ref() else {
@@ -305,7 +305,7 @@ impl PackageList {
         }
     }
 
-    pub fn set_filter(&self, filter: ActiveFilter) {
+    pub(crate) fn set_filter(&self, filter: ActiveFilter) {
         let filter = match filter {
             ActiveFilter::Custom {
                 name,
@@ -321,7 +321,7 @@ impl PackageList {
         *self.inner.current_filter.borrow_mut() = filter;
         self.refilter();
     }
-    pub fn set_search(&self, query: &str) {
+    pub(crate) fn set_search(&self, query: &str) {
         let normalized = query.trim().to_lowercase();
         // SearchEntry can emit a delayed duplicate after a package jump. A
         // redundant filter rebuild would discard the selection we just made.
@@ -346,11 +346,11 @@ impl PackageList {
             });
         }
     }
-    pub fn set_search_mode(&self, name_only: bool) {
+    pub(crate) fn set_search_mode(&self, name_only: bool) {
         self.inner.search_name_only.set(name_only);
         self.refilter();
     }
-    pub fn set_repository_filter(&self, repo: Option<String>) {
+    pub(crate) fn set_repository_filter(&self, repo: Option<String>) {
         *self.inner.current_repo_filter.borrow_mut() = repo;
         self.refilter();
     }
@@ -361,11 +361,11 @@ impl PackageList {
         results::update_results(&self.inner);
     }
 
-    pub fn has_active_search(&self) -> bool {
+    pub(crate) fn has_active_search(&self) -> bool {
         !self.inner.current_search.borrow().is_empty()
     }
 
-    pub fn has_active_filters(&self) -> bool {
+    pub(crate) fn has_active_filters(&self) -> bool {
         self.has_active_search()
             || !matches!(
                 &*self.inner.current_filter.borrow(),
@@ -374,7 +374,7 @@ impl PackageList {
             || self.inner.current_repo_filter.borrow().is_some()
     }
 
-    pub fn visible_counts(&self) -> (u32, u32, u32) {
+    pub(crate) fn visible_counts(&self) -> (u32, u32, u32) {
         let mut installed = 0u32;
         let mut not_installed = 0u32;
         let mut total = 0u32;
@@ -394,7 +394,7 @@ impl PackageList {
         (total, installed, not_installed)
     }
 
-    pub fn available_repositories(&self) -> Vec<String> {
+    pub(crate) fn available_repositories(&self) -> Vec<String> {
         let mut set = std::collections::HashSet::new();
         let n = self.inner.store.list().n_items();
         for i in 0..n {

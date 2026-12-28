@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -49,6 +50,7 @@ pub const MAX_TRANSACTION_LOG: usize = 128 * 1024;
 
 fn rotate_if_large(path: &std::path::Path, max_bytes: u64) {
     if std::fs::metadata(path).is_ok_and(|m| m.len() > max_bytes) {
+        // Without a rename the log just keeps growing until the next try.
         let _ = std::fs::rename(path, path.with_extension("log.1"));
     }
 }
@@ -113,6 +115,7 @@ pub fn record_detailed(commands: &[String], success: bool, changes: &str, log: &
         return;
     };
     if let Some(parent) = path.parent() {
+        // Opening the file below fails too, and that is handled.
         let _ = std::fs::create_dir_all(parent);
     }
     rotate_if_large(&path, MAX_LOG_BYTES);
@@ -141,6 +144,7 @@ pub fn record_detailed(commands: &[String], success: bool, changes: &str, log: &
         .append(true)
         .open(path)
     {
+        // The history is a convenience; the change itself is done.
         let _ = f.write_all(line.as_bytes());
     }
 }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::backend::package::{PkgMark, PkgState};
 use crate::backend::package_store::PackageStore;
 use crate::ui::dialog_util::{cancel_button_row, modal_window, present_focused, text_list_row};
@@ -22,7 +23,7 @@ fn still_installed_afterward(store: &PackageStore, name: &str) -> bool {
     }
 }
 
-pub fn confirm_remove_impact(
+pub(crate) fn confirm_remove_impact(
     parent: Option<&gtk::Window>,
     store: &PackageStore,
     pkgname: &str,
@@ -51,7 +52,7 @@ pub fn confirm_remove_impact(
     });
 }
 
-pub fn confirm_bulk_remove_impact(
+pub(crate) fn confirm_bulk_remove_impact(
     parent: Option<&gtk::Window>,
     store: &PackageStore,
     names: Vec<String>,
@@ -266,7 +267,7 @@ fn show_impact_dialog_with(
 }
 
 /// Confirm a forced removal, always: it bypasses review and the solver.
-pub fn confirm_force_remove(
+pub(crate) fn confirm_force_remove(
     parent: Option<&gtk::Window>,
     store: &PackageStore,
     names: Vec<String>,
@@ -289,7 +290,7 @@ pub fn confirm_force_remove(
 
 /// How to remove an installed package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemovalChoice {
+pub(crate) enum RemovalChoice {
     /// `xbps-remove`: queued for review.
     Remove,
     /// `xbps-remove -R`: queued for review, also drops unused dependencies.
@@ -299,7 +300,7 @@ pub enum RemovalChoice {
 }
 
 /// Ask whether to remove, purge or force-remove. `None` means cancelled.
-pub fn choose_removal(
+pub(crate) fn choose_removal(
     parent: Option<&gtk::Window>,
     pkgname: &str,
     cb: impl Fn(Option<RemovalChoice>) + 'static,

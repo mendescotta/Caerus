@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![expect(clippy::expect_used, reason = "a failed build must stop")]
 use std::path::PathBuf;
 use std::process::Command;
 

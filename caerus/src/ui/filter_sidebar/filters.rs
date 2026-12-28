@@ -22,7 +22,7 @@ const PRESETS: [(&str, &str); 9] = [
 ];
 const NUM_PRESET_ROWS: i32 = PRESETS.len() as i32;
 
-pub fn filter_label(filter: &ActiveFilter) -> String {
+pub(crate) fn filter_label(filter: &ActiveFilter) -> String {
     match filter {
         ActiveFilter::Custom { name, .. } => name.clone(),
         ActiveFilter::Preset(mode) => match mode {

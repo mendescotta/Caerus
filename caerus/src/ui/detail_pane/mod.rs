@@ -60,12 +60,12 @@ impl Inner {
 }
 
 #[derive(Clone)]
-pub struct DetailPane {
+pub(crate) struct DetailPane {
     inner: Rc<Inner>,
 }
 
 impl DetailPane {
-    pub fn new(store: PackageStore) -> Self {
+    pub(crate) fn new(store: PackageStore) -> Self {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
         widget.set_height_request(220);
         widget.add_css_class("package-inspector");
@@ -109,55 +109,55 @@ impl DetailPane {
         Self { inner }
     }
 
-    pub fn widget(&self) -> &gtk::Box {
+    pub(crate) fn widget(&self) -> &gtk::Box {
         &self.inner.widget
     }
 
-    pub fn connect_mark_changed(&self, f: impl Fn() + 'static) {
+    pub(crate) fn connect_mark_changed(&self, f: impl Fn() + 'static) {
         self.inner.on_mark_changed.borrow_mut().push(Box::new(f));
     }
 
-    pub fn connect_hold_requested(&self, f: impl Fn(String, bool) + 'static) {
+    pub(crate) fn connect_hold_requested(&self, f: impl Fn(String, bool) + 'static) {
         self.inner.on_hold_requested.borrow_mut().push(Box::new(f));
     }
 
-    pub fn connect_reinstall_requested(&self, f: impl Fn(String) + 'static) {
+    pub(crate) fn connect_reinstall_requested(&self, f: impl Fn(String) + 'static) {
         self.inner
             .on_reinstall_requested
             .borrow_mut()
             .push(Box::new(f));
     }
 
-    pub fn connect_reconfigure_requested(&self, f: impl Fn(String) + 'static) {
+    pub(crate) fn connect_reconfigure_requested(&self, f: impl Fn(String) + 'static) {
         self.inner
             .on_reconfigure_requested
             .borrow_mut()
             .push(Box::new(f));
     }
 
-    pub fn connect_repolock_requested(&self, f: impl Fn(String, bool) + 'static) {
+    pub(crate) fn connect_repolock_requested(&self, f: impl Fn(String, bool) + 'static) {
         self.inner
             .on_repolock_requested
             .borrow_mut()
             .push(Box::new(f));
     }
 
-    pub fn connect_automatic_requested(&self, f: impl Fn(String, bool) + 'static) {
+    pub(crate) fn connect_automatic_requested(&self, f: impl Fn(String, bool) + 'static) {
         self.inner
             .on_automatic_requested
             .borrow_mut()
             .push(Box::new(f));
     }
 
-    pub fn connect_jump_to_package(&self, f: impl Fn(String) + 'static) {
+    pub(crate) fn connect_jump_to_package(&self, f: impl Fn(String) + 'static) {
         self.inner.on_jump_to_package.borrow_mut().push(Box::new(f));
     }
 
-    pub fn refresh_actions(&self) {
+    pub(crate) fn refresh_actions(&self) {
         actions::update(&self.inner, None);
     }
 
-    pub fn show_package(&self, pkg: Option<&Package>) {
+    pub(crate) fn show_package(&self, pkg: Option<&Package>) {
         let inner = &self.inner;
         let generation = inner.selection_generation.get().wrapping_add(1);
         inner.selection_generation.set(generation);
@@ -295,7 +295,7 @@ fn show_extra_info(inner: &Inner, extra: Option<&PackageExtraInfo>) {
 
 /// Inject replies in the order a delayed worker can deliver them after A/B/A.
 #[cfg(test)]
-pub fn smoke_test_metadata_replies() {
+pub(crate) fn smoke_test_metadata_replies() {
     let pane = DetailPane::new(PackageStore::new());
     let pkg = |name: &str| Package {
         name: name.into(),

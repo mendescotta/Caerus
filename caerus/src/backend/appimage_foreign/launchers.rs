@@ -116,6 +116,7 @@ pub(super) fn repoint_handler(handler: &Path, program: &str, new: &Path) -> Resu
         .and_then(|()| std::fs::set_permissions(&temp, permissions))
         .and_then(|()| std::fs::rename(&temp, handler))
         .map_err(|e| {
+            // A left-over file only takes space.
             let _ = std::fs::remove_file(&temp);
             format!("could not update {}: {e}", handler.display())
         })

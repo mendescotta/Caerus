@@ -1,55 +1,61 @@
-pub mod alternatives_dialog;
+// SPDX-License-Identifier: GPL-3.0-or-later
+pub(crate) mod alternatives_dialog;
 #[cfg(feature = "appimage")]
-pub mod appimage;
-pub mod apply_confirm;
-pub mod apply_dialog;
-pub mod config_files_dialog;
-pub mod custom_filters_dialog;
-pub mod deps_confirm;
-pub mod detail_pane;
-pub mod dialog_util;
+pub(crate) mod appimage;
+pub(crate) mod apply_confirm;
+pub(crate) mod apply_dialog;
+pub(crate) mod config_files_dialog;
+pub(crate) mod custom_filters_dialog;
+pub(crate) mod deps_confirm;
+pub(crate) mod detail_pane;
+pub(crate) mod dialog_util;
 #[cfg(feature = "appimage")]
-pub mod discover_appimage;
+pub(crate) mod discover_appimage;
 #[cfg(not(feature = "appimage"))]
 #[path = "discover_appimage_stub.rs"]
-pub mod discover_appimage;
+pub(crate) mod discover_appimage;
 #[cfg(feature = "flatpak")]
-pub mod discover_flatpak;
+pub(crate) mod discover_flatpak;
 #[cfg(not(feature = "flatpak"))]
 #[path = "discover_flatpak_stub.rs"]
-pub mod discover_flatpak;
-// The parts for a source that is not built in are unused.
-#[cfg_attr(not(all(feature = "flatpak", feature = "appimage")), allow(dead_code))]
+pub(crate) mod discover_flatpak;
+#[cfg_attr(
+    not(all(feature = "flatpak", feature = "appimage")),
+    expect(
+        dead_code,
+        reason = "a source that is not built in uses none of its parts"
+    )
+)]
 mod discover_items;
 mod discover_system;
-pub mod file_owner_dialog;
-pub mod filter_sidebar;
+pub(crate) mod file_owner_dialog;
+pub(crate) mod filter_sidebar;
 #[cfg(feature = "firmware")]
-pub mod firmware_page;
+pub(crate) mod firmware_page;
 #[cfg(not(feature = "firmware"))]
 #[path = "firmware_page_stub.rs"]
-pub mod firmware_page;
+pub(crate) mod firmware_page;
 #[cfg(feature = "flatpak")]
-pub mod flatpak_remotes;
-pub mod history_dialog;
-pub mod package_list;
-pub mod remove_confirm;
-pub mod repo_manager;
-pub mod restart_card;
+pub(crate) mod flatpak_remotes;
+pub(crate) mod history_dialog;
+pub(crate) mod package_list;
+pub(crate) mod remove_confirm;
+pub(crate) mod repo_manager;
+pub(crate) mod restart_card;
 mod store_parts;
-pub mod toast;
-pub mod updates_page;
-pub mod vkpurge_dialog;
-pub mod widgets;
-pub mod window;
+pub(crate) mod toast;
+pub(crate) mod updates_page;
+pub(crate) mod vkpurge_dialog;
+pub(crate) mod widgets;
+pub(crate) mod window;
 
-pub mod catalog;
-pub mod discover;
-pub mod workflows;
+pub(crate) mod catalog;
+pub(crate) mod discover;
+pub(crate) mod workflows;
 
 /// Makes the symbolic icons compiled into Caerus available to the default
 /// display's icon theme, so they show whatever icon theme is active.
-pub fn register_embedded_icons() -> Result<(), gtk::glib::Error> {
+pub(crate) fn register_embedded_icons() -> Result<(), gtk::glib::Error> {
     gtk::gio::resources_register_include!("caerus-icons.gresource")?;
     if let Some(display) = gtk::gdk::Display::default() {
         gtk::IconTheme::for_display(&display).add_resource_path("/org/voidlinux/caerus/icons");

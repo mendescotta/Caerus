@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Stand-in for `ui::discover_flatpak` when the `flatpak` feature is off, so
 //! Discover and the window need no cfg of their own. `flatpak_available()` is
 //! then always false, so no source is ever made.
@@ -9,12 +10,12 @@ use crate::backend::session::Session;
 use std::cell::Cell;
 use std::rc::Rc;
 
-pub struct FlatpakSource {
+pub(crate) struct FlatpakSource {
     empty: gtk::Box,
 }
 
 impl FlatpakSource {
-    pub fn new(
+    pub(crate) fn new(
         _store: FlatpakStore,
         _session: Rc<dyn Session>,
         _scope: Rc<Cell<FlatpakScope>>,
@@ -24,28 +25,28 @@ impl FlatpakSource {
         })
     }
 
-    pub fn status(&self) -> &gtk::Box {
+    pub(crate) fn status(&self) -> &gtk::Box {
         &self.empty
     }
 
-    pub fn tools(&self) -> &gtk::Box {
+    pub(crate) fn tools(&self) -> &gtk::Box {
         &self.empty
     }
 
-    pub fn connect_changed(&self, _changed: impl Fn() + 'static) {}
+    pub(crate) fn connect_changed(&self, _changed: impl Fn() + 'static) {}
 
-    pub fn guard_system_actions(
+    pub(crate) fn guard_system_actions(
         &self,
         _try_begin: impl Fn() -> bool + 'static,
         _end: impl Fn() + 'static,
     ) {
     }
 
-    pub fn entries(&self) -> Vec<Entry> {
+    pub(crate) fn entries(&self) -> Vec<Entry> {
         Vec::new()
     }
 
-    pub fn recent(&self) -> Vec<OfferKey> {
+    pub(crate) fn recent(&self) -> Vec<OfferKey> {
         Vec::new()
     }
 

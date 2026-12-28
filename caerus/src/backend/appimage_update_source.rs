@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The `X-Caerus-UpdateSource` string model, and matching release asset
 //! filenames against a glob pattern.
 

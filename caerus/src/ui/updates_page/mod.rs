@@ -24,18 +24,18 @@ use crate::ui::widgets::{EmptyState, PageHeader};
 use gio::prelude::*;
 use gtk::prelude::*;
 #[cfg(test)]
-pub use probe::smoke_test_rows;
+pub(crate) use probe::smoke_test_rows;
 use row::{build_row, package_of, parts, IconCache};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use summary::is_available;
 
-pub type OpenPackage = Rc<RefCell<Option<Box<dyn Fn(&str)>>>>;
+pub(crate) type OpenPackage = Rc<RefCell<Option<Box<dyn Fn(&str)>>>>;
 
 /// What the user asked the Updates page to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum UpgradeRequest {
+pub(crate) enum UpgradeRequest {
     /// Every available update is included: the existing full system upgrade.
     All,
     /// A subset: mark these packages and use the pending-changes review.
@@ -85,12 +85,12 @@ struct Inner {
 }
 
 #[derive(Clone)]
-pub struct UpdatesPage {
+pub(crate) struct UpdatesPage {
     inner: Rc<Inner>,
 }
 
 impl UpdatesPage {
-    pub fn new(open: OpenPackage) -> Self {
+    pub(crate) fn new(open: OpenPackage) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
         root.add_css_class("page-body");
         let header = PageHeader::new("Updates", "");
@@ -369,7 +369,7 @@ impl UpdatesPage {
 
     /// The packages offered by the repositories. Held back ones are listed
     /// but never included.
-    pub fn set_packages(&self, packages: &[Package]) {
+    pub(crate) fn set_packages(&self, packages: &[Package]) {
         let mut names = HashSet::new();
         let items: Vec<PackageObject> = packages
             .iter()
@@ -393,13 +393,13 @@ impl UpdatesPage {
         self.render();
     }
 
-    pub fn set_loading(&self, loading: bool) {
+    pub(crate) fn set_loading(&self, loading: bool) {
         self.inner.loading.set(loading);
         self.inner.refresh.set_sensitive(!loading);
         self.render();
     }
 
-    pub fn show_error(&self, message: &str) {
+    pub(crate) fn show_error(&self, message: &str) {
         self.inner.loading.set(false);
         self.inner.has_data.set(false);
         self.inner.error.set(
@@ -413,7 +413,7 @@ impl UpdatesPage {
         self.inner.header.set_subtitle(&self.freshness_text());
     }
 
-    pub fn sync_finished(&self, success: bool) {
+    pub(crate) fn sync_finished(&self, success: bool) {
         if success {
             self.inner.freshness.set(Freshness::Ok);
             *self.inner.last_sync.borrow_mut() = glib::DateTime::now_local()
@@ -428,19 +428,19 @@ impl UpdatesPage {
 
     // ---- wiring for Workflows -------------------------------------------
 
-    pub fn widget(&self) -> &gtk::Box {
+    pub(crate) fn widget(&self) -> &gtk::Box {
         &self.inner.root
     }
 
-    pub fn refresh_button(&self) -> gtk::Button {
+    pub(crate) fn refresh_button(&self) -> gtk::Button {
         self.inner.refresh.clone()
     }
 
-    pub fn available_count(&self) -> usize {
+    pub(crate) fn available_count(&self) -> usize {
         self.counts().0
     }
 
-    pub fn connect_upgrade(&self, callback: impl Fn(UpgradeRequest) + 'static) {
+    pub(crate) fn connect_upgrade(&self, callback: impl Fn(UpgradeRequest) + 'static) {
         *self.inner.on_upgrade.borrow_mut() = Some(Box::new(callback));
     }
 }

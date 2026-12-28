@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! One list of applications from every source Discover shows: system packages,
 //! Flatpaks and AppImages. No GTK, so it compiles in every feature set.
 
@@ -7,14 +8,14 @@ use std::path::PathBuf;
 /// Declared in order of preference: it decides the default offer and how
 /// entries of one name sort.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Source {
+pub(crate) enum Source {
     System,
     Flatpak,
     AppImage,
 }
 
 impl Source {
-    pub fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Source::System => "System",
             Source::Flatpak => "Flatpak",
@@ -24,7 +25,7 @@ impl Source {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FlatpakKey {
+pub(crate) struct FlatpakKey {
     pub id: String,
     pub arch: String,
     pub branch: String,
@@ -34,20 +35,20 @@ pub struct FlatpakKey {
 /// Which AppImage: an installed one by its desktop file, else a catalogue one
 /// by its repository key.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AppKey {
+pub(crate) enum AppKey {
     Installed(PathBuf),
     Catalogue(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OfferKey {
+pub(crate) enum OfferKey {
     System(String),
     Flatpak(FlatpakKey),
     AppImage(AppKey),
 }
 
 impl OfferKey {
-    pub fn source(&self) -> Source {
+    pub(crate) fn source(&self) -> Source {
         match self {
             OfferKey::System(_) => Source::System,
             OfferKey::Flatpak(_) => Source::Flatpak,
@@ -58,14 +59,14 @@ impl OfferKey {
 
 /// One way to get an application.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Offer {
+pub(crate) struct Offer {
     pub key: OfferKey,
     pub installed: bool,
     pub chip: Option<(&'static str, &'static str)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Icon {
+pub(crate) enum Icon {
     Package {
         package: String,
         desktop: &'static str,
@@ -80,7 +81,7 @@ pub enum Icon {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Entry {
+pub(crate) struct Entry {
     pub name: String,
     pub developer: String,
     pub summary: String,
@@ -93,7 +94,7 @@ pub struct Entry {
 /// cannot become one entry: Flatpaks join each other by ID, and a system entry
 /// only through the ID `flatpak_id` gives for it. The result keeps the
 /// system entries in order, then the other Flatpaks, then the AppImages.
-pub fn merge(
+pub(super) fn merge(
     system: Vec<Entry>,
     flatpak: Vec<Entry>,
     appimage: Vec<Entry>,
@@ -153,7 +154,7 @@ fn source_order(entry: &Entry) -> Option<Source> {
 
 /// Exact name first, then name prefix, name part, and summary, category or
 /// Flatpak ID. A package name counts as a name, though not as a prefix.
-pub fn search<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
+pub(super) fn search<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
     let query = query.trim().to_lowercase();
     let mut found: Vec<_> = entries
         .iter()
@@ -194,7 +195,7 @@ pub fn search<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
 
 /// The installed Flatpaks and AppImages, by name. Packages have a list of their
 /// own, with a filter for this.
-pub fn installed(entries: &[Entry]) -> Vec<&Entry> {
+pub(super) fn installed(entries: &[Entry]) -> Vec<&Entry> {
     let mut found: Vec<_> = entries
         .iter()
         .filter(|entry| {
@@ -209,7 +210,7 @@ pub fn installed(entries: &[Entry]) -> Vec<&Entry> {
 /// The offer to preselect: installed, else System, else Flatpak, else AppImage.
 /// Between equals the first listed wins, so callers list the preferred remote
 /// and branch first.
-pub fn default_offer(entry: &Entry) -> Option<&Offer> {
+pub(super) fn default_offer(entry: &Entry) -> Option<&Offer> {
     let offers = entry.offers.iter();
     offers.min_by_key(|offer| (!offer.installed, offer.key.source()))
 }
@@ -256,7 +257,7 @@ const CATEGORY_TABLE: &[(&[&str], &str)] = &[
 ];
 
 /// Discover's category for freedesktop categories; "Uncategorized" when none fits.
-pub fn category_of(categories: &[String]) -> &'static str {
+pub(super) fn category_of(categories: &[String]) -> &'static str {
     CATEGORY_TABLE
         .iter()
         .find(|(freedesktop, _)| categories.iter().any(|c| freedesktop.contains(&c.as_str())))

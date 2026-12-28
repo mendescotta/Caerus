@@ -16,7 +16,7 @@ use gtk::prelude::*;
 
 /// Runs inside the existing single-thread GTK smoke test with an unprivileged
 /// fixture store. Preview failures are exercised without starting privileged transactions.
-pub fn smoke_test_compact_layout() {
+pub(crate) fn smoke_test_compact_layout() {
     use crate::backend::package::PackageObject;
 
     let app = gtk::Application::new(

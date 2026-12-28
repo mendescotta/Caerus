@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The editor for an AppImage's extra arguments and environment variables.
 use super::Actions;
 use crate::backend::appimage::{set_launch_options, AppImageApp};

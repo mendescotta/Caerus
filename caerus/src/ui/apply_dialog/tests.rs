@@ -234,7 +234,7 @@ fn success_completes_every_unfinished_row() {
 
 /// Exercises the real transaction pipe and history writer with an unprivileged
 /// fixture. Called by the one display test so GTK stays on one test thread.
-pub fn smoke_test_transaction_history() {
+pub(crate) fn smoke_test_transaction_history() {
     // The package results must fit their rows; spare dialog height belongs to
     // the visible log, including after a failed transaction.
     fn check_layout(widget: &gtk::Widget) {

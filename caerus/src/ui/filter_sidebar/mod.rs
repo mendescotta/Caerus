@@ -9,8 +9,8 @@ mod row;
 
 use crate::backend::custom_filters::ActiveFilter;
 use actions::Actions;
-pub use actions::SidebarAction;
-pub use filters::filter_label;
+pub(crate) use actions::SidebarAction;
+pub(crate) use filters::filter_label;
 use filters::FilterList;
 use gtk::prelude::*;
 use repositories::RepositoryList;
@@ -19,7 +19,7 @@ use std::rc::Rc;
 pub(crate) const FULL_WIDTH: i32 = 240;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Section {
+pub(crate) enum Section {
     Filters,
     Repositories,
     Maintenance,
@@ -27,14 +27,14 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 4] = [
         Self::Filters,
         Self::Repositories,
         Self::Maintenance,
         Self::Tools,
     ];
 
-    pub fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Filters => "FILTERS",
             Self::Repositories => "REPOSITORIES",
@@ -60,7 +60,7 @@ struct SectionWidgets {
 }
 
 /// Keep long custom filter names and repository URLs from widening the window.
-pub fn set_filter_button_label(button: &gtk::MenuButton, text: &str) {
+pub(crate) fn set_filter_button_label(button: &gtk::MenuButton, text: &str) {
     let label = button
         .child()
         .and_downcast::<gtk::Label>()
@@ -122,7 +122,7 @@ fn build_section(title: &str, content: &impl IsA<gtk::Widget>) -> SectionWidgets
 }
 
 #[derive(Clone)]
-pub struct FilterSidebar {
+pub(crate) struct FilterSidebar {
     widget: gtk::Box,
     filters: Rc<FilterList>,
     repositories: Rc<RepositoryList>,
@@ -131,7 +131,7 @@ pub struct FilterSidebar {
 }
 
 impl FilterSidebar {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let filters = FilterList::new();
         let filters_content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         filters_content.append(&filters.list);
@@ -166,30 +166,39 @@ impl FilterSidebar {
         }
     }
 
-    pub fn widget(&self) -> &gtk::Box {
+    pub(crate) fn widget(&self) -> &gtk::Box {
         &self.widget
     }
 
     /// Maintenance and Tools as a menu, for narrow windows without the sidebar.
-    pub fn actions_menu_button(&self) -> gtk::MenuButton {
+    pub(crate) fn actions_menu_button(&self) -> gtk::MenuButton {
         self.actions.menu_button()
     }
 
     /// Keep the same filter widgets and selection when moving between desktop
     /// sidebar and bounded narrow-window popovers.
-    pub fn place_filters(&self, narrow: bool, filters: &gtk::MenuButton, repos: &gtk::MenuButton) {
-        let container = self
+    pub(crate) fn place_filters(
+        &self,
+        narrow: bool,
+        filters: &gtk::MenuButton,
+        repos: &gtk::MenuButton,
+    ) {
+        let Some(container) = self
             .section_widget(Section::Maintenance)
             .parent()
             .and_downcast::<gtk::Box>()
-            .expect("sidebar sections share a box");
+        else {
+            return;
+        };
         for (section, button) in [(Section::Filters, filters), (Section::Repositories, repos)] {
             let content = self.section_widget(section);
-            let scroll = button
+            let Some(scroll) = button
                 .popover()
                 .and_then(|p| p.child())
                 .and_downcast::<gtk::ScrolledWindow>()
-                .expect("filter popovers contain a scroll window");
+            else {
+                continue;
+            };
             if narrow && content.parent().as_ref() == Some(container.upcast_ref()) {
                 container.remove(content);
                 scroll.set_child(Some(content));
@@ -206,7 +215,7 @@ impl FilterSidebar {
     }
 
     /// Reuse the full filter models and custom editor in a bounded dropdown.
-    pub fn filter_button(&self, section: Section, label: &str) -> gtk::MenuButton {
+    pub(crate) fn filter_button(&self, section: Section, label: &str) -> gtk::MenuButton {
         let content = self.section_widget(section);
         if let Some(parent) = content.parent().and_downcast::<gtk::Box>() {
             parent.remove(content);
@@ -226,36 +235,36 @@ impl FilterSidebar {
     }
 
     #[cfg(test)]
-    pub fn preset_list_for_test(&self) -> &gtk::ListBox {
+    pub(crate) fn preset_list_for_test(&self) -> &gtk::ListBox {
         &self.filters.list
     }
 
-    pub fn connect_filter_changed(&self, f: impl Fn(ActiveFilter) + 'static) {
+    pub(crate) fn connect_filter_changed(&self, f: impl Fn(ActiveFilter) + 'static) {
         self.filters.connect_changed(f);
     }
 
-    pub fn connect_repository_changed(&self, f: impl Fn(Option<String>) + 'static) {
+    pub(crate) fn connect_repository_changed(&self, f: impl Fn(Option<String>) + 'static) {
         self.repositories.connect_changed(f);
     }
 
-    pub fn connect_action(&self, f: impl Fn(SidebarAction) + 'static) {
+    pub(crate) fn connect_action(&self, f: impl Fn(SidebarAction) + 'static) {
         self.actions.connect(f);
     }
 
-    pub fn reset_to_all(&self) {
+    pub(crate) fn reset_to_all(&self) {
         self.filters.select_all();
         self.repositories.select_all();
     }
 
-    pub fn section_widget(&self, section: Section) -> &gtk::Box {
+    pub(crate) fn section_widget(&self, section: Section) -> &gtk::Box {
         &self.sections[section.index()].container
     }
 
-    pub fn is_expanded(&self, section: Section) -> bool {
+    pub(crate) fn is_expanded(&self, section: Section) -> bool {
         self.sections[section.index()].revealer.reveals_child()
     }
 
-    pub fn set_expanded(&self, section: Section, expanded: bool) {
+    pub(crate) fn set_expanded(&self, section: Section, expanded: bool) {
         let widgets = &self.sections[section.index()];
         widgets.revealer.set_reveal_child(expanded);
         widgets
@@ -263,7 +272,7 @@ impl FilterSidebar {
             .set_text(if expanded { "\u{25be}" } else { "\u{25b8}" });
     }
 
-    pub fn set_available_repositories(
+    pub(crate) fn set_available_repositories(
         &self,
         repos: Vec<String>,
         configured: &std::collections::HashSet<String>,
@@ -271,11 +280,11 @@ impl FilterSidebar {
         self.repositories.set_available(repos, configured);
     }
 
-    pub fn show_stale_repositories(&self) -> bool {
+    pub(crate) fn show_stale_repositories(&self) -> bool {
         self.repositories.shows_stale()
     }
 
-    pub fn set_show_stale_repositories(&self, show: bool) {
+    pub(crate) fn set_show_stale_repositories(&self, show: bool) {
         self.repositories.set_show_stale(show);
     }
 }

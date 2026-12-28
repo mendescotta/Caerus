@@ -1,7 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use gtk::prelude::*;
 use std::{cell::RefCell, rc::Rc};
 
-pub fn modal_window(
+pub(crate) fn modal_window(
     title: &str,
     parent: Option<&gtk::Window>,
     resizable: bool,
@@ -42,7 +43,7 @@ pub fn modal_window(
     (dlg, outer)
 }
 
-pub fn text_list_row(text: &str, wrap: bool) -> gtk::ListBoxRow {
+pub(crate) fn text_list_row(text: &str, wrap: bool) -> gtk::ListBoxRow {
     let l = gtk::Label::new(Some(text));
     l.set_xalign(0.0);
     l.set_selectable(true);
@@ -55,7 +56,7 @@ pub fn text_list_row(text: &str, wrap: bool) -> gtk::ListBoxRow {
     row
 }
 
-pub fn close_button(outer: &gtk::Box, dlg: &gtk::Window, margin_top: i32) -> gtk::Button {
+pub(crate) fn close_button(outer: &gtk::Box, dlg: &gtk::Window, margin_top: i32) -> gtk::Button {
     let close_btn = gtk::Button::with_label("Close");
     close_btn.set_halign(gtk::Align::End);
     close_btn.set_margin_top(margin_top);
@@ -72,7 +73,11 @@ pub fn close_button(outer: &gtk::Box, dlg: &gtk::Window, margin_top: i32) -> gtk
 
 /// A search box for a [`modal_window`]: Esc clears it, and closes the window
 /// once it is empty.
-pub fn dialog_search_entry(dlg: &gtk::Window, placeholder: &str, label: &str) -> gtk::SearchEntry {
+pub(crate) fn dialog_search_entry(
+    dlg: &gtk::Window,
+    placeholder: &str,
+    label: &str,
+) -> gtk::SearchEntry {
     let search = gtk::SearchEntry::new();
     search.set_placeholder_text(Some(placeholder));
     search.update_property(&[gtk::accessible::Property::Label(label)]);
@@ -89,7 +94,7 @@ pub fn dialog_search_entry(dlg: &gtk::Window, placeholder: &str, label: &str) ->
 /// Makes Esc clear `search` while it has the focus, or run `when_empty`. A
 /// focused search entry keeps Esc for its `stop-search` signal, so key
 /// handlers on the window never see it.
-pub fn clear_on_escape(search: &gtk::SearchEntry, when_empty: impl Fn() + 'static) {
+pub(crate) fn clear_on_escape(search: &gtk::SearchEntry, when_empty: impl Fn() + 'static) {
     search.connect_stop_search(move |search| {
         if search.text().is_empty() {
             when_empty();
@@ -99,7 +104,7 @@ pub fn clear_on_escape(search: &gtk::SearchEntry, when_empty: impl Fn() + 'stati
     });
 }
 
-pub fn cancel_button_row(margin_top: i32) -> (gtk::Box, gtk::Button) {
+pub(crate) fn cancel_button_row(margin_top: i32) -> (gtk::Box, gtk::Button) {
     let btn_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     btn_box.set_halign(gtk::Align::End);
     btn_box.set_margin_top(margin_top);
@@ -109,14 +114,14 @@ pub fn cancel_button_row(margin_top: i32) -> (gtk::Box, gtk::Button) {
 }
 
 /// One paragraph of a [`Confirm`] body.
-pub enum Line<'a> {
+pub(crate) enum Line<'a> {
     Text(&'a str),
     /// What the question is about: dim, selectable.
     Detail(&'a str),
 }
 
 /// A question with one action and a way out.
-pub struct Confirm<'a> {
+pub(crate) struct Confirm<'a> {
     pub title: &'a str,
     pub body: &'a [Line<'a>],
     pub action: &'a str,
@@ -128,7 +133,7 @@ const DETAIL_HEIGHT: i32 = 360;
 
 /// Cancel is focused and default. `done` runs exactly once: after the window
 /// is gone, or while it goes if something else destroyed it.
-pub fn confirm(
+pub(crate) fn confirm(
     parent: Option<&gtk::Window>,
     ask: &Confirm,
     done: impl FnOnce(bool) + 'static,
@@ -219,7 +224,7 @@ pub fn confirm(
     dlg
 }
 
-pub fn count_pill() -> gtk::Label {
+pub(crate) fn count_pill() -> gtk::Label {
     let l = gtk::Label::new(None);
     l.add_css_class("count-pill");
     l.set_visible(false);
@@ -227,7 +232,7 @@ pub fn count_pill() -> gtk::Label {
     l
 }
 
-pub fn set_count(pill: &gtk::Label, count: Option<usize>) {
+pub(crate) fn set_count(pill: &gtk::Label, count: Option<usize>) {
     match count {
         Some(n) => {
             pill.set_text(&n.to_string());
@@ -237,13 +242,13 @@ pub fn set_count(pill: &gtk::Label, count: Option<usize>) {
     }
 }
 
-pub fn present_focused(dlg: &gtk::Window, widget: &impl IsA<gtk::Widget>) {
+pub(crate) fn present_focused(dlg: &gtk::Window, widget: &impl IsA<gtk::Widget>) {
     dlg.present();
     widget.grab_focus();
 }
 
 #[track_caller]
-pub fn expect_item_child<T: IsA<gtk::Widget>>(item: &gtk::ListItem) -> Option<T> {
+pub(crate) fn expect_item_child<T: IsA<gtk::Widget>>(item: &gtk::ListItem) -> Option<T> {
     let child = item.child().and_downcast::<T>();
     if child.is_none() {
         eprintln!(
@@ -267,16 +272,16 @@ thread_local! {
 
 /// Held while something that must not be cut off runs: closing the window
 /// asks first.
-pub struct Unfinished(());
+pub(crate) struct Unfinished(());
 
 impl Unfinished {
     #[cfg(any(feature = "appimage", test))]
-    pub fn begin() -> Self {
+    pub(crate) fn begin() -> Self {
         UNFINISHED.with(|count| count.set(count.get() + 1));
         Self(())
     }
 
-    pub fn any() -> bool {
+    pub(crate) fn any() -> bool {
         UNFINISHED.with(std::cell::Cell::get) > 0
     }
 }
@@ -289,7 +294,7 @@ impl Drop for Unfinished {
 
 /// `run_async` for work that changes files, see `Unfinished`.
 #[cfg(feature = "appimage")]
-pub fn run_async_unfinished<T: Send + 'static>(
+pub(crate) fn run_async_unfinished<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     on_done: impl FnOnce(Result<T, String>) + 'static,
 ) {
@@ -307,7 +312,7 @@ pub fn run_async_unfinished<T: Send + 'static>(
 /// until `on_done` runs, so a skipped completion would leave it disabled
 /// forever. `on_done` is never called before `run_async` returns, so the
 /// caller may hold borrows while calling it.
-pub fn run_async<T: Send + 'static>(
+pub(crate) fn run_async<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     on_done: impl FnOnce(Result<T, String>) + 'static,
 ) {
@@ -322,6 +327,7 @@ pub fn run_async<T: Send + 'static>(
     if spawn_refused
         || std::thread::Builder::new()
             .spawn(move || {
+                // Fails only if the dialog is gone.
                 let _ = tx.send(work());
             })
             .is_err()
@@ -350,7 +356,7 @@ pub fn run_async<T: Send + 'static>(
 }
 
 /// Runs `cmd` to completion off the main thread (`run_async`).
-pub fn run_command_async(
+pub(crate) fn run_command_async(
     mut cmd: std::process::Command,
     on_done: impl FnOnce(Result<std::process::Output, String>) + 'static,
 ) {
@@ -361,7 +367,7 @@ pub fn run_command_async(
 }
 
 /// A cell holding one left-aligned, ellipsized label.
-pub fn label_cell(item: &gtk::ListItem) {
+pub(crate) fn label_cell(item: &gtk::ListItem) {
     let label = gtk::Label::new(None);
     label.set_xalign(0.0);
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);

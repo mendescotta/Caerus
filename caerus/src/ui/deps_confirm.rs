@@ -1,10 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::backend::package::PkgMark;
 use crate::backend::package_store::PackageStore;
 use crate::ui::dialog_util::{cancel_button_row, modal_window, present_focused, text_list_row};
 use gtk::prelude::*;
 use std::rc::Rc;
 
-pub fn confirm_install_deps(
+pub(crate) fn confirm_install_deps(
     parent: Option<&gtk::Window>,
     store: &PackageStore,
     pkgname: &str,

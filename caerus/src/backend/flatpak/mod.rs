@@ -39,7 +39,8 @@ pub struct FlatpakApp {
 }
 
 mod imp {
-    use super::*;
+    use super::{FlatpakApp, RefCell};
+    use glib::subclass::prelude::*;
 
     #[derive(Default)]
     pub struct FlatpakAppObject {

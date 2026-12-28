@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::backend::session::Session;
 use crate::ui::dialog_util::{close_button, modal_window, present_focused};
 use gtk::prelude::*;
@@ -183,7 +184,7 @@ fn populate_providers(inner: &Rc<Inner>, group: &str, candidates: &[(String, boo
     }
 }
 
-pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
+pub(crate) fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
     let (dlg, outer) = modal_window("Alternatives", parent, true, (520, 420), 8);
 
     let split = gtk::Box::new(gtk::Orientation::Horizontal, 10);

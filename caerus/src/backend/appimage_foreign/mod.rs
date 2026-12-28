@@ -255,8 +255,8 @@ pub fn scan(places: &Places, managed: &[PathBuf]) -> Result<Vec<ForeignAppImage>
                 .symlink_metadata()
                 .is_ok_and(|m| m.file_type().is_symlink());
             if let Some(real) = entry(&mut found, &path) {
-                if is_link {
-                    found.get_mut(&real).expect("just added").links.push(path);
+                if let Some(app) = found.get_mut(&real).filter(|_| is_link) {
+                    app.links.push(path);
                 }
             }
         }
@@ -268,7 +268,9 @@ pub fn scan(places: &Places, managed: &[PathBuf]) -> Result<Vec<ForeignAppImage>
         .collect::<Vec<_>>()
         .join("\n");
     for (real, launcher, contents) in launcher_entries {
-        let app = found.get_mut(&real).expect("added with its launcher");
+        let Some(app) = found.get_mut(&real) else {
+            continue;
+        };
         let hidden = is_hidden(&contents);
         // A menu launcher's name wins over a hidden handler's.
         if app.name.is_empty() || (!hidden && app.launchers.is_empty()) {
@@ -407,10 +409,12 @@ fn repoint_link(link: &Path, old: &Path, new: &Path) -> Result<(), String> {
     }
     let name = link.file_name().and_then(|n| n.to_str()).unwrap_or("link");
     let temp = link.with_file_name(format!(".{name}.caerus-{}", std::process::id()));
+    // Usually there is none; if one stays, making the link fails.
     let _ = std::fs::remove_file(&temp);
     std::os::unix::fs::symlink(new, &temp)
         .and_then(|()| std::fs::rename(&temp, link))
         .map_err(|e| {
+            // A left-over link does no harm.
             let _ = std::fs::remove_file(&temp);
             format!(
                 "could not point {} at {}: {e}",

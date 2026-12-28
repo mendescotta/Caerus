@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! App details from a Flatpak remote's AppStream data: what an app is, who
 //! makes it, its categories and its icon. Flatpak keeps this per remote, at
 //! `<installation>/appstream/<remote>/<arch>/active/`: `appstream.xml` and

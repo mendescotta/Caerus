@@ -287,7 +287,7 @@ fn run_action(inner: &Rc<Inner>, accept: bool) {
     });
 }
 
-pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
+pub(crate) fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
     let (dlg, outer) = modal_window("Configuration Files", parent, true, (900, 560), 8);
 
     let hint = gtk::Label::new(Some(

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Unifies privileged (`Transaction`, pkexec + `caerus-helper`) and
 //! unprivileged (`FlatpakSession`, user-scope `flatpak` subprocess) command
 //! execution behind one dyn-safe interface, so UI code (apply dialog, repo

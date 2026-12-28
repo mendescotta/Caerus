@@ -59,7 +59,10 @@ fn confirm_add_repo(
     confirm(parent, &ask, cb);
 }
 
-#[cfg_attr(feature = "apk", allow(dead_code))] // XBPS-only key pinning
+#[cfg_attr(
+    all(feature = "apk", not(test)),
+    expect(dead_code, reason = "only XBPS pins keys")
+)]
 fn fingerprint_from_log(line: &str) -> Option<String> {
     let (_, rest) = line.split_once("Fingerprint:")?;
     let fp = rest.trim().to_ascii_lowercase();
@@ -68,7 +71,7 @@ fn fingerprint_from_log(line: &str) -> Option<String> {
     valid.then_some(fp)
 }
 
-#[cfg_attr(feature = "apk", allow(dead_code))]
+#[cfg_attr(feature = "apk", expect(dead_code, reason = "only XBPS pins keys"))]
 fn trust_key_and_sync(inner: &Rc<Inner>, entry: &gtk::Entry, url: &str, fingerprint: &str) {
     let inner2 = inner.clone();
     let entry2 = entry.clone();
@@ -270,7 +273,7 @@ fn repo_row(row_box: gtk::Box) -> gtk::ListBoxRow {
     row
 }
 
-pub fn show(
+pub(crate) fn show(
     parent: Option<&gtk::Window>,
     session: &Rc<dyn Session>,
     on_changed: impl Fn() + 'static,

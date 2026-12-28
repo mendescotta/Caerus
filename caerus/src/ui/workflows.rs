@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Task pages layered over the existing package store and privileged actions.
 use super::catalog::CATALOG;
 use super::discover::Discover;
@@ -16,7 +17,7 @@ use std::rc::Rc;
 
 type PackageCallback = Rc<RefCell<Option<Box<dyn Fn(&str)>>>>;
 
-pub struct Workflows {
+pub(crate) struct Workflows {
     pub stack: gtk::Stack,
     pub navigation: gtk::Box,
     pub updates_button: gtk::ToggleButton,
@@ -30,7 +31,7 @@ pub struct Workflows {
 }
 
 impl Workflows {
-    pub fn new(
+    pub(crate) fn new(
         packages: &impl IsA<gtk::Widget>,
         flatpak: Option<FlatpakStore>,
         flatpak_system_session: Rc<dyn Session>,
@@ -137,11 +138,11 @@ impl Workflows {
     }
     /// Esc on the Discover tab; false when it is not shown or there was
     /// nothing to do.
-    pub fn store_escape(&self) -> bool {
+    pub(crate) fn store_escape(&self) -> bool {
         self.shows_discover() && self.discovery.handle_escape()
     }
     /// Focuses the search of the Discover tab; false when it is not shown.
-    pub fn focus_store_search(&self) -> bool {
+    pub(crate) fn focus_store_search(&self) -> bool {
         let shown = self.shows_discover();
         if shown {
             self.discovery.focus_search();
@@ -151,22 +152,22 @@ impl Workflows {
     fn shows_discover(&self) -> bool {
         self.stack.visible_child_name().as_deref() == Some("discover")
     }
-    pub fn connect_open_package(&self, callback: impl Fn(&str) + 'static) {
+    pub(crate) fn connect_open_package(&self, callback: impl Fn(&str) + 'static) {
         *self.open_package.borrow_mut() = Some(Box::new(callback));
     }
-    pub fn connect_upgrade(&self, callback: impl Fn(UpgradeRequest) + 'static) {
+    pub(crate) fn connect_upgrade(&self, callback: impl Fn(UpgradeRequest) + 'static) {
         self.updates.connect_upgrade(callback);
     }
-    pub fn sync_finished(&self, success: bool) {
+    pub(crate) fn sync_finished(&self, success: bool) {
         self.updates.sync_finished(success);
     }
-    pub fn set_loading(&self, loading: bool) {
+    pub(crate) fn set_loading(&self, loading: bool) {
         self.updates.set_loading(loading);
     }
-    pub fn load_error(&self, message: &str) {
+    pub(crate) fn load_error(&self, message: &str) {
         self.updates.show_error(message);
     }
-    pub fn refresh_packages(&self, packages: &[Package], candidate_warning: Option<&str>) {
+    pub(crate) fn refresh_packages(&self, packages: &[Package], candidate_warning: Option<&str>) {
         self.updates.set_packages(packages);
         if let Some(warning) = candidate_warning {
             self.updates.show_error(warning);
@@ -267,7 +268,7 @@ pub(super) fn run_store_escape(
     true
 }
 
-pub fn application_icon(package: &str) -> gtk::Image {
+pub(crate) fn application_icon(package: &str) -> gtk::Image {
     if let Some(icon) = CATALOG
         .iter()
         .find(|app| app.packages.contains(&package))

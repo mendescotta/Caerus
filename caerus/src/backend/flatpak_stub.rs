@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Stand-in for `backend::flatpak` when the `flatpak` feature is off, so
 //! callers (window, workflows) need no cfg of their own: the type
 //! exists and `flatpak_available()` always reports false, so `FlatpakStore`
