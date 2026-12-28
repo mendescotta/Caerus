@@ -61,15 +61,14 @@ pub enum Job {
 
 /// An install job's key: the repository and the feed entry, since one
 /// repository can publish several of the feed's products.
-pub fn repo_key(app: &HubApp) -> Option<String> {
-    app.github.as_ref().map(|(owner, repo)| {
-        format!(
-            "{}/{}#{}",
-            owner.to_lowercase(),
-            repo.to_lowercase(),
-            app.name
-        )
-    })
+pub fn repo_key(app: &HubApp) -> String {
+    let (owner, repo) = &app.github;
+    format!(
+        "{}/{}#{}",
+        owner.to_lowercase(),
+        repo.to_lowercase(),
+        app.name
+    )
 }
 
 /// A question whose safe answer, Cancel, is the default.

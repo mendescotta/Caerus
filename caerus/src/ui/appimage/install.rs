@@ -45,9 +45,7 @@ impl Actions {
         products: Vec<String>,
         parent: Option<&gtk::Window>,
     ) {
-        let (Some(key), Some((owner, repo))) = (repo_key(app), app.github.clone()) else {
-            return;
-        };
+        let (key, (owner, repo)) = (repo_key(app), app.github.clone());
         if matches!(self.job(&key), Some(Job::Running(_))) {
             return;
         }
@@ -132,7 +130,7 @@ impl Install {
         let candidates = product_assets(&candidate_assets(assets, arch), &self.app.name, &products);
         match candidates[..] {
             [] => {
-                let (owner, repo) = self.app.github.clone().unwrap_or_default();
+                let (owner, repo) = &self.app.github;
                 self.finish(Err(format!(
                     "The latest release has no AppImage for {arch}: \
                      see https://github.com/{owner}/{repo}/releases/latest"

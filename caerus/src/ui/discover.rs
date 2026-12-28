@@ -1596,8 +1596,7 @@ mod tests {
                 author: None,
                 license: None,
                 icon: None,
-                github: Some(("me".into(), name.into())),
-                project_url: None,
+                github: ("me".into(), name.into()),
             }
         }
 

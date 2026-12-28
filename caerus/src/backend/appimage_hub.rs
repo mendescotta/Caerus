@@ -28,10 +28,8 @@ pub struct HubApp {
     pub license: Option<String>,
     /// The first icon's path below the hub's `database/` directory.
     pub icon: Option<String>,
-    /// `(owner, repo)` of the app's GitHub repository, when the feed names
-    /// a valid one: only these can be installed.
-    pub github: Option<(String, String)>,
-    pub project_url: Option<String>,
+    /// `(owner, repo)` of the app's GitHub repository.
+    pub github: (String, String),
 }
 
 /// A feed string without NUL characters: JSON allows `\u0000`, but GTK
@@ -59,24 +57,18 @@ fn github_repo(url: &str) -> Option<(String, String)> {
         .then(|| (owner.to_owned(), repo.to_owned()))
 }
 
+/// `None` also for an app without a GitHub repository: it cannot be installed.
 fn parse_app(item: &serde_json::Value) -> Option<HubApp> {
     let name = text(item, "name")?;
     let links: &[serde_json::Value] = item
         .get("links")
         .and_then(|v| v.as_array())
         .map_or(&[], Vec::as_slice);
-    let link = |kind: &str| {
-        links
-            .iter()
-            .filter(|l| l.get("type").and_then(|t| t.as_str()) == Some(kind))
-            .filter_map(|l| text(l, "url"))
-            .next()
-    };
-    let github = link("GitHub").as_deref().and_then(github_repo);
-    let project_url = match &github {
-        Some((owner, repo)) => Some(format!("https://github.com/{owner}/{repo}")),
-        None => link("Download").filter(|url| url.starts_with("https://")),
-    };
+    let github = links
+        .iter()
+        .filter(|l| l.get("type").and_then(|t| t.as_str()) == Some("GitHub"))
+        .find_map(|l| text(l, "url"))?;
+    let github = github_repo(&github)?;
     let strings = |key: &str| -> Vec<String> {
         item.get(key)
             .and_then(|v| v.as_array())
@@ -101,7 +93,6 @@ fn parse_app(item: &serde_json::Value) -> Option<HubApp> {
         license: text(item, "license"),
         icon: strings("icons").into_iter().next(),
         github,
-        project_url,
         name,
     })
 }
@@ -514,12 +505,8 @@ pub fn fallback_source(
 
 /// Whether `a` and `b` name the same GitHub repository.
 pub fn same_repo(a: &HubApp, b: &HubApp) -> bool {
-    match (&a.github, &b.github) {
-        (Some((ao, ar)), Some((bo, br))) => {
-            ao.eq_ignore_ascii_case(bo) && ar.eq_ignore_ascii_case(br)
-        }
-        _ => false,
-    }
+    let ((a_owner, a_repo), (b_owner, b_repo)) = (&a.github, &b.github);
+    a_owner.eq_ignore_ascii_case(b_owner) && a_repo.eq_ignore_ascii_case(b_repo)
 }
 
 /// A product name as it shows up in file names: lowercase letters and
@@ -592,7 +579,7 @@ pub fn installed_app<'a>(
     products: &[&str],
     integrated: &'a [AppImageApp],
 ) -> Option<&'a AppImageApp> {
-    let (owner, repo) = app.github.as_ref()?;
+    let (owner, repo) = &app.github;
     integrated.iter().find(|installed| {
         matches!(
             parse_update_source(&installed.update_source),
@@ -669,10 +656,7 @@ pub fn prepare_install(
     release_assets: &[&str],
     progress: &dyn Fn(UpdateProgress),
 ) -> Result<PreparedInstall, String> {
-    let (owner, repo) = app
-        .github
-        .as_ref()
-        .ok_or("this app has no GitHub repository to install from")?;
+    let (owner, repo) = &app.github;
     let scratch = unique_scratch_dir("caerus-appimage-hub")
         .map_err(|e| format!("could not create a scratch directory: {e}"))?;
     let scratch = ScratchGuard(scratch);
@@ -721,13 +705,12 @@ mod tests {
             author: None,
             license: None,
             icon: None,
-            github: None,
-            project_url: None,
+            github: ("me".into(), name.into()),
         }
     }
 
     #[test]
-    fn parse_feed_reads_github_and_project_links() {
+    fn parse_feed_keeps_what_has_a_github_repository() {
         let apps = parse_feed(
             br#"{"items":[
                 {"name":"App","description":"An app","categories":["Utility"],"license":null,
@@ -741,25 +724,13 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        assert_eq!(apps.len(), 4);
-        assert_eq!(apps[0].github, Some(("me".into(), "app".into())));
-        assert_eq!(
-            apps[0].project_url.as_deref(),
-            Some("https://github.com/me/app")
-        );
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].github, ("me".into(), "app".into()));
         assert_eq!(apps[0].license, None);
         assert_eq!(apps[0].icon.as_deref(), Some("App/icons/a.png"));
         assert_eq!(apps[0].categories, ["Utility"]);
         // The first author with a name.
         assert_eq!(apps[0].author.as_deref(), Some("Ada"));
-        assert_eq!(apps[1].author, None);
-        assert_eq!(apps[1].github, None);
-        assert_eq!(
-            apps[1].project_url.as_deref(),
-            Some("https://example.com/dl")
-        );
-        assert_eq!(apps[2].github, None);
-        assert_eq!(apps[3].github, None);
     }
 
     #[test]
@@ -793,8 +764,11 @@ mod tests {
         // A multi-byte character near an ampersand must not split a slice.
         assert_eq!(plain_text("R&D — ünïcödé ✓"), "R&D — ünïcödé ✓");
         assert_eq!(plain_text("&—————"), "&—————");
-        let apps =
-            parse_feed(br#"{"items":[{"name":"A","description":"<p>Hi &amp; bye</p>"}]}"#).unwrap();
+        let apps = parse_feed(
+            br#"{"items":[{"name":"A","description":"<p>Hi &amp; bye</p>",
+                "links":[{"type":"GitHub","url":"me/a"}]}]}"#,
+        )
+        .unwrap();
         assert_eq!(apps[0].description, "Hi & bye");
     }
 
@@ -815,7 +789,7 @@ mod tests {
             br#"{"items":[
                 {"name":"Ap\u0000p","description":"<p>D\u0000esc &#0;</p>",
                  "categories":["Util\u0000ity","\u0000"],
-                 "links":[{"type":"Download","url":"https://e\u0000xample.com/dl"}]},
+                 "links":[{"type":"GitHub","url":"m\u0000e/app"}]},
                 {"name":"\u0000"}
             ]}"#,
         )
@@ -824,10 +798,7 @@ mod tests {
         assert_eq!(apps[0].name, "App");
         assert_eq!(apps[0].description, "Desc &#0;");
         assert_eq!(apps[0].categories, ["Utility"]);
-        assert_eq!(
-            apps[0].project_url.as_deref(),
-            Some("https://example.com/dl")
-        );
+        assert_eq!(apps[0].github, ("me".into(), "app".into()));
     }
 
     #[test]
@@ -859,7 +830,8 @@ mod tests {
         dir
     }
 
-    const ONE_APP_FEED: &[u8] = br#"{"items":[{"name":"App"}]}"#;
+    const ONE_APP_FEED: &[u8] =
+        br#"{"items":[{"name":"App","links":[{"type":"GitHub","url":"me/app"}]}]}"#;
 
     #[test]
     fn cache_dated_in_the_future_is_stale() {
@@ -965,8 +937,8 @@ printf '%s' '{"items":[{"name":"One","links":[{"type":"GitHub","url":"me/one"}]}
             None => std::env::remove_var("XDG_CACHE_HOME"),
         }
         let apps = apps.unwrap();
-        assert_eq!(apps.len(), 2);
-        assert_eq!(apps[0].github, Some(("me".into(), "one".into())));
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].github, ("me".into(), "one".into()));
         assert!(matches!(cached, Cached::Fresh(ref saved, _) if *saved == apps));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1173,13 +1145,12 @@ printf '%s' '{"items":[{"name":"One","links":[{"type":"GitHub","url":"me/one"}]}
             ..Default::default()
         }];
         let hub = HubApp {
-            github: Some(("me".into(), "app".into())),
+            github: ("me".into(), "app".into()),
             ..app("App", "", &[])
         };
         assert!(installed_app(&hub, &["App"], &integrated).is_some());
-        assert!(installed_app(&app("App", "", &[]), &["App"], &integrated).is_none());
         let other = HubApp {
-            github: Some(("me".into(), "other".into())),
+            github: ("me".into(), "other".into()),
             ..app("Other", "", &[])
         };
         assert!(installed_app(&other, &["Other"], &integrated).is_none());
@@ -1240,7 +1211,7 @@ printf '%s' '{"items":[{"name":"One","links":[{"type":"GitHub","url":"me/one"}]}
             ..Default::default()
         }];
         let hub = |name: &str| HubApp {
-            github: Some(("me".into(), "apps".into())),
+            github: ("me".into(), "apps".into()),
             ..app(name, "", &[])
         };
         assert!(installed_app(&hub("Converter432Hz"), &products, &integrated).is_some());
@@ -1273,7 +1244,7 @@ printf '%s' '{"items":[{"name":"One","links":[{"type":"GitHub","url":"me/one"}]}
         served.release.revision = "9@t".into();
         served.release.download_url = format!("file://{}", fixture.display());
         let hub = HubApp {
-            github: Some(("me".into(), "app".into())),
+            github: ("me".into(), "app".into()),
             ..app("Hub App", "", &[])
         };
 

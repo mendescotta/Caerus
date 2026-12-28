@@ -30,16 +30,11 @@ struct StoreApp {
     hub: Option<Rc<HubApp>>,
 }
 
-/// A catalogue entry by its repository, or by its name when it has none.
-fn hub_key(app: &HubApp) -> String {
-    repo_key(app).unwrap_or_else(|| app.name.clone())
-}
-
 impl StoreApp {
     fn key(&self) -> AppKey {
         match (&self.installed, &self.hub) {
             (Some(app), _) => AppKey::Installed(app.desktop_path.clone()),
-            (None, hub) => AppKey::Catalogue(hub.as_deref().map(hub_key).unwrap_or_default()),
+            (None, hub) => AppKey::Catalogue(hub.as_deref().map(repo_key).unwrap_or_default()),
         }
     }
 
@@ -121,7 +116,7 @@ fn store_apps(
         .into_iter()
         .map(|app| {
             let by_origin = origin(&app)
-                .and_then(|key| catalogue.iter().find(|hub| hub_key(hub) == key).cloned());
+                .and_then(|key| catalogue.iter().find(|hub| repo_key(hub) == key).cloned());
             StoreApp {
                 hub: by_origin.or_else(|| hub_for(catalogue, &app)),
                 installed: Some(app),
@@ -130,11 +125,11 @@ fn store_apps(
         .collect();
     let taken: HashSet<_> = apps
         .iter()
-        .filter_map(|app| app.hub.as_deref().map(hub_key))
+        .filter_map(|app| app.hub.as_deref().map(repo_key))
         .collect();
     let rest = catalogue
         .iter()
-        .filter(|hub| !taken.contains(&hub_key(hub)));
+        .filter(|hub| !taken.contains(&repo_key(hub)));
     apps.extend(rest.map(|hub| StoreApp {
         installed: None,
         hub: Some(hub.clone()),
@@ -158,10 +153,8 @@ fn developer(app: &HubApp) -> String {
     if !app.categories.is_empty() {
         return app.categories.join(", ");
     }
-    match &app.github {
-        Some((owner, repo)) => format!("{owner}/{repo}"),
-        None => "AppImageHub".to_string(),
-    }
+    let (owner, repo) = &app.github;
+    format!("{owner}/{repo}")
 }
 
 fn update_source_label(update_source: &str) -> String {
@@ -445,7 +438,7 @@ impl AppImageSource {
             .iter()
             .map(|app| {
                 if let (Some(installed), Some(hub)) = (&app.installed, &app.hub) {
-                    seen.insert(installed.desktop_path.clone(), hub_key(hub));
+                    seen.insert(installed.desktop_path.clone(), repo_key(hub));
                 }
                 let status = app.installed.as_ref().map(|app| self.actions.status(app));
                 app.entry(status.as_ref())
@@ -465,7 +458,7 @@ impl AppImageSource {
         let listed = self.listed.borrow();
         let app = listed
             .iter()
-            .find(|app| app.hub.as_deref().is_some_and(|app| hub_key(app) == hub))?;
+            .find(|app| app.hub.as_deref().is_some_and(|app| repo_key(app) == hub))?;
         Some(OfferKey::AppImage(app.key()))
     }
 
@@ -499,7 +492,9 @@ impl AppImageSource {
             (None, None) => {}
         }
         add_tiles(page, &app, shown.category);
-        add_links(page, app.hub.as_deref());
+        if let Some((owner, repo)) = app.hub.as_deref().map(|hub| &hub.github) {
+            page.set_links(&[(&format!("https://github.com/{owner}/{repo}"), "GitHub")]);
+        }
         true
     }
 
@@ -576,9 +571,7 @@ impl AppImageSource {
     }
 
     fn show_install(self: &Rc<Self>, page: &AppPage, hub: &Rc<HubApp>) {
-        // Without a repository only the project's page can be opened.
-        let Some(key) = repo_key(hub) else { return };
-        let job = self.actions.job(&key);
+        let job = self.actions.job(&repo_key(hub));
         let label = match &job {
             Some(Job::Failed(message)) => {
                 page.set_note(message, true);
@@ -636,11 +629,9 @@ fn add_tiles(page: &AppPage, app: &StoreApp, category: &str) {
             "Installed version",
         );
     }
-    let repo = app.hub.as_ref().and_then(|app| app.github.as_ref());
-    let source = match (&app.installed, repo) {
-        (Some(app), _) => update_source_label(&app.update_source),
-        (None, Some((owner, repo))) => format!("GitHub · {owner}/{repo}"),
-        (None, None) => "AppImageHub".to_string(),
+    let source = match (&app.installed, app.hub.as_deref()) {
+        (None, Some(HubApp { github, .. })) => format!("GitHub · {}/{}", github.0, github.1),
+        (app, _) => update_source_label(app.as_ref().map_or("", |app| &app.update_source)),
     };
     add("network-server-symbolic", &source, "Source");
     let license = app.hub.as_ref().and_then(|app| app.license.as_deref());
@@ -650,22 +641,6 @@ fn add_tiles(page: &AppPage, app: &StoreApp, category: &str) {
     if app.hub.is_some() {
         add(category_icon(category), category, "Category");
     }
-}
-
-fn add_links(page: &AppPage, hub: Option<&HubApp>) {
-    let Some(hub) = hub else { return };
-    let github = hub
-        .github
-        .as_ref()
-        .map(|(owner, repo)| format!("https://github.com/{owner}/{repo}"));
-    let links: Vec<_> = [
-        (hub.project_url.as_deref(), "Website"),
-        (github.as_deref(), "GitHub"),
-    ]
-    .into_iter()
-    .filter_map(|(url, label)| Some((url?, label)))
-    .collect();
-    page.set_links(&links);
 }
 
 #[cfg(test)]
@@ -689,7 +664,7 @@ impl AppImageSource {
 mod tests {
     use super::*;
 
-    fn hub(github: Option<(&str, &str)>) -> HubApp {
+    fn hub(repo: &str) -> HubApp {
         HubApp {
             name: "App".into(),
             description: String::new(),
@@ -697,20 +672,18 @@ mod tests {
             author: None,
             license: None,
             icon: None,
-            github: github.map(|(o, r)| (o.into(), r.into())),
-            project_url: None,
+            github: ("me".into(), repo.into()),
         }
     }
 
     #[test]
     fn cards_name_the_author_or_the_categories_or_the_repository() {
-        let mut app = hub(Some(("me", "app")));
+        let mut app = hub("app");
         assert_eq!(developer(&app), "me/app");
         app.categories = vec!["Graphics".into(), "Utility".into()];
         assert_eq!(developer(&app), "Graphics, Utility");
         app.author = Some("Ada".into());
         assert_eq!(developer(&app), "Ada");
-        assert_eq!(developer(&hub(None)), "AppImageHub");
     }
 
     fn installed(name: &str, source: &str) -> AppImageApp {
@@ -725,7 +698,7 @@ mod tests {
     fn catalogue(names: &[&str]) -> Vec<Rc<HubApp>> {
         let entry = |name: &&str| HubApp {
             name: (*name).into(),
-            ..hub(Some(("me", name)))
+            ..hub(name)
         };
         names.iter().map(entry).map(Rc::new).collect()
     }
