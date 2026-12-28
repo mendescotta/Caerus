@@ -592,14 +592,48 @@ impl FlatpakStore {
         store
     }
 
+    /// A store without a worker, for tests: `answer` ends its loads.
+    #[cfg(test)]
+    pub fn fixture() -> Self {
+        let (reload, requests) = mpsc::channel();
+        std::mem::forget(requests);
+        Self {
+            inner: Rc::new(Inner {
+                list: gio::ListStore::new::<FlatpakAppObject>(),
+                scheduler: RefCell::default(),
+                error: RefCell::default(),
+                warnings: RefCell::default(),
+                scope: Cell::new(FlatpakScope::System),
+                reload,
+                on_update: RefCell::default(),
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn answer(&self, result: Result<Vec<FlatpakApp>, &str>) {
+        self.inner.scheduler.replace(LoadScheduler::default());
+        self.inner
+            .error
+            .replace(result.clone().err().map(str::to_string));
+        if let Ok(apps) = result {
+            let apps: Vec<_> = apps.into_iter().map(FlatpakAppObject::new).collect();
+            self.inner.list.splice(0, self.inner.list.n_items(), &apps);
+        }
+        notify(&self.inner);
+    }
+
     pub fn list(&self) -> gio::ListStore {
         self.inner.list.clone()
     }
 
     /// Switches which installation (user vs. system) subsequent loads query,
-    /// and reloads immediately against the new scope.
+    /// and reloads immediately against the new scope. The other installation's
+    /// apps go at once: an action on them would now act on this one.
     pub fn set_scope(&self, scope: FlatpakScope) {
-        self.inner.scope.set(scope);
+        if self.inner.scope.replace(scope) != scope {
+            self.inner.list.remove_all();
+        }
         self.load_async();
     }
 

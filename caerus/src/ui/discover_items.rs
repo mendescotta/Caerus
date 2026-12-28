@@ -166,7 +166,7 @@ fn source_order(entry: &Entry, on: &[Source]) -> Option<Source> {
     offers_on(entry, on).map(|offer| offer.key.source()).min()
 }
 
-/// Exact name first, then name prefix, name part, and summary or category. A
+/// Exact name first, then name prefix, name part, and summary, category or Flatpak ID. A
 /// System offer's package name counts as a name, though not as a prefix.
 pub fn search<'a>(entries: &'a [Entry], on: &[Source], query: &str) -> Vec<&'a Entry> {
     let query = query.trim().to_lowercase();
@@ -189,6 +189,10 @@ pub fn search<'a>(entries: &'a [Entry], on: &[Source], query: &str) -> Vec<&'a E
                 2
             } else if entry.summary.to_lowercase().contains(&query)
                 || entry.category.to_lowercase().contains(&query)
+                || offers_on(entry, on).any(|offer| match &offer.key {
+                    OfferKey::Flatpak(key) => key.id.to_lowercase().contains(&query),
+                    _ => false,
+                })
             {
                 3
             } else {
@@ -498,10 +502,7 @@ mod tests {
         let mut web = system("GNOME Web");
         web.offers = vec![
             offer(OfferKey::System("epiphany".into()), false),
-            offer(
-                flatpak_key("org.gnome.Epiphany", "flathub", "stable"),
-                false,
-            ),
+            offer(flatpak_key("org.gnome.Browser", "flathub", "stable"), false),
         ];
         let entries = [system("Epiphany Tools"), system("My Epiphany"), web];
         assert_eq!(
@@ -515,6 +516,7 @@ mod tests {
         assert_eq!(search(&entries, &ALL, "piphan").len(), 3);
         // The package name belongs to the System offer only.
         assert!(search(&entries[2..], &[Source::Flatpak], "epiphany").is_empty());
+        assert_eq!(search(&entries, &ALL, "org.gnome.browser").len(), 1);
     }
 
     #[test]

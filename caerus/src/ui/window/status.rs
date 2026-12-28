@@ -73,9 +73,9 @@ pub(super) fn update_status_bar(state: &Rc<WindowState>) {
             "{upgradable} updates available. {held_back} held back. {marked} marked."
         ));
     } else if page.as_deref() == Some("discover") {
-        state.status_label.set_text(&format!(
-            "Applications from enabled repositories. {marked} marked."
-        ));
+        state
+            .status_label
+            .set_text(&format!("Applications from every source. {marked} marked."));
     } else if state.pkg_list.has_active_filters() {
         let (total, installed, not_installed) = state.pkg_list.visible_counts();
         state.status_label.set_text(&format!(

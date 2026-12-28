@@ -20,12 +20,12 @@ pub(super) fn actions_blocked(state: &WindowState) -> bool {
 /// window's own actions, so they obey the same busy rules: refused while a
 /// sync, reload or transaction runs, and blocking those while they run.
 pub(super) fn wire_flatpak_guard(state: &Rc<WindowState>) {
-    let Some(page) = &state.workflows.flatpak_page else {
+    let Some(source) = &state.workflows.flatpak else {
         return;
     };
     let for_begin = Rc::downgrade(state);
     let for_end = Rc::downgrade(state);
-    page.guard_system_actions(
+    source.guard_system_actions(
         move || {
             let Some(state) = for_begin.upgrade() else {
                 return false;
