@@ -2,7 +2,6 @@
 
 use super::about::show_about_dialog;
 use super::WindowState;
-use crate::ui::theme::{self, BuiltinTheme, ColorScheme};
 use gtk::prelude::*;
 use std::rc::Rc;
 
@@ -61,47 +60,6 @@ fn switch_row(label: &str, accel: Option<&str>) -> (gtk::Box, gtk::Switch) {
     let switch = gtk::Switch::new();
     let row = switch_row_with(&switch, label, accel);
     (row, switch)
-}
-
-/// A settings row backed by a `gtk::DropDown` over a small enumerable choice
-/// (color scheme, theme): the caller supplies the option labels, the
-/// currently-selected index, and what to do when a new index is picked.
-fn appearance_dropdown(
-    label: &str,
-    tooltip: &str,
-    labels: &[&str],
-    selected: u32,
-    on_change: impl Fn(u32) + 'static,
-) -> gtk::Box {
-    let dropdown = gtk::DropDown::from_strings(labels);
-    dropdown.set_selected(selected);
-    dropdown.set_tooltip_text(Some(tooltip));
-    dropdown.connect_selected_notify(move |dd| on_change(dd.selected()));
-    dropdown_row(label, &dropdown)
-}
-
-fn apply_appearance(state: &WindowState) {
-    theme::apply(
-        state.color_scheme.get(),
-        state.theme.get(),
-        state.desktop_accent.get(),
-    );
-}
-
-fn dropdown_row(label: &str, dropdown: &gtk::DropDown) -> gtk::Box {
-    dropdown.update_property(&[gtk::accessible::Property::Label(label)]);
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    row.set_margin_start(8);
-    row.set_margin_end(8);
-    row.set_margin_top(3);
-    row.set_margin_bottom(3);
-    let l = gtk::Label::new(Some(label));
-    l.set_xalign(0.0);
-    l.set_hexpand(true);
-    row.append(&l);
-    dropdown.set_valign(gtk::Align::Center);
-    row.append(dropdown);
-    row
 }
 
 pub(super) fn populate_menu_popover(state: &Rc<WindowState>) {
@@ -279,57 +237,6 @@ pub(super) fn populate_menu_popover(state: &Rc<WindowState>) {
     }
     settings.append(&auto_close_row);
 
-    settings.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    let appearance = gtk::Label::new(Some("Appearance"));
-    appearance.add_css_class("section-header");
-    appearance.set_xalign(0.0);
-    appearance.set_margin_start(8);
-    settings.append(&appearance);
-    {
-        let labels: Vec<&str> = BuiltinTheme::ALL.iter().map(|t| t.label()).collect();
-        let weak = Rc::downgrade(state);
-        settings.append(&appearance_dropdown(
-            "Theme",
-            "System keeps the desktop's GTK theme. Caerus replaces it with a built-in \
-             green theme.",
-            &labels,
-            state.theme.get().index(),
-            move |index| {
-                let Some(state) = weak.upgrade() else { return };
-                state.theme.set(BuiltinTheme::from_index(index));
-                apply_appearance(&state);
-            },
-        ));
-        let (accent_row, sw_accent) = switch_row("Use desktop accent colour", None);
-        accent_row.set_tooltip_text(Some(
-            "With the Caerus theme, take the accent colour from the desktop (your GTK 4 \
-             colours or the system accent setting) instead of the built-in green. Colours \
-             that would be hard to read are adjusted or ignored.",
-        ));
-        sw_accent.set_active(state.desktop_accent.get());
-        let weak = Rc::downgrade(state);
-        sw_accent.connect_active_notify(move |sw| {
-            let Some(state) = weak.upgrade() else { return };
-            state.desktop_accent.set(sw.is_active());
-            apply_appearance(&state);
-        });
-        settings.append(&accent_row);
-    }
-    {
-        let labels: Vec<&str> = ColorScheme::ALL.iter().map(|s| s.label()).collect();
-        let weak = Rc::downgrade(state);
-        settings.append(&appearance_dropdown(
-            "Color scheme",
-            "System follows the desktop's light or dark preference.",
-            &labels,
-            state.color_scheme.get().index(),
-            move |index| {
-                let Some(state) = weak.upgrade() else { return };
-                state.color_scheme.set(ColorScheme::from_index(index));
-                apply_appearance(&state);
-            },
-        ));
-    }
     stack.add_named(&settings, Some("settings"));
 
     let shortcuts = gtk::Box::new(gtk::Orientation::Vertical, 2);

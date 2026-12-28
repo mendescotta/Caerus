@@ -30,7 +30,6 @@ use crate::backend::transaction::Transaction;
 use crate::ui::detail_pane::DetailPane;
 use crate::ui::filter_sidebar::FilterSidebar;
 use crate::ui::package_list::PackageList;
-use crate::ui::theme::{self, BuiltinTheme, ColorScheme};
 use busy::wire_flatpak_guard;
 use external_changes::start_db_watch;
 use geometry::WindowGeometry;
@@ -82,9 +81,6 @@ struct WindowState {
 
     search_name_only_default: std::cell::Cell<bool>,
     auto_close_on_success: std::cell::Cell<bool>,
-    color_scheme: Cell<ColorScheme>,
-    theme: Cell<BuiltinTheme>,
-    desktop_accent: Cell<bool>,
     flatpak_scope: Rc<Cell<crate::backend::flatpak_session::FlatpakScope>>,
     action_busy: Cell<bool>,
     /// A repository SYNC is in flight. Marks stay editable, but nothing may
@@ -128,12 +124,6 @@ fn build_window_state(
     window.set_default_size(geometry.width, geometry.height);
 
     install_css(&window);
-    theme::apply(
-        geometry.color_scheme,
-        geometry.theme,
-        geometry.desktop_accent,
-    );
-    theme::style_toplevel(&window);
     ensure_icon_theme_fallback(&window);
 
     let header = Header::new(geometry.detail_pane_visible);
@@ -272,9 +262,6 @@ fn build_window_state(
         sync_at_launch: std::cell::Cell::new(geometry.sync_at_launch),
         search_name_only_default: std::cell::Cell::new(geometry.search_name_only_default),
         auto_close_on_success: std::cell::Cell::new(geometry.auto_close_on_success),
-        color_scheme: Cell::new(geometry.color_scheme),
-        theme: Cell::new(geometry.theme),
-        desktop_accent: Cell::new(geometry.desktop_accent),
         flatpak_scope,
         action_busy: Cell::new(false),
         syncing: Cell::new(false),

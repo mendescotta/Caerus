@@ -593,7 +593,6 @@ mod tests {
             assert_eq!(list.visible_counts().0, 0);
             list.set_search("");
             assert_eq!(list.visible_counts().0, 3);
-            crate::ui::theme::smoke_test_theme_switching();
             crate::ui::toast::smoke_test_toasts();
             crate::ui::updates_page::smoke_test_rows();
             crate::ui::detail_pane::smoke_test_metadata_replies();

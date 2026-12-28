@@ -1,4 +1,3 @@
-pub mod accent;
 pub mod alternatives_dialog;
 #[cfg(feature = "appimage")]
 pub mod appimage_hub_view;
@@ -40,7 +39,6 @@ pub mod remove_confirm;
 pub mod repo_manager;
 pub mod restart_card;
 mod store_parts;
-pub mod theme;
 pub mod toast;
 pub mod updates_page;
 pub mod vkpurge_dialog;
