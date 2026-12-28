@@ -32,7 +32,7 @@ pub struct FlatpakKey {
 }
 
 /// Which AppImage: an installed one by its desktop file, else a catalogue one
-/// by its repository key, or its name when it has none.
+/// by its repository key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppKey {
     Installed(PathBuf),

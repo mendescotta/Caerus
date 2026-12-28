@@ -3,7 +3,9 @@
 use super::catalog::{category_icon, CATEGORIES, FEATURED};
 use super::discover_appimage::{show_icon, AppImageSource};
 use super::discover_flatpak::FlatpakSource;
-use super::discover_items::{default_offer, installed, merge, search, Entry, Icon, OfferKey};
+use super::discover_items::{
+    default_offer, installed, merge, search, Entry, Icon, OfferKey, Source,
+};
 use super::discover_system::{set_package_icon, OpenPackage, SystemSource};
 use super::store_parts::{
     card_button, card_grid, category_tile, clamped, clear_flow, clear_icon_tile, grid, heading,
@@ -593,10 +595,13 @@ fn render_explore(inner: &Rc<Inner>) {
 }
 
 fn recommendations(entries: &[Entry]) -> Vec<&Entry> {
-    let mut picks: Vec<&Entry> = FEATURED
+    // Anyone can add an AppImage to the catalogue under a well-known name.
+    let entries: Vec<_> = entries
         .iter()
-        .filter_map(|name| entries.iter().find(|entry| entry.name == *name))
+        .filter(|entry| first_key(entry).is_some_and(|key| key.source() != Source::AppImage))
         .collect();
+    let featured = |name: &&str| entries.iter().find(|entry| entry.name == *name);
+    let mut picks: Vec<&Entry> = FEATURED.iter().filter_map(featured).copied().collect();
     // Top up from each section so a sparse repository still gets a full front page.
     for category in CATEGORIES {
         if picks.len() >= MAX_RECOMMENDED {
@@ -763,6 +768,32 @@ fn focused_position(parent: &gtk::Box) -> Option<u32> {
     u32::try_from(position).ok()
 }
 
+/// The label of the focused button in `parent`.
+fn focused_label(parent: &gtk::Box) -> Option<glib::GString> {
+    parent
+        .focus_child()?
+        .downcast::<gtk::Button>()
+        .ok()?
+        .label()
+}
+
+/// Focuses the button with `label`: others can come and go before it. When
+/// its label changed, the one at `position`.
+fn focus_button(parent: &gtk::Box, label: Option<&str>, position: Option<u32>) {
+    let children = parent.observe_children();
+    let same = children
+        .iter::<glib::Object>()
+        .flatten()
+        .filter_map(|child| child.downcast::<gtk::Button>().ok())
+        .find(|button| label.is_some() && button.label().as_deref() == label);
+    match same {
+        Some(button) => {
+            button.grab_focus();
+        }
+        None => focus_position(parent, position),
+    }
+}
+
 fn focus_position(parent: &gtk::Box, position: Option<u32>) {
     let child = position.and_then(|position| parent.observe_children().item(position));
     if let Some(child) = child.and_downcast::<gtk::Widget>() {
@@ -775,9 +806,10 @@ fn fill_app_page(inner: &Rc<Inner>) {
     // Its widgets are made anew; the focus stays on the same one.
     let on_offer = focused_position(&page.offers);
     let on_action = focused_position(&page.actions);
+    let action = focused_label(&page.actions);
     if fill_shown(inner) {
         focus_position(&page.offers, on_offer);
-        focus_position(&page.actions, on_action);
+        focus_button(&page.actions, action.as_deref(), on_action);
     } else {
         // A reload can take the app away; go back where the user came from,
         // as the Back button would.
@@ -1574,6 +1606,7 @@ mod tests {
         use super::*;
         use crate::backend::appimage::{AppImageApp, InstallIdentity};
         use crate::backend::appimage_hub::HubApp;
+        use crate::backend::appimage_update::{Release, UpdateCheck};
 
         fn installed(name: &str, version: &str) -> AppImageApp {
             let me = std::env::current_exe().unwrap();
@@ -1667,6 +1700,89 @@ mod tests {
                 open(inner, "Own");
                 set(Vec::new());
                 assert_eq!(page(inner), "explore");
+            });
+        }
+
+        fn update() -> UpdateCheck {
+            UpdateCheck::Available(Release {
+                tag: String::new(),
+                download_url: String::new(),
+                revision: String::new(),
+                sha256: None,
+                size: None,
+            })
+        }
+
+        #[test]
+        #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+        fn the_focus_stays_on_its_button_when_update_comes_and_goes() {
+            crate::ui::run_on_gtk_thread(|| {
+                let (discover, source) = setup();
+                let inner = &discover.inner;
+                let _window = in_window(&discover);
+                let app = installed("Tiled", "1");
+                source.set_for_test(Vec::new(), vec![app.clone()]);
+                open(inner, "Tiled");
+                let actions = &inner.pages.app.actions;
+                let focused = || {
+                    let button = actions.focus_child().and_downcast::<gtk::Button>();
+                    button.and_then(|button| button.label()).unwrap_or_default()
+                };
+                let options = actions.observe_children().item(2);
+                options.and_downcast::<gtk::Button>().unwrap().grab_focus();
+                assert_eq!(focused(), "Launch Options…");
+                source.checked_for_test(&app, update());
+                assert_eq!(buttons(inner)[1], "Update");
+                assert_eq!(focused(), "Launch Options…");
+                source.checked_for_test(&app, UpdateCheck::UpToDate);
+                assert_eq!(buttons(inner), INSTALLED);
+                assert_eq!(focused(), "Launch Options…");
+            });
+        }
+
+        #[test]
+        #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+        fn an_app_being_updated_can_only_be_opened() {
+            crate::ui::run_on_gtk_thread(|| {
+                let (discover, source) = setup();
+                let app = installed("Tiled", "1");
+                source.set_for_test(Vec::new(), vec![app.clone()]);
+                open(&discover.inner, "Tiled");
+                source.updating_for_test(&app);
+                let children = discover.inner.pages.app.actions.observe_children();
+                let usable: Vec<_> = (0..children.n_items())
+                    .filter_map(|i| children.item(i).and_downcast::<gtk::Button>())
+                    .filter(gtk::Button::is_sensitive)
+                    .filter_map(|button| button.label())
+                    .collect();
+                assert_eq!(usable, ["Open"]);
+            });
+        }
+
+        #[test]
+        #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+        fn removing_one_of_two_copies_leaves_the_page() {
+            crate::ui::run_on_gtk_thread(|| {
+                let (discover, source) = setup();
+                let inner = &discover.inner;
+                let copy = AppImageApp {
+                    desktop_path: "/nonexistent/copy.desktop".into(),
+                    ..installed("One", "2")
+                };
+                source.set_for_test(vec![hub("One")], vec![installed("One", "1"), copy.clone()]);
+                open(inner, "One");
+                source.set_for_test(vec![hub("One")], vec![copy]);
+                assert_eq!(page(inner), "explore");
+            });
+        }
+
+        #[test]
+        #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+        fn the_catalogue_is_not_recommended() {
+            crate::ui::run_on_gtk_thread(|| {
+                let (discover, source) = setup();
+                source.set_for_test(vec![hub(FEATURED[0]), hub("Game")], Vec::new());
+                assert_eq!(recommendations(&discover.inner.entries.borrow()).len(), 0);
             });
         }
 

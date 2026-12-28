@@ -90,19 +90,29 @@ fn products(catalogue: &[Rc<HubApp>], app: &HubApp) -> Vec<String> {
     names
 }
 
-/// The catalogue entry `app` updates from.
+/// The catalogue entry `app` updates from. Several can fit when they share a
+/// repository: the one with the app's own name wins.
 fn hub_for(catalogue: &[Rc<HubApp>], app: &AppImageApp) -> Option<Rc<HubApp>> {
-    let app = std::slice::from_ref(app);
-    let found = catalogue.iter().find(|hub| {
-        // Finding a repository's products scans the whole catalogue: only do
-        // it for the app's own. With none named, any install matches.
-        installed_app(hub, &[], app).is_some() && {
-            let products = products(catalogue, hub);
-            let products: Vec<_> = products.iter().map(String::as_str).collect();
-            installed_app(hub, &products, app).is_some()
-        }
-    });
-    found.cloned()
+    let UpdateSource::GitHub { owner, repo, .. } = parse_update_source(&app.update_source) else {
+        return None;
+    };
+    let siblings: Vec<_> = catalogue
+        .iter()
+        .filter(|hub| hub.github.0.eq_ignore_ascii_case(&owner))
+        .filter(|hub| hub.github.1.eq_ignore_ascii_case(&repo))
+        .collect();
+    let products: Vec<_> = siblings.iter().map(|hub| hub.name.as_str()).collect();
+    let app_only = std::slice::from_ref(app);
+    siblings
+        .iter()
+        .filter(|hub| installed_app(hub, &products, app_only).is_some())
+        .min_by_key(|hub| {
+            (
+                hub.name != app.name,
+                !hub.name.eq_ignore_ascii_case(&app.name),
+            )
+        })
+        .map(|hub| Rc::clone(hub))
 }
 
 /// Every installed app once, then every catalogue entry that is not
@@ -123,13 +133,13 @@ fn store_apps(
             }
         })
         .collect();
+    // Some apps are in the catalogue twice, as "Name" and "name".
+    let key = |hub: &HubApp| repo_key(hub).to_lowercase();
     let taken: HashSet<_> = apps
         .iter()
-        .filter_map(|app| app.hub.as_deref().map(repo_key))
+        .filter_map(|app| app.hub.as_deref().map(key))
         .collect();
-    let rest = catalogue
-        .iter()
-        .filter(|hub| !taken.contains(&repo_key(hub)));
+    let rest = catalogue.iter().filter(|hub| !taken.contains(&key(hub)));
     apps.extend(rest.map(|hub| StoreApp {
         installed: None,
         hub: Some(hub.clone()),
@@ -259,6 +269,9 @@ pub struct AppImageSource {
     catalogue: RefCell<Vec<Rc<HubApp>>>,
     /// What `entries` last listed.
     listed: RefCell<Vec<StoreApp>>,
+    /// What `entries` last returned, until something changes: it is asked
+    /// again after every package mark.
+    unchanged: RefCell<Option<Vec<Entry>>>,
     /// The catalogue entry of every install seen, to follow a removed one.
     seen: RefCell<HashMap<PathBuf, String>>,
     loading: Cell<bool>,
@@ -315,6 +328,7 @@ impl AppImageSource {
                 actions,
                 catalogue: RefCell::default(),
                 listed: RefCell::default(),
+                unchanged: RefCell::default(),
                 seen: RefCell::default(),
                 loading: Cell::new(false),
                 error: RefCell::default(),
@@ -344,6 +358,7 @@ impl AppImageSource {
     }
 
     fn notify(&self) {
+        self.unchanged.take();
         let message = self.actions.message();
         let error = self.error.borrow().clone();
         let empty = self.catalogue.borrow().is_empty();
@@ -430,34 +445,43 @@ impl AppImageSource {
     }
 
     pub fn entries(&self) -> Vec<Entry> {
+        if let Some(entries) = &*self.unchanged.borrow() {
+            return entries.clone();
+        }
         let apps = store_apps(&self.catalogue.borrow(), self.actions.apps(), |app| {
             self.actions.origin(app)
         });
         let mut seen = self.seen.borrow_mut();
-        let entries = apps
+        let entries: Vec<_> = apps
             .iter()
             .map(|app| {
-                if let (Some(installed), Some(hub)) = (&app.installed, &app.hub) {
-                    seen.insert(installed.desktop_path.clone(), repo_key(hub));
+                if let Some(installed) = &app.installed {
+                    let path = installed.desktop_path.clone();
+                    match &app.hub {
+                        Some(hub) => seen.insert(path, repo_key(hub)),
+                        None => seen.remove(&path),
+                    };
                 }
                 let status = app.installed.as_ref().map(|app| self.actions.status(app));
                 app.entry(status.as_ref())
             })
             .collect();
         self.listed.replace(apps);
+        self.unchanged.replace(Some(entries.clone()));
         entries
     }
 
     /// The same app under the key it has now, after it was installed or
-    /// removed.
+    /// removed. Another copy of a removed app is not the same.
     pub(super) fn follow(&self, key: &AppKey) -> Option<OfferKey> {
-        let hub = match key {
-            AppKey::Catalogue(hub) => hub.clone(),
-            AppKey::Installed(path) => self.seen.borrow().get(path)?.clone(),
+        let (hub, was_installed) = match key {
+            AppKey::Catalogue(hub) => (hub.clone(), false),
+            AppKey::Installed(path) => (self.seen.borrow().get(path)?.clone(), true),
         };
         let listed = self.listed.borrow();
         let app = listed
             .iter()
+            .filter(|app| app.installed.is_some() != was_installed)
             .find(|app| app.hub.as_deref().is_some_and(|app| repo_key(app) == hub))?;
         Some(OfferKey::AppImage(app.key()))
     }
@@ -655,6 +679,14 @@ impl AppImageSource {
         self.actions.set_for_test(apps, Vec::new());
     }
 
+    pub fn checked_for_test(&self, app: &AppImageApp, check: UpdateCheck) {
+        self.actions.checked_for_test(app, check);
+    }
+
+    pub fn updating_for_test(&self, app: &AppImageApp) {
+        self.actions.updating_for_test(app);
+    }
+
     pub fn fail_for_test(&self, message: &str) {
         self.loaded(Err(message.into()), Duration::ZERO);
     }
@@ -728,6 +760,28 @@ mod tests {
                 ("Alpha".to_string(), true, true),
                 ("Tiled".to_string(), true, false),
                 ("Alpine".to_string(), false, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_app_takes_the_entry_with_its_own_name() {
+        let shared = |name: &str| {
+            Rc::new(HubApp {
+                name: name.into(),
+                ..hub("tools")
+            })
+        };
+        let entries = ["Notes-3.0", "NOTES", "Notes", "Player"].map(shared);
+        let app = installed("Notes", "github:me/tools@latest:Notes-*.AppImage");
+        let apps = store_apps(&entries, vec![app], |_| None);
+        assert_eq!(apps[0].hub.as_ref().unwrap().name, "Notes");
+        // One listed twice under the same name is not offered again.
+        assert_eq!(
+            listed(&apps[1..]),
+            [
+                ("Notes-3.0".to_string(), false, true),
+                ("Player".to_string(), false, true),
             ]
         );
     }

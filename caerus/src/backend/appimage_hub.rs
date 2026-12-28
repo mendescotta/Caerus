@@ -1,4 +1,4 @@
-//! The AppImageHub catalogue (`appimage.github.io`): parsing, search, cache
+//! The AppImageHub catalogue (`appimage.github.io`): parsing, cache
 //! and installing an app from its latest GitHub release. The feed is
 //! untrusted data: its text is only ever shown as plain text.
 

@@ -331,12 +331,14 @@ pub(super) fn clear_icon_tile(image: &gtk::Image, size: i32) {
 
 /// A line above the pages telling what a source is doing or what failed;
 /// hidden while there is nothing to tell.
+#[cfg(any(feature = "flatpak", feature = "appimage"))]
 pub(super) struct StatusLine {
     pub(super) root: gtk::Box,
     label: gtk::Label,
     retry: gtk::Button,
 }
 
+#[cfg(any(feature = "flatpak", feature = "appimage"))]
 impl StatusLine {
     pub(super) fn new(retry: impl Fn() + 'static) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 12);

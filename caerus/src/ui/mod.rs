@@ -18,6 +18,8 @@ pub mod discover_flatpak;
 #[cfg(not(feature = "flatpak"))]
 #[path = "discover_flatpak_stub.rs"]
 pub mod discover_flatpak;
+// The parts for a source that is not built in are unused.
+#[cfg_attr(not(all(feature = "flatpak", feature = "appimage")), allow(dead_code))]
 mod discover_items;
 mod discover_system;
 pub mod file_owner_dialog;

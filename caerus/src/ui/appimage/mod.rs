@@ -449,6 +449,14 @@ impl Actions {
         self.notify();
     }
 
+    pub fn updating_for_test(&self, app: &AppImageApp) {
+        let busy = Busy::Updating(Progress::default());
+        self.busy
+            .borrow_mut()
+            .insert(app.desktop_path.clone(), busy);
+        self.notify();
+    }
+
     pub fn checked_for_test(&self, app: &AppImageApp, check: UpdateCheck) {
         let request = self.checks.borrow_mut().begin(app);
         self.checks.borrow_mut().finish(app, request, check);
@@ -460,6 +468,53 @@ impl Actions {
 mod tests {
     use super::*;
     use crate::backend::appimage::InstallIdentity;
+
+    #[test]
+    #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+    fn only_the_named_button_is_a_yes() {
+        fn button(widget: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+            if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+                if button.label().as_deref() == Some(label) {
+                    return Some(button.clone());
+                }
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                if let Some(found) = button(&widget, label) {
+                    return Some(found);
+                }
+                child = widget.next_sibling();
+            }
+            None
+        }
+        crate::ui::run_on_gtk_thread(|| {
+            let parent = gtk::Window::new();
+            parent.present();
+            for (press, expected) in [("Cancel", false), ("Run", true)] {
+                let answer = Rc::new(Cell::new(None));
+                let question = Ask {
+                    message: "Run it?",
+                    detail: "",
+                    action: "Run",
+                };
+                let answered = answer.clone();
+                ask(Some(&parent), &question, move |yes| answered.set(Some(yes)));
+                let context = glib::MainContext::default();
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut pressed = false;
+                while answer.get().is_none() && std::time::Instant::now() < end {
+                    let windows = gtk::Window::list_toplevels();
+                    let found = windows.iter().find_map(|window| button(window, press));
+                    if let (Some(button), false) = (found, pressed) {
+                        button.emit_clicked();
+                        pressed = true;
+                    }
+                    context.iteration(false);
+                }
+                assert_eq!(answer.get(), Some(expected), "{press}");
+            }
+        });
+    }
 
     fn app() -> AppImageApp {
         let me = std::env::current_exe().unwrap();
