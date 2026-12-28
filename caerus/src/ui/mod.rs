@@ -41,7 +41,6 @@ pub mod repo_manager;
 pub mod restart_card;
 mod store_parts;
 pub mod theme;
-#[cfg(not(feature = "adwaita"))]
 pub mod toast;
 pub mod updates_page;
 pub mod vkpurge_dialog;
@@ -79,9 +78,6 @@ pub(crate) fn run_on_gtk_thread(test: impl FnOnce() + Send + 'static) {
         std::thread::spawn(move || {
             // An init failure fails every GTK test with its real reason.
             let init = gtk::init().map_err(|e| format!("GTK tests require a display: {e}"));
-            #[cfg(feature = "adwaita")]
-            let init =
-                init.and_then(|()| adw::init().map_err(|e| format!("libadwaita init failed: {e}")));
             // Resolve icons the way the application does.
             let init = init.and_then(|()| {
                 register_embedded_icons().map_err(|e| format!("embedded icons: {e}"))

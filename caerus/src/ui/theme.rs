@@ -14,11 +14,7 @@
 
 /// Window class present on every toplevel while the built-in theme is active.
 /// All built-in component rules are scoped under it.
-#[cfg_attr(feature = "adwaita", allow(dead_code))]
 pub const ROOT_CLASS: &str = "caerus-themed";
-
-/// Whether this build offers the built-in theme (the libadwaita build does not).
-pub const BUILTIN_THEME_SUPPORTED: bool = cfg!(not(feature = "adwaita"));
 
 /// Lookup methods shared by every small, `ALL`-enumerable appearance choice
 /// (`ColorScheme`, `BuiltinTheme`): parsing a saved key, and converting to and
@@ -99,7 +95,6 @@ impl BuiltinTheme {
 }
 
 /// Pure scheme resolution, kept free of GTK so the order is unit-tested.
-#[cfg_attr(feature = "adwaita", allow(dead_code))]
 pub mod resolve {
     use super::ColorScheme;
 
@@ -178,7 +173,6 @@ pub mod resolve {
 pub use imp::smoke_test_theme_switching;
 pub use imp::{apply, style_toplevel};
 
-#[cfg(not(feature = "adwaita"))]
 mod imp {
     use super::resolve::{self, Reports, Source};
     use super::{BuiltinTheme, ColorScheme, ROOT_CLASS};
@@ -1144,37 +1138,6 @@ mod imp {
             }
             set_root_class(false);
         }
-    }
-}
-
-#[cfg(feature = "adwaita")]
-mod imp {
-    use super::{BuiltinTheme, ColorScheme};
-    use gtk::prelude::*;
-
-    /// The libadwaita build only maps the color scheme onto `AdwStyleManager`;
-    /// the built-in theme is not offered here.
-    pub fn apply(scheme: ColorScheme, _theme: BuiltinTheme, _desktop_accent: bool) {
-        adw::StyleManager::default().set_color_scheme(match scheme {
-            // `Default` behaves like the `PreferLight` set at startup.
-            ColorScheme::System => adw::ColorScheme::Default,
-            ColorScheme::Light => adw::ColorScheme::ForceLight,
-            ColorScheme::Dark => adw::ColorScheme::ForceDark,
-        });
-    }
-
-    pub fn style_toplevel(_window: &impl IsA<gtk::Window>) {}
-
-    /// The scheme maps onto the style manager; the theme choice is ignored.
-    #[cfg(test)]
-    pub fn smoke_test_theme_switching() {
-        let manager = adw::StyleManager::default();
-        apply(ColorScheme::Dark, BuiltinTheme::Caerus, true);
-        assert!(manager.is_dark());
-        apply(ColorScheme::Light, BuiltinTheme::Caerus, true);
-        assert!(!manager.is_dark());
-        apply(ColorScheme::System, BuiltinTheme::System, true);
-        assert_eq!(manager.color_scheme(), adw::ColorScheme::Default);
     }
 }
 

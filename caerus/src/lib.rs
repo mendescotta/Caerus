@@ -15,11 +15,6 @@ pub const APP_ID: &str = "org.voidlinux.caerus";
 pub fn run() -> glib::ExitCode {
     startup::trace("process started");
     renderer::configure_at_startup();
-    #[cfg(feature = "adwaita")]
-    {
-        adw::init().expect("libadwaita init failed");
-        adw::StyleManager::default().set_color_scheme(adw::ColorScheme::PreferLight);
-    }
 
     let app = gtk::Application::new(Some(APP_ID), gio::ApplicationFlags::default());
 

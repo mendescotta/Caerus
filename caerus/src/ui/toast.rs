@@ -1,6 +1,5 @@
 //! In-window toasts for results that do not need a dialog (refresh finished,
-//! cache cleaned, an action that failed). The libadwaita build uses
-//! `AdwToastOverlay` instead; this is the plain-GTK equivalent.
+//! cache cleaned, an action that failed).
 //!
 //! Card styling follows Shelly's `.toast-card` (Seafoam-Labs/Shelly-ALPM,
 //! GPL-3.0); the card is styled in `style.css` and by the built-in theme.

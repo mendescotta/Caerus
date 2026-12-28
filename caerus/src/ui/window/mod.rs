@@ -74,9 +74,6 @@ struct WindowState {
     status_bar: gtk::Box,
     status_label: gtk::Label,
 
-    #[cfg(feature = "adwaita")]
-    toast_overlay: adw::ToastOverlay,
-    #[cfg(not(feature = "adwaita"))]
     toasts: crate::ui::toast::ToastHost,
 
     selected_pkg: RefCell<Option<Package>>,
@@ -245,16 +242,7 @@ fn build_window_state(
     root_box.append(&pending_bar);
     root_box.append(&status_bar);
 
-    #[cfg(feature = "adwaita")]
-    let toast_overlay = adw::ToastOverlay::new();
-    #[cfg(feature = "adwaita")]
-    {
-        toast_overlay.set_child(Some(&root_box));
-        window.set_child(Some(&toast_overlay));
-    }
-    #[cfg(not(feature = "adwaita"))]
     let toasts = crate::ui::toast::ToastHost::new(&root_box);
-    #[cfg(not(feature = "adwaita"))]
     window.set_child(Some(toasts.widget()));
 
     let state = Rc::new(WindowState {
@@ -279,9 +267,6 @@ fn build_window_state(
         wide_header_min: std::cell::Cell::new(0),
         status_bar: status_bar.clone(),
         status_label,
-        #[cfg(feature = "adwaita")]
-        toast_overlay,
-        #[cfg(not(feature = "adwaita"))]
         toasts,
         selected_pkg: RefCell::new(None),
         sync_at_launch: std::cell::Cell::new(geometry.sync_at_launch),

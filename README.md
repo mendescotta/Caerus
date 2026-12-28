@@ -42,15 +42,13 @@ cargo build --release --locked -p caerus -p caerus-helper \
 
 Then `./install.sh` as root, or `./install.sh --user`, which runs the binary
 from this checkout (keep the build tree); `--uninstall` removes either.
-Optional features: `caerus/adwaita` (needs libadwaita's dev package) and, on
-Chimera and Alpine, `caerus/firmware` (Void builds it by default).
+On Chimera and Alpine, `caerus/firmware` is optional (Void builds it by default).
 
 ## Development
 
 `tools/check-all.sh` runs CI's format, Clippy and test gates (`--apk` on
-Chimera and Alpine). Its adwaita sets need libadwaita's dev package
-(`--quick` skips them), and it runs Cargo offline, so run
-`cargo fetch --locked` first.
+Chimera and Alpine). It runs Cargo offline, so run `cargo fetch --locked`
+first.
 
 ## License
 
