@@ -12,7 +12,7 @@ fn section_header(title: &str, count: usize) -> gtk::Box {
     header_row.set_margin_top(8);
     let header = gtk::Label::new(Some(title));
     header.set_xalign(0.0);
-    header.add_css_class("section-header");
+    header.add_css_class("heading");
     let pill = count_pill();
     set_count(&pill, Some(count));
     header_row.append(&header);

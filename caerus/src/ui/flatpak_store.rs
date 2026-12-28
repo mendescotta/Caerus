@@ -166,13 +166,11 @@ fn card_button(inner: &Rc<Inner>, app: &FlatpakApp) -> gtk::Button {
     button
 }
 
-fn category_tile(inner: &Rc<Inner>, name: &'static str, symbol: &str, accent: &str) -> gtk::Button {
+fn category_tile(inner: &Rc<Inner>, name: &'static str, symbol: &str) -> gtk::Button {
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     content.set_halign(gtk::Align::Center);
     let icon = gtk::Image::from_icon_name(symbolic_or_fallback(symbol));
     icon.set_pixel_size(24);
-    icon.add_css_class("category-icon");
-    icon.add_css_class(accent);
     content.append(&icon);
     let label = gtk::Label::new(Some(name));
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -254,7 +252,6 @@ impl StoreView {
         categories_title.set_margin_top(10);
         explore.append(&categories_title);
         let categories = grid(3);
-        categories.add_css_class("category-grid");
         explore.append(&categories);
         let recent_title = heading("New & Updated");
         recent_title.set_margin_top(10);
@@ -316,7 +313,6 @@ impl StoreView {
         let app_back = back_button("Back");
         app_box.append(&app_back);
         let hero = gtk::Box::new(gtk::Orientation::Horizontal, 24);
-        hero.add_css_class("app-hero");
         let app_icon = gtk::Image::new();
         app_icon.set_pixel_size(128);
         app_icon.set_valign(gtk::Align::Center);
@@ -343,10 +339,8 @@ impl StoreView {
         let actions = gtk::Box::new(gtk::Orientation::Vertical, 8);
         actions.set_valign(gtk::Align::Center);
         let primary = gtk::Button::with_label("Install");
-        primary.add_css_class("pill-button");
         actions.append(&primary);
         let update = gtk::Button::with_label("Update");
-        update.add_css_class("pill-button");
         actions.append(&update);
         hero.append(&actions);
         app_box.append(&hero);
@@ -683,11 +677,11 @@ fn render_explore(inner: &Rc<Inner>) {
     inner.installed.set_visible(!installed.is_empty());
 
     clear_flow(&inner.categories);
-    for (name, _, symbol, accent) in SECTIONS {
+    for (name, _, symbol) in SECTIONS {
         if all.iter().any(|app| app_section(app) == Some(name)) {
             inner
                 .categories
-                .insert(&category_tile(inner, name, symbol, accent), -1);
+                .insert(&category_tile(inner, name, symbol), -1);
         }
     }
 

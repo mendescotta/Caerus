@@ -122,7 +122,7 @@ impl AppCard {
 pub(super) fn heading(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
     label.set_xalign(0.0);
-    label.add_css_class("discover-heading");
+    label.add_css_class("title-4");
     label
 }
 
@@ -298,7 +298,6 @@ pub(super) fn tile(icon: &str, value: &str, caption: &str) -> gtk::Box {
     tile.add_css_class("info-tile");
     let image = gtk::Image::from_icon_name(symbolic_or_fallback(icon));
     image.set_pixel_size(20);
-    image.add_css_class("info-tile-icon");
     tile.append(&image);
     let value_label = gtk::Label::new(Some(value));
     value_label.add_css_class("heading");
@@ -315,12 +314,9 @@ pub(super) fn tile(icon: &str, value: &str, caption: &str) -> gtk::Box {
     tile
 }
 
-/// Shows `image` as a tinted tile of `size` pixels with a symbol in it, for
+/// Shows `image` as a symbol in the middle of `size` pixels, for
 /// an app without an icon of its own.
-pub(super) fn set_icon_tile(image: &gtk::Image, size: i32, symbol: &str, accent: &str) {
-    drop_classes(image, "accent-");
-    image.add_css_class("app-icon-tile");
-    image.add_css_class(accent);
+pub(super) fn set_icon_tile(image: &gtk::Image, size: i32, symbol: &str) {
     image.set_size_request(size, size);
     image.set_icon_name(Some(symbolic_or_fallback(symbol)));
     image.set_pixel_size(size / 2);
@@ -329,8 +325,6 @@ pub(super) fn set_icon_tile(image: &gtk::Image, size: i32, symbol: &str, accent:
 /// Makes `image` a plain icon of `size` pixels again. Grids reuse their
 /// cards, so call it before showing an app's own icon.
 pub(super) fn clear_icon_tile(image: &gtk::Image, size: i32) {
-    drop_classes(image, "accent-");
-    image.remove_css_class("app-icon-tile");
     image.set_size_request(-1, -1);
     image.set_pixel_size(size);
 }
@@ -420,18 +414,11 @@ pub(super) fn card_button(
     button
 }
 
-pub(super) fn category_tile(
-    name: &str,
-    symbol: &str,
-    accent: &str,
-    open: impl Fn() + 'static,
-) -> gtk::Button {
+pub(super) fn category_tile(name: &str, symbol: &str, open: impl Fn() + 'static) -> gtk::Button {
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     content.set_halign(gtk::Align::Center);
     let icon = gtk::Image::from_icon_name(symbolic_or_fallback(symbol));
     icon.set_pixel_size(24);
-    icon.add_css_class("category-icon");
-    icon.add_css_class(accent);
     content.append(&icon);
     let label = gtk::Label::new(Some(name));
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -467,7 +454,6 @@ impl AppPage {
     /// Appends the page's parts to `content`.
     fn new(content: &gtk::Box) -> Self {
         let hero = gtk::Box::new(gtk::Orientation::Horizontal, 24);
-        hero.add_css_class("app-hero");
         let icon = gtk::Image::new();
         icon.set_valign(gtk::Align::Center);
         hero.append(&icon);
@@ -582,9 +568,8 @@ impl AppPage {
         }
     }
 
-    /// Adds a button under the ones already there. A "flat" one is a side
-    /// action, the others are pills. The page owns `run`, which must hold the
-    /// view weakly.
+    /// Adds a button under the ones already there. The page owns `run`, which
+    /// must hold the view weakly.
     pub(super) fn add_action(
         &self,
         label: &str,
@@ -592,9 +577,6 @@ impl AppPage {
         run: impl Fn(&gtk::Button) + 'static,
     ) -> gtk::Button {
         let button = gtk::Button::with_label(label);
-        if class != Some("flat") {
-            button.add_css_class("pill-button");
-        }
         if let Some(class) = class {
             button.add_css_class(class);
         }
@@ -794,18 +776,6 @@ mod tests {
             .emit_clicked();
     }
 
-    fn tile_classes(image: &gtk::Image) -> Vec<String> {
-        let mut classes: Vec<_> = image
-            .css_classes()
-            .iter()
-            .filter(|class| class.contains("tile") || class.contains("accent"))
-            .map(ToString::to_string)
-            .collect();
-        // GTK's own order depends on what the process used before.
-        classes.sort();
-        classes
-    }
-
     fn wait_until(what: &str, done: impl Fn() -> bool) {
         let context = glib::MainContext::default();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -917,8 +887,8 @@ mod tests {
             let details = app.add_action("Package details", Some("flat"), |_| {});
             install.emit_clicked();
             assert_eq!(ran.get(), 1);
-            assert!(install.has_css_class("pill-button"));
-            assert!(!details.has_css_class("pill-button"));
+            assert!(install.has_css_class("suggested-action"));
+            assert!(!details.has_css_class("suggested-action"));
 
             app.name.set_text("Paint");
             app.developer.set_text("Example");
@@ -937,7 +907,7 @@ mod tests {
                 .insert(&tile("text-x-generic-symbolic", "MIT", "License"), -1);
             app.offers.append(&gtk::Label::new(Some("System")));
             app.offers.set_visible(true);
-            set_icon_tile(&app.icon, PAGE_ICON, "folder-symbolic", "accent-red");
+            set_icon_tile(&app.icon, PAGE_ICON, "folder-symbolic");
 
             app.clear();
             assert!(app.actions.first_child().is_none());
@@ -954,7 +924,7 @@ mod tests {
                 assert_eq!(label.text(), "");
             }
             assert_eq!(app.progress.fraction(), 0.0);
-            assert!(tile_classes(&app.icon).is_empty());
+            assert_eq!(app.icon.width_request(), -1);
             assert_eq!(app.icon.icon_name(), None);
             assert_eq!(app.icon.pixel_size(), PAGE_ICON);
             app.description.set_text("The next app's");
@@ -967,15 +937,11 @@ mod tests {
     fn clearing_an_icon_tile_leaves_a_plain_image() {
         crate::ui::run_on_gtk_thread(|| {
             let image = gtk::Image::new();
-            set_icon_tile(&image, 56, "folder-symbolic", "accent-red");
+            set_icon_tile(&image, 56, "folder-symbolic");
             assert_eq!(image.pixel_size(), 28);
             assert_eq!((image.width_request(), image.height_request()), (56, 56));
-            // A reused card can go from one section's tile to another's.
-            set_icon_tile(&image, 56, "folder-symbolic", "accent-blue");
-            assert_eq!(tile_classes(&image), ["accent-blue", "app-icon-tile"]);
 
             clear_icon_tile(&image, 56);
-            assert!(tile_classes(&image).is_empty());
             assert_eq!(image.pixel_size(), 56);
             assert_eq!((image.width_request(), image.height_request()), (-1, -1));
         });
@@ -1084,7 +1050,7 @@ mod tests {
                     if name.starts_with("marked") {
                         card.set_chip(Some(("Installed", "chip-ok")));
                         card.set_tags(&["System"]);
-                        set_icon_tile(&card.icon, CARD_ICON, "folder-symbolic", "accent-red");
+                        set_icon_tile(&card.icon, CARD_ICON, "folder-symbolic");
                     } else {
                         card.set_chip(None);
                         card.set_tags(&[]);
@@ -1105,7 +1071,7 @@ mod tests {
             wait_until("the first card", || shown("marked one").is_some());
             let old = shown("marked one").unwrap();
             assert!(old.chip.is_visible() && old.tags.is_visible());
-            assert!(!tile_classes(&old.icon).is_empty());
+            assert_eq!(old.icon.width_request(), CARD_ICON);
 
             model.splice(0, 2, &["plain one", "plain two"]);
             for name in ["plain one", "plain two"] {
@@ -1115,7 +1081,7 @@ mod tests {
                 assert!(!card.chip.has_css_class("chip-ok"));
                 assert!(!card.tags.is_visible());
                 assert!(card.tags.first_child().is_none());
-                assert!(tile_classes(&card.icon).is_empty());
+                assert_eq!(card.icon.width_request(), -1);
                 assert_eq!(card.icon.pixel_size(), CARD_ICON);
             }
             window.destroy();
@@ -1138,7 +1104,7 @@ mod tests {
             assert!(!root.has_css_class("app-card"), "one card background");
             card.emit_clicked();
             assert_eq!(opened.get(), 1);
-            let tile = category_tile("Games", "folder-symbolic", "accent-red", open(10));
+            let tile = category_tile("Games", "folder-symbolic", open(10));
             tile.emit_clicked();
             assert_eq!(opened.get(), 11);
             for button in [&card, &tile] {

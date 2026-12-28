@@ -90,7 +90,6 @@ impl ToastHost {
         let revealer = gtk::Revealer::new();
         revealer.set_transition_type(gtk::RevealerTransitionType::SlideUp);
         revealer.set_child(Some(&card));
-        revealer.add_css_class("toast-revealer");
         self.area.append(&revealer);
         revealer.set_reveal_child(true);
 

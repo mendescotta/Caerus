@@ -1,6 +1,6 @@
 //! Store-style discovery: categories, recommendations, search and an
 //! application page, over what every source offers.
-use super::catalog::{category_style, CATEGORIES, FEATURED};
+use super::catalog::{category_icon, CATEGORIES, FEATURED};
 use super::discover_items::{default_offer, search, visible, Entry, Icon, OfferKey, Source};
 use super::discover_system::{set_package_icon, OpenPackage, SystemSource};
 use super::store_parts::{
@@ -66,14 +66,12 @@ impl Discover {
         let search = gtk::SearchEntry::new();
         search.set_placeholder_text(Some("Search applications…"));
         search.update_property(&[gtk::accessible::Property::Label("Search applications")]);
-        search.add_css_class("discover-search");
         head.append(&search);
         root.append(&clamped(&head));
 
         let explore = gtk::Box::new(gtk::Orientation::Vertical, 14);
         explore.append(&heading("Categories"));
         let categories = grid(3);
-        categories.add_css_class("category-grid");
         explore.append(&categories);
         let recommended_title = heading("Recommended");
         recommended_title.set_margin_top(10);
@@ -351,8 +349,8 @@ fn fill_card(card: &AppCard, entry: &Entry) {
     if let Icon::Package { package, desktop } = &entry.icon {
         set_package_icon(&card.icon, CARD_ICON, package, desktop, entry.category);
     } else {
-        let (symbol, accent) = category_style(entry.category);
-        set_icon_tile(&card.icon, CARD_ICON, symbol, accent);
+        let symbol = category_icon(entry.category);
+        set_icon_tile(&card.icon, CARD_ICON, symbol);
     }
     card.name.set_text(&entry.name);
     card.developer.set_text(&entry.developer);
@@ -414,9 +412,9 @@ fn render_explore(inner: &Rc<Inner>) {
         if !entries.iter().any(|entry| entry.category == category) {
             continue;
         }
-        let (symbol, accent) = category_style(category);
+        let symbol = category_icon(category);
         let weak = Rc::downgrade(inner);
-        let tile = category_tile(category, symbol, accent, move || {
+        let tile = category_tile(category, symbol, move || {
             if let Some(inner) = weak.upgrade() {
                 show_category(&inner, category);
             }

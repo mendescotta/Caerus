@@ -737,10 +737,8 @@ fn card(state: &Rc<State>, app: AppImageApp) -> gtk::Widget {
 
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let launch = gtk::Button::with_label("Launch");
-    launch.add_css_class("pill-button");
     launch.add_css_class("suggested-action");
     let update = gtk::Button::with_label("Update");
-    update.add_css_class("pill-button");
     update.set_visible(false);
     let check = gtk::Button::with_label("Check for Updates");
     check.add_css_class("flat");

@@ -1,196 +1,61 @@
-.statusbar {
-  background: @headerbar_bg_color;
-  border-top: 1px solid @borders; }
-.section-header {
-  /* No horizontal padding: must align to the same left edge as rows below. */
-  font-weight: bold; padding: 4px 0;
-  opacity: 0.55; font-size: 0.78em;
-  letter-spacing: 0.06em; }
-.detail-name { font-size: 1.35em; font-weight: 800; }
-.chip {
-  border-radius: 99px; padding: 1px 10px;
-  font-size: 0.82em; font-weight: 600;
-  background: alpha(currentColor, 0.13); }
-/* Keep small status text readable even when a theme supplies dark semantic
-   colors for buttons; use those colors for the tint instead of the text. */
-.chip-ok,   .pkg-status.done   { color: @theme_fg_color; background: alpha(@success_color, 0.18); }
-.chip-warn, .pkg-status.warn   { color: @theme_fg_color; background: alpha(@warning_color, 0.18); }
-.chip-err,  .pkg-status.failed { color: @theme_fg_color; background: alpha(@error_color, 0.18); }
-.pkg-status.held, .pkg-status.neutral { color: @theme_fg_color; background: alpha(@theme_fg_color, 0.13); }
-.count-pill {
-  border-radius: 99px; padding: 0px 8px;
-  font-size: 0.78em;
-  background: alpha(currentColor, 0.13); }
-.inline-link {
-  padding: 0; min-height: 0; }
-/* Detail pane cards — see detail_pane.rs. */
-.card {
-  border: 1px solid @borders;
-  border-radius: 10px;
-  padding: 10px 14px 14px;
-  background: alpha(@theme_fg_color, 0.035); }
-.card-header {
-  font-weight: bold; font-size: 0.78em;
-  letter-spacing: 0.06em; text-transform: uppercase;
-  opacity: 0.85; color: @theme_fg_color; }
-.pkg-icon {
-  border-radius: 12px; padding: 10px;
-  border: 1px solid @borders;
-  background: alpha(@theme_fg_color, 0.05); }
-/* Secondary icon-button strip in the header card. */
-.actions-secondary {
-  border-top: 1px solid @borders;
-  padding-top: 10px; }
-.icon-btn {
-  min-width: 32px; min-height: 32px; padding: 0;
-  background: alpha(currentColor, 0.08);
-  border: 1px solid alpha(currentColor, 0.18); }
-.icon-btn:hover {
-  background: alpha(currentColor, 0.18);
-  border-color: alpha(currentColor, 0.32); }
-.state-dot {
-  min-width: 8px; min-height: 8px; border-radius: 99px;
-  margin: 2px; }
+/* Layout and state only: the look is GTK's own. Colours are those that GTK's
+   theme names, so any theme works. */
+
+/* Status text. The tint says the same as the text, never more. */
+.chip { padding: 1px 8px; background: alpha(currentColor, 0.1); }
+.chip-ok, .pkg-status.done { background: alpha(@success_color, 0.2); }
+.chip-warn, .pkg-status.warn { background: alpha(@warning_color, 0.2); }
+.chip-err, .pkg-status.failed { background: alpha(@error_color, 0.2); }
+.chip-accent, .pkg-status.accent { background: alpha(@theme_selected_bg_color, 0.2); }
+.phase-chip { padding: 2px 10px; background: alpha(currentColor, 0.1); }
+.phase-chip.active { background: alpha(@theme_selected_bg_color, 0.3); }
+.phase-chip.done { background: alpha(@success_color, 0.2); }
+.phase-chip.err { background: alpha(@error_color, 0.2); }
+.count-pill { padding: 0 8px; background: alpha(currentColor, 0.1); }
+.state-dot { min-width: 8px; min-height: 8px; margin: 2px; border-radius: 4px; }
 .state-dot.off { background: alpha(currentColor, 0.25); }
-.state-dot.on  { background: @accent_color; }
-/* Provides & Requires card: wrapping tag chips per subgroup. */
-.chip-flow, .chip-flow flowboxchild {
-  padding: 0; margin: 0; min-width: 0; min-height: 0; }
-.plain-tag {
-  font-family: monospace; font-size: 0.85em;
-  padding: 2px 8px; border-radius: 6px;
-  background: alpha(currentColor, 0.08);
-  border: 1px solid alpha(currentColor, 0.18); }
-.plain-tag-conflict {
-  color: @error_color; border-color: alpha(@error_color, 0.4); }
-.pkg-marked   { font-weight: bold; }
-.pkg-installed  { color: @success_color; }
+.state-dot.on { background: @theme_selected_bg_color; }
+.pkg-marked { font-weight: bold; }
+.pkg-installed { color: @success_color; }
 .pkg-upgradable { color: @warning_color; }
-window.utility-dialog {
-  border-radius: 12px; }
-.utility-dialog-content button {
-  border-radius: 8px; }
+.plain-tag { padding: 2px 6px; background: alpha(currentColor, 0.1); }
+.plain-tag-conflict { color: @error_color; }
+.update-held { opacity: 0.6; }
+.diff-add { background: alpha(@success_color, 0.2); }
+.diff-del { background: alpha(@error_color, 0.2); }
+.diff-hunk { background: alpha(currentColor, 0.1); }
 
-.pending-bar { padding: 10px 14px; border-top: 1px solid @borders; background: alpha(@accent_bg_color, 0.12); }
-.boxed-list { border: 1px solid @borders; border-radius: 10px; }
-
-/* Packages page: classic sidebar + table + detail pane, softened. */
-.workflow-navigation { border-spacing: 4px; }
-.workflow-navigation button {
-  padding: 4px 11px; border-radius: 99px; font-weight: 600; }
-.workflow-navigation button:checked {
-  background: alpha(@theme_fg_color, 0.11); color: @theme_fg_color; }
-.narrow-filters { padding: 8px; border-bottom: 1px solid @borders; }
-.package-catalog > header > button { padding: 6px 8px; font-weight: 600; }
-.package-catalog > listview > row { min-height: 32px; padding: 0; }
-.package-catalog > listview > row > cell { min-height: 28px; padding: 2px 8px; }
-.package-catalog checkbutton { min-width: 20px; min-height: 20px; padding: 0; }
-.package-inspector { padding: 10px 12px; }
-.package-inspector .card { border-radius: 12px; padding: 12px 14px 14px; }
-.pending-bar { padding: 8px 16px; }
-.pending-bar button { padding: 5px 14px; border-radius: 99px; }
-paned > separator { background: @borders; }
-.card .pkg-icon { border-radius: 12px; }
-
-/* Discover: store-style layout (categories, recommended grid, app page). */
-.discover-clamp { padding: 24px 24px 32px; }
-.discover-head { padding: 24px 24px 0; }
-.discover-headed .discover-clamp { padding-top: 14px; }
-.discover-heading { font-weight: 800; font-size: 1.15em; }
-.discover-search { min-height: 38px; border-radius: 99px; padding: 0 12px; }
-.category-tile {
-  min-height: 52px; border-radius: 12px; padding: 6px 16px;
-  font-weight: 800; font-size: 1.12em;
-  background: alpha(@theme_fg_color, 0.06); }
-.category-tile:hover { background: alpha(@theme_fg_color, 0.10); }
-.app-card {
-  border-radius: 12px; padding: 16px 18px;
-  background: alpha(@theme_fg_color, 0.06); }
-.app-card:hover { background: alpha(@theme_fg_color, 0.10); }
-.app-card label { font-weight: normal; }
-.app-card label.chip { font-weight: 600; }
-.app-card label.heading { font-weight: 800; }
-/* Flatpak store: card grids are virtualized GridViews, spaced like FlowBoxes. */
-gridview.store-grid { background: none; }
-gridview.store-grid > child { padding: 6px; background: none; }
-gridview.store-grid > child:focus-visible .app-card { outline: 2px solid @accent_color; }
-.app-icon-tile { border-radius: 22%; color: white;
-  box-shadow: inset 0 -2px alpha(black, 0.15); }
-.app-hero .title-1 { font-weight: 800; }
-.pill-button { border-radius: 99px; padding: 8px 28px; font-weight: 700; }
-.info-tile {
-  border-radius: 12px; padding: 14px 10px;
-  background: alpha(@theme_fg_color, 0.06); }
-.info-tile-icon { color: @accent_color; }
-.chip-accent, .pkg-status.accent { color: @theme_fg_color; background: alpha(@accent_color, 0.18); }
-
-.category-icon.accent-blue   { color: #3584e4; }
-.category-icon.accent-teal   { color: #2190a4; }
-.category-icon.accent-green  { color: #3a944a; }
-.category-icon.accent-yellow { color: #c88800; }
-.category-icon.accent-orange { color: #ed5b00; }
-.category-icon.accent-red    { color: #e62d42; }
-.category-icon.accent-pink   { color: #d56199; }
-.category-icon.accent-purple { color: #9141ac; }
-.category-icon.accent-slate  { color: #6f8396; }
-.app-icon-tile.accent-blue   { background: linear-gradient(to bottom, #62a0ea, #1c71d8); }
-.app-icon-tile.accent-teal   { background: linear-gradient(to bottom, #4fb6c8, #1a7f91); }
-.app-icon-tile.accent-green  { background: linear-gradient(to bottom, #57e389, #26a269); }
-.app-icon-tile.accent-yellow { background: linear-gradient(to bottom, #f8e45c, #e5a50a); }
-.app-icon-tile.accent-orange { background: linear-gradient(to bottom, #ffa348, #e66100); }
-.app-icon-tile.accent-red    { background: linear-gradient(to bottom, #f66151, #c01c28); }
-.app-icon-tile.accent-pink   { background: linear-gradient(to bottom, #f08fc0, #c64f8e); }
-.app-icon-tile.accent-purple { background: linear-gradient(to bottom, #c061cb, #813d9c); }
-.app-icon-tile.accent-slate  { background: linear-gradient(to bottom, #9aa9b8, #5e6c7a); }
-
-/* Task pages (Updates, Discover): spacing lives in CSS so a theme can change it. */
-.page-body { margin: 20px 32px; }
-.page-heading { font-weight: 800; }
-.empty-state { padding: 32px 24px; }
-.empty-state-icon { opacity: 0.55; }
-.update-chips { border-spacing: 8px; }
-.update-chip { border-radius: 99px; padding: 4px 14px; font-weight: 600; }
-.update-chip:checked { background: alpha(@theme_fg_color, 0.11); color: @theme_fg_color; }
+/* Groups */
+.card, .boxed-list { border: 1px solid @borders; }
+.card { padding: 12px; }
 .updates-card { padding: 0; }
 .updates-card-title { padding: 14px 16px 2px; }
 .updates-card-sub { padding: 0 16px 10px; }
-.updates-list { background: transparent; }
-.updates-list > row { padding: 0; background: transparent; }
-.updates-list > row:not(:first-child) { border-top: 1px solid @borders; }
 .update-row { padding: 10px 16px; }
-.update-held { opacity: 0.6; }
-.update-versions { font-size: 0.9em; }
 .action-bar { padding: 10px 16px; }
+.actions-secondary { padding-top: 10px; border-top: 1px solid @borders; }
+.inline-link { padding: 0; min-height: 0; }
+.chip-flow, .chip-flow flowboxchild { padding: 0; min-width: 0; min-height: 0; }
 
-/* Transaction progress card (apply dialog). */
-.overall-card { padding: 14px 16px; }
-.overall-title { font-size: 1.05em; }
-.overall-pct { font-size: 1.6em; font-weight: 800; color: @accent_color; }
-.overall-ok .overall-pct { color: @success_color; }
-.overall-warn .overall-pct { color: @warning_color; }
-.overall-err .overall-pct { color: @error_color; }
-.phase-chip {
-  border-radius: 99px; padding: 2px 12px;
-  font-size: 0.85em;
-  background: alpha(@theme_fg_color, 0.08); }
-.phase-chip.active { background: alpha(@accent_color, 0.22); font-weight: 600; }
-.phase-chip.done { background: alpha(@success_color, 0.18); }
-.phase-chip.err { background: alpha(@error_color, 0.18); }
-.urow { padding: 4px 4px; }
-
-/* Toasts */
+/* Window */
+.statusbar, .pending-bar { border-top: 1px solid @borders; }
+.pending-bar { padding: 8px 16px; }
+.narrow-filters { padding: 8px; border-bottom: 1px solid @borders; }
+.package-inspector { padding: 10px 12px; }
+.package-catalog > listview > row { min-height: 32px; padding: 0; }
+.package-catalog > listview > row > cell { min-height: 28px; padding: 2px 8px; }
+.package-catalog checkbutton { min-width: 20px; min-height: 20px; padding: 0; }
 .toast-area { margin: 0 24px 44px; }
-.toast-card {
-  padding: 8px 8px 8px 16px;
-  border-radius: 12px;
-  background: @theme_bg_color;
-  color: @theme_fg_color;
-  border: 1px solid @borders;
-  box-shadow: 0 4px 16px alpha(black, 0.3); }
-.toast-card.toast-err { border-color: alpha(@error_color, 0.7); }
-/* Configuration Files dialog: unified diff lines (config_files_dialog.rs). */
-.diff-line { padding: 0 8px; }
-.diff-add  { background: alpha(@success_color, 0.2); }
-.diff-del  { background: alpha(@error_color, 0.2); }
-.diff-hunk { background: alpha(currentColor, 0.08); opacity: 0.8; }
-.diff-head { font-weight: bold; }
+.toast-card { padding: 8px 8px 8px 16px; background: @theme_bg_color; border: 1px solid @borders; }
+.toast-card.toast-err { border-color: @error_color; }
+
+/* Pages */
+.page-body { margin: 20px 32px; }
+.empty-state { padding: 32px 24px; }
+.discover-clamp { padding: 24px 24px 32px; }
+.discover-head { padding: 24px 24px 0; }
+.discover-headed .discover-clamp { padding-top: 14px; }
+.category-tile { min-height: 44px; }
+.app-card { padding: 12px; }
+.info-tile { padding: 12px 10px; }
+gridview.store-grid > child { padding: 6px; }

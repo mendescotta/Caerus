@@ -1,6 +1,6 @@
 //! System packages as a source of Discover: its catalogue apps that the enabled
 //! repositories have, and the actions their pages offer.
-use super::catalog::{category_style, discovered_apps, DiscoverApp};
+use super::catalog::{category_icon, discovered_apps, DiscoverApp};
 use super::discover_items::{Entry, Icon, Offer, OfferKey};
 use super::store_parts::{clear_icon_tile, set_icon_tile, tile, AppPage, PAGE_ICON};
 use crate::backend::package::{pkg_format_size, Package, PkgMark, PkgState};
@@ -244,8 +244,8 @@ pub fn set_package_icon(
     {
         image.set_icon_name(Some(stem));
     } else {
-        let (symbol, accent) = category_style(category);
-        set_icon_tile(image, size, symbol, accent);
+        let symbol = category_icon(category);
+        set_icon_tile(image, size, symbol);
     }
 }
 
@@ -267,7 +267,7 @@ fn status_text(pkg: &Package) -> Option<(&'static str, &'static str)> {
 
 fn info_tiles(app: &DiscoverApp, pkg: &Package) -> Vec<gtk::Box> {
     let version = version_label(pkg);
-    let (category_icon, _) = category_style(app.category);
+    let category_icon = category_icon(app.category);
     let mut tiles = vec![
         tile("software-update-available-symbolic", &version, "Version"),
         tile(category_icon, app.category, "Category"),

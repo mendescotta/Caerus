@@ -337,7 +337,7 @@ fn detail_tiles(app: &HubApp) -> Vec<(&'static str, String, &'static str)> {
         let icon = SECTIONS
             .iter()
             .find(|(name, ..)| *name == section)
-            .map_or("view-grid-symbolic", |(_, _, icon, _)| icon);
+            .map_or("view-grid-symbolic", |(_, _, icon)| icon);
         tiles.push((icon, category.clone(), "Category"));
     }
     tiles
@@ -391,7 +391,6 @@ fn build_app_page() -> (gtk::Box, gtk::Button, AppPage) {
     let back = back_button("Back");
     app_box.append(&back);
     let hero = gtk::Box::new(gtk::Orientation::Horizontal, 24);
-    hero.add_css_class("app-hero");
     let icon = gtk::Image::from_icon_name(FALLBACK_ICON);
     icon.set_pixel_size(128);
     icon.set_valign(gtk::Align::Center);
@@ -427,7 +426,6 @@ fn build_app_page() -> (gtk::Box, gtk::Button, AppPage) {
     let actions = gtk::Box::new(gtk::Orientation::Vertical, 8);
     actions.set_valign(gtk::Align::Center);
     let primary = gtk::Button::with_label("Install");
-    primary.add_css_class("pill-button");
     actions.append(&primary);
     hero.append(&actions);
     app_box.append(&hero);
@@ -531,13 +529,11 @@ fn card_button(inner: &Rc<Inner>, app: &HubApp) -> gtk::Button {
     button
 }
 
-fn category_tile(inner: &Rc<Inner>, name: &'static str, symbol: &str, accent: &str) -> gtk::Button {
+fn category_tile(inner: &Rc<Inner>, name: &'static str, symbol: &str) -> gtk::Button {
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     content.set_halign(gtk::Align::Center);
     let icon = gtk::Image::from_icon_name(symbolic_or_fallback(symbol));
     icon.set_pixel_size(24);
-    icon.add_css_class("category-icon");
-    icon.add_css_class(accent);
     content.append(&icon);
     let label = gtk::Label::new(Some(name));
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -556,16 +552,12 @@ fn category_tile(inner: &Rc<Inner>, name: &'static str, symbol: &str, accent: &s
 }
 
 /// The Explore page's sections, in order: Flathub's, then "Other" for apps
-/// that fit none. (name, symbolic icon, accent class)
-fn explore_sections() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+/// that fit none. (name, symbolic icon)
+fn explore_sections() -> impl Iterator<Item = (&'static str, &'static str)> {
     SECTIONS
         .iter()
-        .map(|(name, _, symbol, accent)| (*name, *symbol, *accent))
-        .chain(std::iter::once((
-            OTHER_SECTION,
-            "view-more-symbolic",
-            "accent-slate",
-        )))
+        .map(|(name, _, symbol)| (*name, *symbol))
+        .chain(std::iter::once((OTHER_SECTION, "view-more-symbolic")))
 }
 
 fn app_count(count: usize) -> String {
@@ -603,7 +595,6 @@ impl HubView {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 8);
         let entry = gtk::SearchEntry::new();
         entry.set_placeholder_text(Some("Search AppImageHub…"));
-        entry.add_css_class("discover-search");
         entry.set_hexpand(true);
         widget.append(&entry);
 
@@ -640,7 +631,6 @@ impl HubView {
         categories_title.set_margin_top(10);
         explore_box.append(&categories_title);
         let categories = grid(3);
-        categories.add_css_class("category-grid");
         explore_box.append(&categories);
         stack.add_named(&clamped_page(&explore_box), Some("explore"));
         let explore = Explore {
@@ -968,10 +958,10 @@ fn render_explore(inner: &Rc<Inner>) {
     }
     explore.spotlight_title.set_visible(!picks.is_empty());
     clear_flow(&explore.categories);
-    for (name, symbol, accent) in explore_sections() {
+    for (name, symbol) in explore_sections() {
         let count = apps.iter().filter(|app| hub_section(app) == name).count();
         if count > 0 {
-            let tile = category_tile(inner, name, symbol, accent);
+            let tile = category_tile(inner, name, symbol);
             tile.set_tooltip_text(Some(&app_count(count)));
             explore.categories.insert(&tile, -1);
         }

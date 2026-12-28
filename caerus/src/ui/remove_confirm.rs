@@ -348,7 +348,6 @@ pub fn choose_removal(
         content.append(&detail_label);
         let button = gtk::Button::new();
         button.set_child(Some(&content));
-        button.add_css_class("removal-choice");
         if let Some(class) = class {
             button.add_css_class(class);
         }

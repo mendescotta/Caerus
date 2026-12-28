@@ -193,7 +193,7 @@ pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
     groups_col.set_width_request(200);
     let groups_header = gtk::Label::new(Some("GROUPS"));
     groups_header.set_xalign(0.0);
-    groups_header.add_css_class("section-header");
+    groups_header.add_css_class("heading");
     groups_col.append(&groups_header);
     let groups_scroll = gtk::ScrolledWindow::new();
     groups_scroll.set_vexpand(true);
@@ -209,7 +209,7 @@ pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
     providers_col.set_hexpand(true);
     let providers_header = gtk::Label::new(Some("Select a group on the left."));
     providers_header.set_xalign(0.0);
-    providers_header.add_css_class("section-header");
+    providers_header.add_css_class("heading");
     providers_col.append(&providers_header);
     let providers_scroll = gtk::ScrolledWindow::new();
     providers_scroll.set_vexpand(true);
