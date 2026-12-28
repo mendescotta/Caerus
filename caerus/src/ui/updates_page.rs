@@ -241,6 +241,7 @@ impl UpdatesPage {
         let selection = gtk::NoSelection::new(Some(filtered.clone()));
         let list = gtk::ListView::new(Some(selection.clone()), None::<gtk::ListItemFactory>);
         list.set_single_click_activate(true);
+        list.set_show_separators(true);
         list.update_property(&[gtk::accessible::Property::Label("Available updates")]);
 
         let state = gtk::Stack::new();

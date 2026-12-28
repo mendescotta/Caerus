@@ -217,8 +217,8 @@ impl SystemSource {
     }
 }
 
-/// The application's own icon when the theme has one; otherwise a tinted
-/// tile with its section's symbol, so uninstalled apps still read as distinct.
+/// The application's own icon when the theme has one; otherwise its
+/// section's symbol, so uninstalled apps still read as distinct.
 pub fn set_package_icon(
     image: &gtk::Image,
     size: i32,

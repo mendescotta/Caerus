@@ -381,7 +381,7 @@ mod run_async_tests {
             let borrowed = Rc::new(RefCell::new(0));
             let seen = Rc::new(RefCell::new(None));
             {
-                // The caller holds a mutable borrow, as theme.rs does with its state.
+                // The caller holds a mutable borrow.
                 let _held = borrowed.borrow_mut();
                 let (b, s) = (borrowed.clone(), seen.clone());
                 run_async(
