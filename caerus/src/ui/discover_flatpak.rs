@@ -350,7 +350,10 @@ impl FlatpakSource {
 
     /// One entry for each app, remote and branch; `merge` joins them.
     pub fn entries(&self) -> Vec<Entry> {
-        self.apps().map(|app| entry(&app)).collect()
+        let mut apps: Vec<_> = self.apps().collect();
+        // The first listed is the one preselected: never a beta before stable.
+        apps.sort_by_key(|app| app.branch != "stable");
+        apps.iter().map(entry).collect()
     }
 
     /// The newest releases that are not installed, the newest first.
@@ -365,6 +368,12 @@ impl FlatpakSource {
             })
             .collect();
         recent.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+        // Branches and remotes of one app share a card.
+        let mut ids = std::collections::HashSet::new();
+        recent.retain(|(_, key)| match key {
+            OfferKey::Flatpak(key) => ids.insert(key.id.clone()),
+            _ => false,
+        });
         recent.truncate(RECENT);
         recent.into_iter().map(|(_, key)| key).collect()
     }

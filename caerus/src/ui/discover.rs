@@ -275,6 +275,11 @@ impl Discover {
     }
 
     pub fn set_packages(&self, packages: &[Package]) {
+        // Until now it says that they are loading.
+        self.inner.empty.set_text(
+            "No catalog applications are available in your enabled repositories. \
+             Browse Packages for the complete list.",
+        );
         self.inner.system.set_packages(packages);
         refresh(&self.inner);
     }
@@ -528,10 +533,6 @@ fn render_explore(inner: &Rc<Inner>) {
     clear_flow(&inner.categories);
     let entries = inner.entries.borrow();
     inner.empty.set_visible(entries.is_empty());
-    inner.empty.set_text(
-        "No catalog applications are available in your enabled repositories. \
-         Browse Packages for the complete list.",
-    );
     for &category in CATEGORIES {
         if !entries.iter().any(|entry| entry.category == category) {
             continue;
@@ -625,10 +626,11 @@ fn show_category(inner: &Rc<Inner>, category: &str) {
 fn update_category(inner: &Inner) {
     let entries = inner.entries.borrow();
     let category = inner.current_category.borrow();
-    let found: Vec<_> = entries
+    let mut found: Vec<_> = entries
         .iter()
         .filter(|entry| entry.category == *category)
         .collect();
+    found.sort_by_cached_key(|entry| entry.name.to_lowercase());
     inner.pages.category_count.set_text(&if found.len() == 1 {
         "1 application".to_string()
     } else {
@@ -836,6 +838,11 @@ fn offer_label(key: &OfferKey, installed: bool) -> String {
         OfferKey::Flatpak(key) => format!("Flatpak from {} ({})", key.remote, key.branch),
         OfferKey::AppImage(_) => "AppImage".to_string(),
     };
+    if let OfferKey::Flatpak(key) = key {
+        if !key.arch.is_empty() && key.arch != std::env::consts::ARCH {
+            label.push_str(&format!(" for {}", key.arch));
+        }
+    }
     if installed {
         label.push_str(" · Installed");
     }
@@ -1435,6 +1442,74 @@ mod tests {
                 assert_eq!(buttons(inner), ["Install", "Package details"]);
                 setup.flatpaks.answer(Ok(Vec::new()));
                 assert!(!status.is_visible());
+            });
+        }
+
+        #[test]
+        #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+        fn the_stable_branch_is_chosen_first() {
+            crate::ui::run_on_gtk_thread(|| {
+                let setup = setup(PkgState::NotInstalled);
+                let inner = &setup.discover.inner;
+                let beta = FlatpakApp {
+                    branch: "beta".into(),
+                    ..flatpak("org.a.A", false)
+                };
+                let apps = vec![beta.clone(), flatpak("org.a.A", false)];
+                setup.flatpaks.answer(Ok(apps));
+                let entries = inner.entries.borrow().clone();
+                let offer = default_offer(entries.last().unwrap()).unwrap();
+                let OfferKey::Flatpak(key) = &offer.key else {
+                    panic!("not a Flatpak")
+                };
+                assert_eq!(key.branch, "stable");
+            });
+        }
+
+        #[test]
+        #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+        fn a_category_is_sorted_by_name() {
+            crate::ui::run_on_gtk_thread(|| {
+                let setup = setup(PkgState::NotInstalled);
+                let inner = &setup.discover.inner;
+                let named = |id: &str, name: &str| FlatpakApp {
+                    name: name.into(),
+                    ..flatpak(id, false)
+                };
+                let apps = vec![named("org.a.A", "zebra"), named("org.b.B", "Ant")];
+                setup.flatpaks.answer(Ok(apps));
+                show_category(inner, "Uncategorized");
+                let names: Vec<_> = (0..2)
+                    .filter_map(|i| entry_of(&inner.category.item(i)?))
+                    .map(|entry| entry.name)
+                    .collect();
+                assert_eq!(names, ["Ant", "zebra"]);
+            });
+        }
+
+        #[test]
+        #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+        fn actions_wait_for_a_load_and_for_the_window() {
+            crate::ui::run_on_gtk_thread(|| {
+                let setup = setup(PkgState::NotInstalled);
+                let inner = &setup.discover.inner;
+                let _window = in_window(&setup.discover);
+                let install = || {
+                    let button = inner.pages.app.actions.first_child();
+                    button.and_downcast::<gtk::Button>().unwrap()
+                };
+                setup.flatpaks.answer(Ok(vec![flatpak("org.a.A", false)]));
+                let key = inner.entries.borrow().last().and_then(first_key).cloned();
+                show_app(inner, &key.unwrap(), "explore");
+                setup.flatpaks.load_async();
+                assert!(!install().is_sensitive(), "the list may be about to change");
+                setup.flatpaks.answer(Ok(vec![flatpak("org.a.A", false)]));
+                assert!(install().is_sensitive());
+                // The window is busy with another privileged action.
+                let source = inner.flatpak.borrow().clone().unwrap();
+                source.guard_system_actions(|| false, || {});
+                install().emit_clicked();
+                assert!(setup.ran.0.borrow().is_empty());
             });
         }
 
