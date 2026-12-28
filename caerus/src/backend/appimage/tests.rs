@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::extractor::{dir_allows_exec, which_tool};
+use super::extractor::{dir_allows_exec, supervise, which_tool};
 use super::install::{operation_tag, safe_extension, sanitize_id, write_new_file};
 use super::integrate::{update_source_for, update_source_for_download};
 use super::scratch::{
@@ -13,6 +13,17 @@ fn vendor_key_keeps_unicode_whitespace_at_the_edges() {
     let contents = "[Desktop Entry]\nX-A = x\u{a0}\nX-B=  y \t\n";
     assert_eq!(vendor_key(contents, "X-A").as_deref(), Some("x\u{a0}"));
     assert_eq!(vendor_key(contents, "X-B").as_deref(), Some("y"));
+}
+
+#[test]
+fn an_extraction_that_never_ends_is_stopped() {
+    let started = std::time::Instant::now();
+    let mut command = Command::new("sleep");
+    command.arg("60");
+    let limit = std::time::Duration::from_millis(100);
+    let err = supervise(command, Path::new("/a/App.AppImage"), limit).unwrap_err();
+    assert!(err.contains("did not finish extracting"), "{err}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }
 
 #[test]
