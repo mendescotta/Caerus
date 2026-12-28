@@ -62,7 +62,7 @@ pub(super) fn cached_startup(app: &gtk::Application) {
         Some(count),
         "a local reload should not be needed to discover more packages"
     );
-    state.workflows.discover_button.set_active(true);
+    state.workflows.stack.set_visible_child_name("discover");
     settle();
     capture(&state.window, "discover-sections");
     state.workflows.discovery.show_for_test("Graphics", "");

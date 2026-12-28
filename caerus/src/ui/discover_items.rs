@@ -146,36 +146,23 @@ fn add_offers(offers: &mut Vec<Offer>, more: Vec<Offer>) {
     }
 }
 
-fn offers_on<'a, 'b>(
-    entry: &'a Entry,
-    on: &'b [Source],
-) -> impl Iterator<Item = &'a Offer> + use<'a, 'b> {
-    entry
-        .offers
-        .iter()
-        .filter(|offer| on.contains(&offer.key.source()))
+/// Where entries of the same name go: by their best source.
+fn source_order(entry: &Entry) -> Option<Source> {
+    entry.offers.iter().map(|offer| offer.key.source()).min()
 }
 
-/// Whether any source that is switched on offers the application.
-pub fn visible(entry: &Entry, on: &[Source]) -> bool {
-    offers_on(entry, on).next().is_some()
-}
-
-/// Where entries of the same name go: by the best source that is on.
-fn source_order(entry: &Entry, on: &[Source]) -> Option<Source> {
-    offers_on(entry, on).map(|offer| offer.key.source()).min()
-}
-
-/// Exact name first, then name prefix, name part, and summary, category or Flatpak ID. A
-/// System offer's package name counts as a name, though not as a prefix.
-pub fn search<'a>(entries: &'a [Entry], on: &[Source], query: &str) -> Vec<&'a Entry> {
+/// Exact name first, then name prefix, name part, and summary, category or
+/// Flatpak ID. A package name counts as a name, though not as a prefix.
+pub fn search<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
     let query = query.trim().to_lowercase();
     let mut found: Vec<_> = entries
         .iter()
         .filter_map(|entry| {
-            let order = source_order(entry, on)?;
+            let order = source_order(entry)?;
             let name = entry.name.to_lowercase();
-            let packages: Vec<_> = offers_on(entry, on)
+            let packages: Vec<_> = entry
+                .offers
+                .iter()
                 .filter_map(|offer| match &offer.key {
                     OfferKey::System(package) => Some(package.to_lowercase()),
                     _ => None,
@@ -189,7 +176,7 @@ pub fn search<'a>(entries: &'a [Entry], on: &[Source], query: &str) -> Vec<&'a E
                 2
             } else if entry.summary.to_lowercase().contains(&query)
                 || entry.category.to_lowercase().contains(&query)
-                || offers_on(entry, on).any(|offer| match &offer.key {
+                || entry.offers.iter().any(|offer| match &offer.key {
                     OfferKey::Flatpak(key) => key.id.to_lowercase().contains(&query),
                     _ => false,
                 })
@@ -205,21 +192,26 @@ pub fn search<'a>(entries: &'a [Entry], on: &[Source], query: &str) -> Vec<&'a E
     found.into_iter().map(|(_, entry)| entry).collect()
 }
 
-/// What a source that is switched on has installed, by name.
-pub fn installed<'a>(entries: &'a [Entry], on: &[Source]) -> Vec<&'a Entry> {
+/// The installed Flatpaks and AppImages, by name. Packages have a list of their
+/// own, with a filter for this.
+pub fn installed(entries: &[Entry]) -> Vec<&Entry> {
     let mut found: Vec<_> = entries
         .iter()
-        .filter(|entry| offers_on(entry, on).any(|offer| offer.installed))
+        .filter(|entry| {
+            let mut offers = entry.offers.iter();
+            offers.any(|offer| offer.installed && offer.key.source() != Source::System)
+        })
         .collect();
-    found.sort_by_cached_key(|entry| (entry.name.to_lowercase(), source_order(entry, on)));
+    found.sort_by_cached_key(|entry| (entry.name.to_lowercase(), source_order(entry)));
     found
 }
 
-/// The offer to preselect: installed, else System, else Flatpak, else AppImage;
-/// only sources that are on. Between equals the first listed wins, so callers
-/// list the preferred remote and branch first.
-pub fn default_offer<'a>(entry: &'a Entry, on: &[Source]) -> Option<&'a Offer> {
-    offers_on(entry, on).min_by_key(|offer| (!offer.installed, offer.key.source()))
+/// The offer to preselect: installed, else System, else Flatpak, else AppImage.
+/// Between equals the first listed wins, so callers list the preferred remote
+/// and branch first.
+pub fn default_offer(entry: &Entry) -> Option<&Offer> {
+    let offers = entry.offers.iter();
+    offers.min_by_key(|offer| (!offer.installed, offer.key.source()))
 }
 
 /// The first row with one of an application's categories wins, so the more
@@ -469,7 +461,7 @@ mod tests {
     #[test]
     fn search_puts_same_names_together() {
         let entries = [system("Krita"), system("Krita Tools"), catalogued("Krita")];
-        let found = search(&entries, &ALL, "krita");
+        let found = search(&entries, "krita");
         assert_eq!(names(&found), ["Krita", "Krita", "Krita Tools"]);
         assert_eq!(sources(found[0]), [Source::System]);
         assert_eq!(sources(found[1]), [Source::AppImage]);
@@ -490,11 +482,10 @@ mod tests {
             system("Other"),
         ];
         assert_eq!(
-            names(&search(&entries, &ALL, " PAINT ")),
+            names(&search(&entries, " PAINT ")),
             ["Paint", "Paint Tool", "MyPaint", "Aaa"]
         );
-        assert_eq!(names(&search(&entries, &ALL, "graphics")), ["Bbb"]);
-        assert!(search(&entries, &[Source::Flatpak], "paint").is_empty());
+        assert_eq!(names(&search(&entries, "graphics")), ["Bbb"]);
     }
 
     #[test]
@@ -506,53 +497,34 @@ mod tests {
         ];
         let entries = [system("Epiphany Tools"), system("My Epiphany"), web];
         assert_eq!(
-            names(&search(&entries, &ALL, "Epiphany")),
+            names(&search(&entries, "Epiphany")),
             ["GNOME Web", "Epiphany Tools", "My Epiphany"]
         );
-        assert_eq!(
-            names(&search(&entries, &ALL, "piphan"))[0],
-            "Epiphany Tools"
-        );
-        assert_eq!(search(&entries, &ALL, "piphan").len(), 3);
-        // The package name belongs to the System offer only.
-        assert!(search(&entries[2..], &[Source::Flatpak], "epiphany").is_empty());
-        assert_eq!(search(&entries, &ALL, "org.gnome.browser").len(), 1);
+        assert_eq!(names(&search(&entries, "piphan"))[0], "Epiphany Tools");
+        assert_eq!(search(&entries, "piphan").len(), 3);
+        assert_eq!(search(&entries, "org.gnome.browser").len(), 1);
     }
 
     #[test]
-    fn an_empty_query_lists_every_visible_app_by_name() {
+    fn an_empty_query_lists_every_app_by_name() {
         let entries = [
             system("beta"),
             flatpak("Gamma", "org.g.Gamma"),
             catalogued("Alpha"),
         ];
-        assert_eq!(
-            names(&search(&entries, &ALL, "  ")),
-            ["Alpha", "beta", "Gamma"]
-        );
-        assert_eq!(
-            names(&search(&entries, &[Source::System, Source::AppImage], "")),
-            ["Alpha", "beta"]
-        );
+        assert_eq!(names(&search(&entries, "  ")), ["Alpha", "beta", "Gamma"]);
     }
 
     #[test]
-    fn same_names_are_ordered_by_the_best_source_that_is_on() {
+    fn same_names_are_ordered_by_the_best_source() {
         let mut both = system("Same");
         both.summary = "both".into();
         both.offers
             .push(offer(flatpak_key("org.s.S", "flathub", "stable"), false));
         let entries = [catalogued("Same"), flatpak("Same", "org.o.O"), both];
-        let summaries = |on: &[Source]| {
-            search(&entries, on, "same")
-                .iter()
-                .map(|e| (e.summary.clone(), sources(e)[0]))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(summaries(&ALL)[0].0, "both");
-        assert_eq!(summaries(&ALL)[2].1, Source::AppImage);
-        // With System off, "both" counts as a Flatpak and ties keep input order.
-        assert_eq!(summaries(&[Source::Flatpak, Source::AppImage])[1].0, "both");
+        let found = search(&entries, "same");
+        assert_eq!(found[0].summary, "both");
+        assert_eq!(sources(found[2])[0], Source::AppImage);
     }
 
     #[test]
@@ -578,33 +550,20 @@ mod tests {
                 "A",
                 vec![offer(first.clone(), false), offer(second.clone(), false)],
             );
-            assert_eq!(default_offer(&app, &ALL).map(|o| &o.key), Some(first));
+            assert_eq!(default_offer(&app).map(|o| &o.key), Some(first));
         }
     }
 
     #[test]
-    fn a_switched_off_source_hides_only_its_own_apps() {
-        let both = entry(
-            "Both",
-            vec![
-                offer(OfferKey::System("both".into()), false),
-                offer(flatpak_key("org.b.B", "flathub", "stable"), false),
-            ],
-        );
-        let off = [Source::Flatpak, Source::AppImage];
-        assert!(visible(&both, &off));
-        assert!(!visible(&system("Only"), &off));
-    }
-
-    #[test]
-    fn installed_lists_what_an_enabled_source_has_installed_by_name() {
+    fn installed_lists_what_is_not_a_package_by_name() {
         let mut zed = system("zed");
         zed.offers[0].installed = true;
         let mut ant = flatpak("Ant", "org.a.Ant");
         ant.offers[0].installed = true;
-        let entries = [zed, system("Missing"), ant];
-        assert_eq!(names(&installed(&entries, &ALL)), ["Ant", "zed"]);
-        assert_eq!(names(&installed(&entries, &[Source::System])), ["zed"]);
+        let mut bee = catalogued("bee");
+        bee.offers[0].installed = true;
+        let entries = [zed, bee, flatpak("Missing", "org.m.M"), ant];
+        assert_eq!(names(&installed(&entries)), ["Ant", "bee"]);
     }
 
     #[test]
@@ -617,15 +576,12 @@ mod tests {
                 offer(OfferKey::System("a".into()), false),
             ],
         );
-        let chosen = |app: &Entry, on: &[Source]| default_offer(app, on).map(|o| o.key.source());
-        assert_eq!(chosen(&app, &ALL), Some(Source::Flatpak));
+        let chosen = |app: &Entry| default_offer(app).map(|o| o.key.source());
+        assert_eq!(chosen(&app), Some(Source::Flatpak));
         app.offers[1].installed = false;
-        assert_eq!(chosen(&app, &ALL), Some(Source::System));
-        assert_eq!(
-            chosen(&app, &[Source::Flatpak, Source::AppImage]),
-            Some(Source::Flatpak)
-        );
-        assert_eq!(chosen(&app, &[]), None);
+        assert_eq!(chosen(&app), Some(Source::System));
+        app.offers.clear();
+        assert_eq!(chosen(&app), None);
     }
 
     #[test]

@@ -10,7 +10,6 @@ pub(super) struct WindowGeometry {
     pub(super) status_bar_visible: bool,
     pub(super) stale_repos_visible: bool,
     pub(super) auto_close_on_success: bool,
-    pub(super) discovery_visible: bool,
     pub(super) flatpak_scope: crate::backend::flatpak_session::FlatpakScope,
 }
 
@@ -28,7 +27,6 @@ impl Default for WindowGeometry {
             status_bar_visible: true,
             stale_repos_visible: true,
             auto_close_on_success: false,
-            discovery_visible: true,
             flatpak_scope: crate::backend::flatpak_session::FlatpakScope::User,
         }
     }
@@ -69,13 +67,9 @@ impl WindowGeometry {
                     }
                     continue;
                 }
-                "discovery_visible"
-                | "sync_at_launch"
-                | "search_name_only_default"
-                | "auto_close_on_success" => {
+                "sync_at_launch" | "search_name_only_default" | "auto_close_on_success" => {
                     if let Ok(b) = value.parse::<i32>().map(|b| b != 0) {
                         match key {
-                            "discovery_visible" => geometry.discovery_visible = b,
                             "sync_at_launch" => geometry.sync_at_launch = b,
                             "search_name_only_default" => geometry.search_name_only_default = b,
                             "auto_close_on_success" => geometry.auto_close_on_success = b,
@@ -126,10 +120,6 @@ impl WindowGeometry {
             i32::from(self.search_name_only_default),
             i32::from(self.auto_close_on_success)
         );
-        contents.push_str(&format!(
-            "discovery_visible={}\n",
-            i32::from(self.discovery_visible)
-        ));
         for (i, key) in SECTION_KEYS.iter().enumerate() {
             contents.push_str(&format!(
                 "expanded_{key}={}\n",
@@ -159,12 +149,17 @@ mod tests {
     fn settings_of_0_9_still_load() {
         let mut old = WindowGeometry::default();
         old.apply_contents(
-            "width=1000\ntheme=caerus\ncolor_scheme=dark\ndesktop_accent=0\nsync_at_launch=1\n=\nnoequals\n",
+            "width=1000\ntheme=caerus\ncolor_scheme=dark\ndesktop_accent=0\ndiscovery_visible=0\nsync_at_launch=1\n=\nnoequals\n",
         );
         assert_eq!(old.width, 1000);
         assert!(old.sync_at_launch);
         let saved = old.contents();
-        for gone in ["theme=", "color_scheme=", "desktop_accent="] {
+        for gone in [
+            "theme=",
+            "color_scheme=",
+            "desktop_accent=",
+            "discovery_visible=",
+        ] {
             assert!(!saved.contains(gone), "{gone}");
         }
         let mut round = WindowGeometry::default();

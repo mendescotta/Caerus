@@ -20,22 +20,6 @@ pub(super) fn wire_pages(state: &Rc<WindowState>) {
                 }
             });
     }
-
-    {
-        let weak = Rc::downgrade(state);
-        state
-            .workflows
-            .discover_button
-            .connect_visible_notify(move |button| {
-                if let Some(state) = weak.upgrade() {
-                    if !button.get_visible()
-                        && state.workflows.stack.visible_child_name().as_deref() == Some("discover")
-                    {
-                        state.workflows.stack.set_visible_child_name("packages");
-                    }
-                }
-            });
-    }
 }
 
 pub(super) fn wire_page_actions(state: &Rc<WindowState>) {

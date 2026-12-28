@@ -172,15 +172,6 @@ pub(super) fn populate_menu_popover(state: &Rc<WindowState>) {
         .sync_create()
         .build();
     view.append(&status_row);
-    let (discover_row, sw_discover) = switch_row("Show Discover", None);
-    state
-        .workflows
-        .discover_button
-        .bind_property("visible", &sw_discover, "active")
-        .bidirectional()
-        .sync_create()
-        .build();
-    view.append(&discover_row);
     stack.add_named(&view, Some("view"));
 
     let settings = gtk::Box::new(gtk::Orientation::Vertical, 2);

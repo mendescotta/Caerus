@@ -2,9 +2,7 @@
 //! application page, over what every source offers.
 use super::catalog::{category_icon, CATEGORIES, FEATURED};
 use super::discover_flatpak::FlatpakSource;
-use super::discover_items::{
-    default_offer, installed, merge, search, visible, Entry, Icon, OfferKey, Source,
-};
+use super::discover_items::{default_offer, installed, merge, search, Entry, Icon, OfferKey};
 use super::discover_system::{set_package_icon, OpenPackage, SystemSource};
 use super::store_parts::{
     card_button, card_grid, category_tile, clamped, clear_flow, clear_icon_tile, grid, heading,
@@ -20,9 +18,6 @@ use std::rc::{Rc, Weak};
 
 /// Front-page recommendations are capped so the page stays a quick overview.
 const MAX_RECOMMENDED: usize = 12;
-/// The sources Discover shows.
-const SOURCES: &[Source] = &[Source::System, Source::Flatpak];
-
 /// The app on the app page: how it can be had, and the way chosen there.
 struct Shown {
     offers: Vec<OfferKey>,
@@ -438,7 +433,7 @@ fn fill_card(card: &AppCard, entry: &Entry) {
     card.name.set_text(&entry.name);
     card.developer.set_text(&entry.developer);
     card.summary.set_text(&entry.summary);
-    card.set_chip(default_offer(entry, SOURCES).and_then(|offer| offer.chip));
+    card.set_chip(default_offer(entry).and_then(|offer| offer.chip));
     let mut tags: Vec<_> = entry
         .offers
         .iter()
@@ -550,10 +545,7 @@ fn render_explore(inner: &Rc<Inner>) {
         });
         inner.categories.insert(&tile, -1);
     }
-    // The package list already shows installed packages.
-    inner
-        .installed
-        .fill(inner, &installed(&entries, &[Source::Flatpak]));
+    inner.installed.fill(inner, &installed(&entries));
     inner.recommended.fill(inner, &recommendations(&entries));
     let recent = inner
         .flatpak
@@ -605,7 +597,7 @@ fn set_query(inner: &Rc<Inner>, query: &str) {
 
 fn update_results(inner: &Inner) {
     let entries = inner.entries.borrow();
-    let found = search(&entries, SOURCES, &inner.query.borrow());
+    let found = search(&entries, &inner.query.borrow());
     inner
         .pages
         .results_title
@@ -635,7 +627,7 @@ fn update_category(inner: &Inner) {
     let category = inner.current_category.borrow();
     let found: Vec<_> = entries
         .iter()
-        .filter(|entry| entry.category == *category && visible(entry, SOURCES))
+        .filter(|entry| entry.category == *category)
         .collect();
     inner.pages.category_count.set_text(&if found.len() == 1 {
         "1 application".to_string()
@@ -695,7 +687,7 @@ fn scroll_to_top(grid: &gtk::GridView) {
 /// Opens the page of the app that has the offer `app`.
 fn show_app(inner: &Rc<Inner>, app: &OfferKey, from: &'static str) {
     let chosen = find(&inner.entries.borrow(), app)
-        .and_then(|entry| default_offer(entry, SOURCES))
+        .and_then(|entry| default_offer(entry))
         .map_or_else(|| app.clone(), |offer| offer.key.clone());
     inner.current_app.replace(Some(Shown {
         offers: vec![app.clone()],
@@ -777,7 +769,7 @@ fn fill_shown(inner: &Rc<Inner>) -> bool {
         };
         shown.offers = entry.offers.iter().map(|offer| offer.key.clone()).collect();
         if !shown.offers.contains(&shown.chosen) {
-            let Some(offer) = default_offer(entry, SOURCES) else {
+            let Some(offer) = default_offer(entry) else {
                 return false;
             };
             shown.chosen = offer.key.clone();

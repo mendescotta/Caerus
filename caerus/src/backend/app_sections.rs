@@ -1,5 +1,5 @@
 //! Flathub-style sections that group apps by their freedesktop main
-//! category, shared by the Flatpak store and the AppImageHub view.
+//! category, shared by Discover and the AppImageHub view.
 
 /// A Flathub-style section for an app's freedesktop categories, or `None`
 /// for one that fits none of them.

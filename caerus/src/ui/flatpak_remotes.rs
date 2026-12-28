@@ -84,7 +84,7 @@ struct Inner {
 }
 
 /// Runs `commands` in the dialog's current scope, through the same
-/// guarded path as the Flatpak page's own actions.
+/// guarded path as the actions on Discover's app pages.
 fn run_in_scope(
     inner: &Inner,
     parent: &gtk::Window,

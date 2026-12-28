@@ -266,7 +266,7 @@ struct Explore {
 /// Apps in the Explore page's spotlight.
 const SPOTLIGHT: usize = 9;
 
-/// One app's page, laid out like the Flatpak store's.
+/// One app's page, laid out like Discover's.
 struct AppPage {
     icon: gtk::Image,
     name: gtk::Label,

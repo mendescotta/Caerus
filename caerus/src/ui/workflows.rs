@@ -21,7 +21,6 @@ pub struct Workflows {
     pub stack: gtk::Stack,
     pub navigation: gtk::Box,
     pub updates_button: gtk::ToggleButton,
-    pub discover_button: gtk::ToggleButton,
     pub refresh: gtk::Button,
     pub history: gtk::Button,
     updates: UpdatesPage,
@@ -53,7 +52,6 @@ impl Workflows {
         navigation.set_margin_bottom(4);
         let mut first = None;
         let updates_button = gtk::ToggleButton::with_label("Updates");
-        let discover_button = gtk::ToggleButton::with_label("Discover");
         let appimage_page = AppImagePage::new(appimage);
         let firmware_page = FirmwarePage::new();
         let mut entries = vec![
@@ -69,7 +67,6 @@ impl Workflows {
         for (name, label) in entries {
             let button = match name {
                 "updates" => updates_button.clone(),
-                "discover" => discover_button.clone(),
                 _ => gtk::ToggleButton::with_label(label),
             };
             button.add_css_class("flat");
@@ -135,7 +132,6 @@ impl Workflows {
             stack,
             navigation,
             updates_button,
-            discover_button,
             refresh,
             history,
             updates,
@@ -407,7 +403,7 @@ mod tests {
             pages.refresh_packages(&with_discovered, None);
             assert_eq!(pages.discovery.available_count(), 3);
             assert!(pages.discovery.show_for_test("", "unlisted-diagram"));
-            pages.discover_button.set_active(true);
+            pages.stack.set_visible_child_name("discover");
             assert!(pages.store_escape(), "Esc leaves the app page");
             assert!(!pages.store_escape());
             pages.refresh_packages(&packages, None);
