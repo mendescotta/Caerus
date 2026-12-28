@@ -3,7 +3,10 @@
 use super::extractor::{exec_capable_runner_dir, static_offset, Extractor};
 use super::scratch::{unique_scratch_dir, ScratchGuard};
 use crate::backend::appimage_desktop::parse_desktop_entry;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+const MAX_ENTRY: u64 = 1024 * 1024;
 
 pub(super) const ICON_EXTENSIONS: [&str; 3] = ["png", "svg", "xpm"];
 
@@ -162,7 +165,14 @@ fn read_desktop_entry(source: &Extractor<'_>, dir: &Path, name: &Path) -> Option
     if !real.starts_with(&real_root) || !real.is_file() {
         return None;
     }
-    std::fs::read_to_string(real).ok()
+    // The image decides how large this is; a real entry is a few kilobytes.
+    let mut contents = String::new();
+    let file = std::fs::File::open(real).ok()?;
+    let read = file
+        .take(MAX_ENTRY + 1)
+        .read_to_string(&mut contents)
+        .ok()?;
+    (read as u64 <= MAX_ENTRY).then_some(contents)
 }
 
 /// An AppImage whose desktop entry and icon were extracted and checked,

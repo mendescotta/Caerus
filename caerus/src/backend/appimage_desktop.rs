@@ -82,30 +82,36 @@ pub struct DesktopEntryFields<'a> {
 /// `revision` are written as empty strings when unset, never omitted, so a freshly
 /// integrated app and one with no update source round-trip to the same
 /// shape when re-read.
+///
+/// Most values come from the AppImage or its release, so a line break in one
+/// becomes a space: it must not be able to add lines of its own.
 pub fn write_desktop_entry(fields: &DesktopEntryFields) -> String {
     let mut out = String::from("[Desktop Entry]\nType=Application\nTerminal=false\n");
-    out.push_str(&format!("Name={}\n", fields.name));
-    if let Some(comment) = fields.comment {
-        out.push_str(&format!("Comment={comment}\n"));
+    let mut line = |key: &str, value: &str| {
+        out.push_str(&format!("{key}={}\n", value.replace(['\n', '\r'], " ")));
+    };
+    line("Name", fields.name);
+    for (key, value) in [
+        ("Comment", fields.comment),
+        ("Icon", fields.icon),
+        ("Categories", fields.categories),
+    ] {
+        if let Some(value) = value {
+            line(key, value);
+        }
     }
-    if let Some(icon) = fields.icon {
-        out.push_str(&format!("Icon={icon}\n"));
-    }
-    if let Some(categories) = fields.categories {
-        out.push_str(&format!("Categories={categories}\n"));
-    }
-    out.push_str(&format!("Exec={}\n", fields.exec));
-    out.push_str(&format!("X-Caerus-AppImagePath={}\n", fields.appimage_path));
-    out.push_str(&format!("X-Caerus-UpdateSource={}\n", fields.update_source));
-    out.push_str(&format!("X-Caerus-Version={}\n", fields.version));
-    out.push_str(&format!("X-Caerus-AssetRevision={}\n", fields.revision));
+    line("Exec", fields.exec);
+    line("X-Caerus-AppImagePath", fields.appimage_path);
+    line("X-Caerus-UpdateSource", fields.update_source);
+    line("X-Caerus-Version", fields.version);
+    line("X-Caerus-AssetRevision", fields.revision);
     // Unlike the keys above, launch options are written only when set, so
     // entries without any look the way older versions wrote them.
     if !crate::backend::appimage_launch::args_blank(&fields.launch.args) {
-        out.push_str(&format!("{ARGS_KEY}={}\n", encode_args(fields.launch)));
+        line(ARGS_KEY, &encode_args(fields.launch));
     }
     if !fields.launch.env.is_empty() {
-        out.push_str(&format!("{ENV_KEY}={}\n", encode_env(fields.launch)));
+        line(ENV_KEY, &encode_env(fields.launch));
     }
     out
 }
@@ -113,6 +119,28 @@ pub fn write_desktop_entry(fields: &DesktopEntryFields) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_cannot_add_lines_to_the_entry() {
+        let launch = LaunchOptions::default();
+        let written = write_desktop_entry(&DesktopEntryFields {
+            name: "App",
+            comment: None,
+            icon: None,
+            categories: None,
+            exec: "\"/a/app.AppImage\"",
+            appimage_path: "/a/app.AppImage",
+            update_source: "embedded:zsync|x\nExec=evil\r\n[Desktop Action a]",
+            version: "1\nExec=evil",
+            revision: "",
+            launch: &launch,
+        });
+        assert_eq!(
+            written.lines().filter(|l| l.starts_with("Exec=")).count(),
+            1
+        );
+        assert_eq!(written.lines().filter(|l| l.starts_with('[')).count(), 1);
+    }
 
     #[test]
     fn parses_known_keys_ignores_other_sections_and_unknown_keys() {

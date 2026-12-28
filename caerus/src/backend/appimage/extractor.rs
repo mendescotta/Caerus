@@ -57,50 +57,54 @@ fn extract_matching_static(
     pattern: &str,
     offset: u64,
 ) -> Result<(), String> {
-    let output = Command::new("unsquashfs")
+    let mut command = Command::new("unsquashfs");
+    command
         .args(["-no-progress", "-force", "-offset"])
         .arg(offset.to_string())
         .arg("-dest")
         .arg(dir.join("squashfs-root"))
         .arg(source)
         .arg(pattern)
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("could not run unsquashfs: {e}"))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    Err(format!(
-        "could not read {}: unsquashfs {}: {}",
-        source.display(),
-        output.status,
-        stderr.lines().last().unwrap_or("").trim()
-    ))
+        .current_dir(dir);
+    supervise(command, source, EXTRACT_TIMEOUT)
 }
 
 /// Runs the AppImage's own `--appimage-extract <pattern>` in `dir`,
-/// unpacking only the matching paths into `dir/squashfs-root`. On failure
-/// the error carries the exit status and the runtime's last stderr line
-/// (a full disk, say), not a guess.
-///
-/// Bounded by `EXTRACT_TIMEOUT`: the runtime is the AppImage's own code, so
-/// one that never exits (or isn't a well-behaved runtime) is killed rather
-/// than leaving the integration, and the Add button, waiting forever.
-///
-/// Only used when the image cannot be read statically.
+/// unpacking only the matching paths into `dir/squashfs-root`. Only used
+/// when the image cannot be read statically.
 fn extract_matching_running(source: &Path, dir: &Path, pattern: &str) -> Result<(), String> {
-    use std::io::Read;
-    let mut child = Command::new(source)
+    let mut command = Command::new(source);
+    command
         .arg("--appimage-extract")
         .arg(pattern)
-        .current_dir(dir)
+        .current_dir(dir);
+    supervise(command, source, EXTRACT_TIMEOUT)
+}
+
+/// Runs an extraction of `source` and waits for it. On failure the error
+/// carries the exit status and the last line of its error output (a full
+/// disk, say), not a guess.
+///
+/// Bounded by `timeout`: the AppImage decides how much work there is, so an
+/// extraction that never ends is killed rather than leaving the
+/// integration, and the Add button, waiting forever.
+pub(super) fn supervise(
+    mut command: Command,
+    source: &Path,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    use std::io::Read;
+    let mut child = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| format!("could not run {}: {e}", source.display()))?;
+        .map_err(|e| {
+            format!(
+                "could not run {}: {e}",
+                command.get_program().to_string_lossy()
+            )
+        })?;
     // Drained on its own thread so a chatty runtime can't block on a full
     // pipe; only the tail is kept, for the error message.
     let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
@@ -117,7 +121,7 @@ fn extract_matching_running(source: &Path, dir: &Path, pattern: &str) -> Result<
             let _ = stderr_tx.send(tail);
         });
     }
-    let deadline = std::time::Instant::now() + EXTRACT_TIMEOUT;
+    let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -130,7 +134,7 @@ fn extract_matching_running(source: &Path, dir: &Path, pattern: &str) -> Result<
                 return Err(format!(
                     "{} did not finish extracting within {} seconds",
                     source.display(),
-                    EXTRACT_TIMEOUT.as_secs()
+                    timeout.as_secs()
                 ));
             }
             Err(e) => {
