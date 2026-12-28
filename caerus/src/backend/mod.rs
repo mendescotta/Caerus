@@ -12,7 +12,7 @@ compile_error!("features `apk` and `xbps` are mutually exclusive; select one pac
 #[path = "package_store.rs"]
 pub mod package_store;
 #[cfg(feature = "apk")]
-#[path = "package_store_apk.rs"]
+#[path = "package_store_apk/mod.rs"]
 pub mod package_store;
 pub mod repo_names;
 pub mod table_columns;
