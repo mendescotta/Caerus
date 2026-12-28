@@ -1,6 +1,6 @@
 //! Small shared building blocks for the task pages: the page header, the
 //! icon + title empty state and the status pill. Spacing lives in CSS
-//! (`.page-head`, `.empty-state`, `.pkg-status`) so a theme can change it.
+//! (`.empty-state`, `.pkg-status`).
 
 use gtk::prelude::*;
 
@@ -79,7 +79,6 @@ impl PageHeader {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let heading = gtk::Label::new(Some(title));
         heading.set_xalign(0.0);
-        heading.add_css_class("title-2");
         heading.add_css_class("title-2");
         heading.update_property(&[gtk::accessible::Property::Label(title)]);
         root.append(&heading);

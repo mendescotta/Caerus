@@ -14,7 +14,7 @@
 .count-pill { padding: 0 8px; background: alpha(currentColor, 0.1); }
 .state-dot { min-width: 8px; min-height: 8px; margin: 2px; border-radius: 4px; }
 .state-dot.off { background: alpha(currentColor, 0.25); }
-.state-dot.on { background: @theme_selected_bg_color; }
+.state-dot.on { background: currentColor; }
 .pkg-marked { font-weight: bold; }
 .pkg-installed { color: @success_color; }
 .pkg-upgradable { color: @warning_color; }
@@ -56,6 +56,8 @@
 .discover-head { padding: 24px 24px 0; }
 .discover-headed .discover-clamp { padding-top: 14px; }
 .category-tile { min-height: 44px; }
-.app-card { padding: 12px; }
+.app-card { padding: 12px; border: 1px solid @borders; }
 .info-tile { padding: 12px 10px; }
+gridview.store-grid { background: none; }
 gridview.store-grid > child { padding: 6px; }
+gridview.store-grid > child:hover .app-card { background: alpha(currentColor, 0.05); }
