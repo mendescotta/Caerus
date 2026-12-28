@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! What the helper's output says about each package and phase. No widgets.
+//! Rules that turn commands and helper output into package states, phases and
+//! headlines. No widgets.
 use crate::ui::widgets::PillKind;
 use caerus_core::event::Event;
 
