@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Minimal freedesktop `.desktop` key=value parsing and writing, scoped to
 //! exactly the keys this feature needs.
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::backend::package::pkg_format_size;
 use crate::backend::transaction_preview::{TransAction, TransactionError, TransactionPreview};
 use crate::ui::dialog_util::{
@@ -128,7 +129,7 @@ fn error_banner(outer: &gtk::Box, err: &TransactionError) {
     outer.append(&note);
 }
 
-pub fn confirm(
+pub(crate) fn confirm(
     parent: Option<&gtk::Window>,
     installs: &[String],
     upgrades: &[String],
@@ -262,7 +263,7 @@ pub fn confirm(
 }
 
 #[cfg(test)]
-pub fn smoke_test_incomplete_previews() {
+pub(crate) fn smoke_test_incomplete_previews() {
     fn find_button(widget: &gtk::Widget, text: &str) -> Option<gtk::Button> {
         if let Some(button) = widget.downcast_ref::<gtk::Button>() {
             if button.label().as_deref() == Some(text) {

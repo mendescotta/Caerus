@@ -18,7 +18,7 @@ pub(super) fn is_available(pkg: &Package) -> bool {
 }
 
 /// Text for the action bar button.
-pub fn action_label(included: usize, available: usize) -> String {
+pub(super) fn action_label(included: usize, available: usize) -> String {
     if available > 0 && included == available {
         "Upgrade all".to_string()
     } else {
@@ -27,7 +27,7 @@ pub fn action_label(included: usize, available: usize) -> String {
 }
 
 /// Subtitle of the card: total download of the included rows.
-pub fn download_summary(included: usize, bytes: u64) -> String {
+pub(super) fn download_summary(included: usize, bytes: u64) -> String {
     if included == 0 {
         "No updates selected".to_string()
     } else if bytes == 0 {

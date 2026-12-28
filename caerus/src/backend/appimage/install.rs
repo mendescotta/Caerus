@@ -64,6 +64,7 @@ pub(super) fn write_new_file(
         })
         .and_then(|()| file.sync_all());
     if written.is_err() {
+        // A left-over file only takes space.
         let _ = std::fs::remove_file(path);
     }
     written
@@ -123,6 +124,7 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     }
     let result = std::fs::copy(from, to).and_then(|_| std::fs::remove_file(from));
     if result.is_err() {
+        // A left-over file only takes space.
         let _ = std::fs::remove_file(to);
     }
     result
@@ -210,12 +212,15 @@ pub(super) fn install(
     // Returns a description if the moved source could not be put back, so the
     // caller can tell the user where the file is.
     let discard_staged = |appimage_moved: bool| -> Option<String> {
+        // A left-over file only takes space.
         let _ = std::fs::remove_file(&desktop_staged);
         if let Some(staged) = &icon_staged {
+            // A left-over file only takes space.
             let _ = std::fs::remove_file(staged);
         }
         if appimage_moved {
             if target.keep_source {
+                // A left-over file only takes space.
                 let _ = std::fs::remove_file(&appimage_staged);
             } else if let Err(e) = move_file(&appimage_staged, source_path) {
                 return Some(format!(
@@ -305,6 +310,7 @@ pub(super) fn install(
         let restore = if moved {
             discard_staged(true).unwrap_or_default()
         } else {
+            // A left-over file only takes space.
             let _ = std::fs::remove_file(&appimage_staged);
             discard_staged(false);
             String::new()
@@ -327,12 +333,14 @@ pub(super) fn install(
         if target.replacing.is_none() || !dest.is_file() {
             continue;
         }
+        // A left-over backup only takes space.
         let _ = std::fs::remove_file(backup);
         if let Err(e) =
             std::fs::hard_link(dest, backup).or_else(|_| std::fs::copy(dest, backup).map(|_| ()))
         {
             let restore = discard_staged(true).unwrap_or_default();
             for (_, backup) in &backups {
+                // A left-over backup only takes space.
                 let _ = std::fs::remove_file(backup);
             }
             return Err(format!(
@@ -344,6 +352,7 @@ pub(super) fn install(
     }
     let drop_backups = |backups: &[(PathBuf, PathBuf)]| {
         for (_, backup) in backups {
+            // A left-over backup only takes space.
             let _ = std::fs::remove_file(backup);
         }
     };
@@ -374,6 +383,7 @@ pub(super) fn install(
         // The new icon goes unless a backup is about to replace it.
         if let Some(icon) = &icon_path {
             if !backups.iter().any(|(dest, _)| dest == icon) {
+                // A left-over file only takes space.
                 let _ = std::fs::remove_file(icon);
             }
         }
@@ -381,6 +391,7 @@ pub(super) fn install(
         // file had gone missing) was published by this operation: unpublish it.
         let appimage_backed_up = backups.iter().any(|(dest, _)| dest == &appimage_dest);
         if !appimage_backed_up && target.keep_source {
+            // The error that led here is the one to report.
             let _ = std::fs::remove_file(&appimage_dest);
         } else if !appimage_backed_up {
             if let Err(e) = move_file(&appimage_dest, source_path) {
@@ -412,6 +423,7 @@ pub(super) fn install(
     // name; nothing lists it any more.
     if let Some(old_icon) = target.replacing.and_then(|old| old.icon_path.as_ref()) {
         if icon_path.as_ref() != Some(old_icon) {
+            // A left-over icon is harmless.
             let _ = trash_or_delete(old_icon);
         }
     }

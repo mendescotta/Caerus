@@ -159,6 +159,7 @@ fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
         .finalize()
         .iter()
         .fold(String::with_capacity(64), |mut hex, byte| {
+            // Writing to a string cannot fail.
             let _ = write!(hex, "{byte:02x}");
             hex
         }))
@@ -288,6 +289,7 @@ pub fn download_verified(
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
             Err(e) => {
+                // It may have ended already.
                 let _ = child.kill();
                 let _ = child.wait();
                 break Err(e);

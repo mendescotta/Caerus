@@ -11,7 +11,7 @@ use gtk::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
 
-pub fn smoke_test_partial_inventory() {
+pub(crate) fn smoke_test_partial_inventory() {
     let candidate = Package {
         name: "candidate".into(),
         state: PkgState::Installed,
@@ -69,7 +69,7 @@ pub fn smoke_test_partial_inventory() {
 }
 
 /// See `pending_review_lifecycle`; runs inside the single-thread GTK smoke test.
-pub fn smoke_test_pending_review() {
+pub(crate) fn smoke_test_pending_review() {
     let package = Package {
         name: "candidate".into(),
         state: PkgState::Installed,

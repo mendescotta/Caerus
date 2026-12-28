@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::ui::dialog_util::{
     close_button, modal_window, present_focused, run_command_async, text_list_row,
 };
@@ -26,7 +27,7 @@ fn message_row(text: &str, css_class: &str) -> gtk::ListBoxRow {
     row
 }
 
-pub fn show(parent: Option<&gtk::Window>) {
+pub(crate) fn show(parent: Option<&gtk::Window>) {
     let (dlg, outer) = modal_window("Find Owning Package", parent, true, (480, 320), 8);
 
     let hint = gtk::Label::new(Some(if cfg!(feature = "apk") {

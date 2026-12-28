@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Parses Flatpak's own `install`/`update`/`uninstall -v` output into the
 //! shared `Event` vocabulary (`caerus_core::event::Event`), so `apply_dialog`
 //! decodes it with the exact same `Event::parse` it already uses for the

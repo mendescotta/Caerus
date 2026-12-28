@@ -22,7 +22,7 @@ mod status;
 mod upgrade;
 
 #[cfg(test)]
-pub mod smoke;
+pub(crate) mod smoke;
 
 use crate::backend::package::Package;
 use crate::backend::package_store::PackageStore;
@@ -93,7 +93,7 @@ struct WindowState {
     db_watch: RefCell<Option<crate::backend::db_watch::DbWatch>>,
 }
 
-pub fn build_window(app: &gtk::Application) -> gtk::ApplicationWindow {
+pub(crate) fn build_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     // Taken before the initial package load starts, so a database write
     // after that snapshot is recognised once the monitor is attached.
     let snapshot_started = std::time::SystemTime::now();

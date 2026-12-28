@@ -1,9 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! A curated application index; names resolve only against the active backend.
 use crate::backend::package::Package;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-pub struct CatalogApp {
+pub(crate) struct CatalogApp {
     pub category: &'static str,
     pub name: &'static str,
     pub packages: &'static [&'static str],
@@ -11,7 +12,7 @@ pub struct CatalogApp {
     pub desktop: &'static str,
 }
 
-pub const CATEGORIES: &[&str] = &[
+pub(crate) const CATEGORIES: &[&str] = &[
     "Web",
     "Mail & communication",
     "News & podcasts",
@@ -44,7 +45,7 @@ pub const CATEGORIES: &[&str] = &[
 ];
 
 /// Front-page recommendations, by catalog name, shown in this order when available.
-pub const FEATURED: &[&str] = &[
+pub(crate) const FEATURED: &[&str] = &[
     "Firefox",
     "Thunderbird",
     "LibreOffice",
@@ -66,7 +67,7 @@ pub const FEATURED: &[&str] = &[
 ];
 
 /// Symbolic icon for a section tile.
-pub fn category_icon(category: &str) -> &'static str {
+pub(crate) fn category_icon(category: &str) -> &'static str {
     match category {
         "Web" => "web-browser-symbolic",
         "Mail & communication" => "mail-send-symbolic",
@@ -104,7 +105,7 @@ macro_rules! app {
     };
 }
 
-pub const CATALOG: &[CatalogApp] = &[
+pub(crate) const CATALOG: &[CatalogApp] = &[
     app!("Web", "Firefox", "firefox.desktop", "firefox"),
     app!("Web", "Chromium", "chromium.desktop", "chromium"),
     app!("Web", "Falkon", "falkon.desktop", "falkon"),
@@ -2267,7 +2268,7 @@ pub const CATALOG: &[CatalogApp] = &[
     ),
 ];
 
-pub fn contains_package(name: &str) -> bool {
+pub(crate) fn contains_package(name: &str) -> bool {
     static NAMES: OnceLock<HashSet<&'static str>> = OnceLock::new();
     NAMES
         .get_or_init(|| {
@@ -2280,7 +2281,7 @@ pub fn contains_package(name: &str) -> bool {
 }
 
 /// Alias order expresses preference; installed-only or unavailable packages are excluded.
-pub fn available_apps(packages: &[Package]) -> Vec<(&'static CatalogApp, &Package)> {
+pub(crate) fn available_apps(packages: &[Package]) -> Vec<(&'static CatalogApp, &Package)> {
     let by_name: HashMap<_, _> = packages
         .iter()
         .filter(|pkg| pkg.version_available.is_some())
@@ -2298,7 +2299,7 @@ pub fn available_apps(packages: &[Package]) -> Vec<(&'static CatalogApp, &Packag
 }
 
 /// A display entry can come from the curated index or from repository metadata.
-pub struct DiscoverApp {
+pub(crate) struct DiscoverApp {
     pub category: &'static str,
     pub name: String,
     pub desktop: &'static str,
@@ -2452,7 +2453,7 @@ fn classify(pkg: &Package) -> Option<&'static str> {
     }
 }
 
-pub fn discovered_apps(packages: &[Package]) -> Vec<(DiscoverApp, Package)> {
+pub(crate) fn discovered_apps(packages: &[Package]) -> Vec<(DiscoverApp, Package)> {
     let mut result: Vec<_> = available_apps(packages)
         .into_iter()
         .map(|(app, pkg)| (DiscoverApp::from(app), pkg.clone()))

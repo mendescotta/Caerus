@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! In-window toasts for results that do not need a dialog (refresh finished,
 //! cache cleaned, an action that failed).
 //!
@@ -24,7 +25,7 @@ fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
 }
 
 /// A message that reports a failure stays longer and gets the error accent.
-pub fn is_error(message: &str) -> bool {
+pub(crate) fn is_error(message: &str) -> bool {
     ["failed", "could not", "error", "refused", "cannot"]
         .iter()
         .any(|word| contains_ascii_case_insensitive(message, word))
@@ -36,14 +37,14 @@ struct Current {
 }
 
 #[derive(Clone)]
-pub struct ToastHost {
+pub(crate) struct ToastHost {
     overlay: gtk::Overlay,
     area: gtk::Box,
     current: Rc<RefCell<Option<Current>>>,
 }
 
 impl ToastHost {
-    pub fn new(child: &impl IsA<gtk::Widget>) -> Self {
+    pub(crate) fn new(child: &impl IsA<gtk::Widget>) -> Self {
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(child));
         let area = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -58,12 +59,12 @@ impl ToastHost {
         }
     }
 
-    pub fn widget(&self) -> &gtk::Overlay {
+    pub(crate) fn widget(&self) -> &gtk::Overlay {
         &self.overlay
     }
 
     /// Show a toast, replacing the one on screen.
-    pub fn show(&self, message: &str) {
+    pub(crate) fn show(&self, message: &str) {
         self.dismiss();
         let error = is_error(message);
         let card = gtk::Box::builder()
@@ -114,7 +115,7 @@ impl ToastHost {
         close.connect_clicked(move |_| host.dismiss());
     }
 
-    pub fn dismiss(&self) {
+    pub(crate) fn dismiss(&self) {
         let current = self.current.borrow_mut().take();
         if let Some(current) = current {
             if let Some(timeout) = current.timeout {
@@ -125,7 +126,7 @@ impl ToastHost {
     }
 
     #[cfg(test)]
-    pub fn shown(&self) -> Option<(String, bool)> {
+    pub(crate) fn shown(&self) -> Option<(String, bool)> {
         let current = self.current.borrow();
         let card = current.as_ref()?.card.child()?;
         let label = card.first_child()?.downcast::<gtk::Label>().ok()?;
@@ -135,7 +136,7 @@ impl ToastHost {
 
 /// Runs inside the single display test (GTK stays on one thread).
 #[cfg(test)]
-pub fn smoke_test_toasts() {
+pub(crate) fn smoke_test_toasts() {
     let host = ToastHost::new(&gtk::Label::new(Some("content")));
     assert!(host.shown().is_none());
     host.show("Changes applied.");

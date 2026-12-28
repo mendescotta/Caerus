@@ -17,7 +17,7 @@ use crate::ui::discover_items::{category_of, Entry, FlatpakKey, Icon, Offer, Off
 use crate::ui::store_parts::{tile, AppPage, StatusLine, PAGE_ICON};
 use gtk::glib;
 use gtk::prelude::*;
-pub use run::{run_flatpak, scope_toggle_row, SystemActionGuard};
+pub(crate) use run::{run_flatpak, scope_toggle_row, SystemActionGuard};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -90,7 +90,7 @@ fn status(store: &FlatpakStore) -> Option<(String, bool)> {
     })
 }
 
-pub struct FlatpakSource {
+pub(crate) struct FlatpakSource {
     store: FlatpakStore,
     scope: Rc<Cell<FlatpakScope>>,
     session: Rc<dyn Session>,
@@ -100,7 +100,7 @@ pub struct FlatpakSource {
 }
 
 impl FlatpakSource {
-    pub fn new(
+    pub(crate) fn new(
         store: FlatpakStore,
         session: Rc<dyn Session>,
         scope: Rc<Cell<FlatpakScope>>,
@@ -188,23 +188,23 @@ impl FlatpakSource {
     }
 
     /// The line that tells what is loading or failed; hidden otherwise.
-    pub fn status(&self) -> &gtk::Box {
+    pub(crate) fn status(&self) -> &gtk::Box {
         &self.status.root
     }
 
     /// The choice of installation, and its remotes.
-    pub fn tools(&self) -> &gtk::Box {
+    pub(crate) fn tools(&self) -> &gtk::Box {
         &self.tools
     }
 
     /// `changed` runs whenever a load starts or ends.
-    pub fn connect_changed(&self, changed: impl Fn() + 'static) {
+    pub(crate) fn connect_changed(&self, changed: impl Fn() + 'static) {
         self.store.connect_update(changed);
     }
 
     /// Installs the window's busy-state hooks for system-scope actions
     /// (see `SystemActionGuard`).
-    pub fn guard_system_actions(
+    pub(crate) fn guard_system_actions(
         &self,
         try_begin: impl Fn() -> bool + 'static,
         end: impl Fn() + 'static,
@@ -220,7 +220,7 @@ impl FlatpakSource {
     }
 
     /// One entry for each app, remote and branch; `merge` joins them.
-    pub fn entries(&self) -> Vec<Entry> {
+    pub(crate) fn entries(&self) -> Vec<Entry> {
         let mut apps: Vec<_> = self.apps().collect();
         // The first listed is the one preselected: never a beta before stable.
         apps.sort_by_key(|app| app.branch != "stable");
@@ -228,7 +228,7 @@ impl FlatpakSource {
     }
 
     /// The newest releases that are not installed, the newest first.
-    pub fn recent(&self) -> Vec<OfferKey> {
+    pub(crate) fn recent(&self) -> Vec<OfferKey> {
         let mut recent: Vec<_> = self
             .apps()
             .filter(|app| !app.installed)

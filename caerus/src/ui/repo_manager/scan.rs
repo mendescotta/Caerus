@@ -54,7 +54,10 @@ fn apk_owned_file() -> &'static std::path::Path {
 }
 
 /// Repository lines of the Caerus-owned list (the only ones Caerus edits).
-#[cfg_attr(not(feature = "apk"), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "apk", test)),
+    expect(dead_code, reason = "only apk has this list")
+)]
 pub(super) fn apk_owned_lines(contents: &str) -> Vec<String> {
     contents
         .lines()
@@ -64,7 +67,10 @@ pub(super) fn apk_owned_lines(contents: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg_attr(not(feature = "apk"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "apk"),
+    expect(dead_code, reason = "only apk has this list")
+)]
 fn apk_owned_repos() -> Vec<String> {
     std::fs::read_to_string(apk_owned_file())
         .map(|text| apk_owned_lines(&text))

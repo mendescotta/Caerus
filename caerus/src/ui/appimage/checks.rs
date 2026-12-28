@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Update checks, each tied to the exact install it was started for.
 use crate::backend::appimage::AppImageApp;
 use crate::backend::appimage_update::{Release, UpdateCheck};
@@ -6,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 /// Where an app's update check stands.
 #[derive(Clone, Debug, PartialEq)]
-pub enum CheckStatus {
+pub(super) enum CheckStatus {
     /// Running; the number identifies this request.
     Running(u64),
     Done(UpdateCheck),
@@ -19,14 +20,14 @@ pub enum CheckStatus {
 /// removing or updating the app forgets the entry, so a late result is
 /// dropped instead of being offered to whatever is installed by then.
 #[derive(Default)]
-pub struct Checks {
+pub(super) struct Checks {
     next_request: u64,
     entries: HashMap<PathBuf, (AppImageApp, CheckStatus)>,
 }
 
 impl Checks {
     /// Starts a check for `app`; returns its request number.
-    pub fn begin(&mut self, app: &AppImageApp) -> u64 {
+    pub(super) fn begin(&mut self, app: &AppImageApp) -> u64 {
         self.next_request += 1;
         let request = self.next_request;
         self.entries.insert(
@@ -38,7 +39,7 @@ impl Checks {
 
     /// Records `result` for `request`; `false` (and nothing recorded) if
     /// that check was superseded or its app forgotten meanwhile.
-    pub fn finish(&mut self, app: &AppImageApp, request: u64, result: UpdateCheck) -> bool {
+    pub(super) fn finish(&mut self, app: &AppImageApp, request: u64, result: UpdateCheck) -> bool {
         match self.entries.get_mut(&app.desktop_path) {
             Some((owner, status)) if owner == app && *status == CheckStatus::Running(request) => {
                 *status = CheckStatus::Done(result);
@@ -48,12 +49,12 @@ impl Checks {
         }
     }
 
-    pub fn forget(&mut self, id: &Path) {
+    pub(super) fn forget(&mut self, id: &Path) {
         self.entries.remove(id);
     }
 
     /// The check for exactly this install, if any.
-    pub fn status(&self, app: &AppImageApp) -> Option<CheckStatus> {
+    pub(super) fn status(&self, app: &AppImageApp) -> Option<CheckStatus> {
         self.entries
             .get(&app.desktop_path)
             .filter(|(owner, _)| owner == app)
@@ -61,7 +62,7 @@ impl Checks {
     }
 
     /// The release the finished check for this install offers.
-    pub fn release(&self, app: &AppImageApp) -> Option<Release> {
+    pub(super) fn release(&self, app: &AppImageApp) -> Option<Release> {
         match self.status(app)? {
             CheckStatus::Done(check) => check.release().cloned(),
             CheckStatus::Running(_) => None,

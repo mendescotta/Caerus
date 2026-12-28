@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Report-only "restart recommended" card shown after a successful package
 //! transaction. It only names what is affected and may show the command to
 //! run; nothing is ever restarted from here.
@@ -9,14 +10,14 @@ use std::collections::BTreeSet;
 const MAX_SHOWN_PROGRAMS: usize = 12;
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct ServiceItem {
+pub(crate) struct ServiceItem {
     pub name: String,
     /// Command to run by hand, when the init system is one we know.
     pub command: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct Notice {
+pub(crate) struct Notice {
     pub services: Vec<ServiceItem>,
     /// `name (pid)`, at most [`MAX_SHOWN_PROGRAMS`].
     pub programs: Vec<String>,
@@ -51,7 +52,7 @@ fn restart_command(dir: &str, name: &str) -> String {
 }
 
 /// Groups the helper's restart events; `None` when nothing is affected.
-pub fn describe(events: &[Restart]) -> Option<Notice> {
+pub(crate) fn describe(events: &[Restart]) -> Option<Notice> {
     let mut notice = Notice::default();
     let mut seen = BTreeSet::new();
     let mut programs = BTreeSet::new();
@@ -93,7 +94,7 @@ pub fn describe(events: &[Restart]) -> Option<Notice> {
 
 impl Notice {
     /// The card's text lines, without the per-service commands.
-    pub fn lines(&self) -> Vec<String> {
+    pub(crate) fn lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         if !self.services.is_empty() {
             let names: BTreeSet<&str> = self.services.iter().map(|s| s.name.as_str()).collect();
@@ -125,7 +126,7 @@ impl Notice {
 }
 
 /// The card widget, or `None` when nothing needs a restart.
-pub fn build(events: &[Restart]) -> Option<gtk::Box> {
+pub(crate) fn build(events: &[Restart]) -> Option<gtk::Box> {
     let notice = describe(events)?;
     let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
     card.add_css_class("card");

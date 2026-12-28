@@ -75,6 +75,7 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        // The worker may have ended already.
         let _ = self.cmd_tx.send(Cmd::Shutdown);
     }
 }
@@ -241,6 +242,7 @@ impl PackageStore {
                 let Some(snapshot) = snapshots.next() else {
                     break;
                 };
+                // Fails only if nobody listens any more.
                 let _ = results.send(snapshot);
             }
         })

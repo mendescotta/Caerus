@@ -42,6 +42,7 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        // The worker may have ended already.
         let _ = self.tx.send(Cmd::Stop);
     }
 }
@@ -385,8 +386,7 @@ impl PackageStore {
         let n = n.to_owned();
         self.request(|r| Cmd::Extra(n, r), f);
     }
-    pub fn get_missing_deps_async(&self, n: &str, f: impl FnOnce(Option<Vec<String>>) + 'static) {
-        let _ = n;
+    pub fn get_missing_deps_async(&self, _n: &str, f: impl FnOnce(Option<Vec<String>>) + 'static) {
         self.request(Cmd::Missing, f);
     }
     pub fn get_rdeps_transitive_async(

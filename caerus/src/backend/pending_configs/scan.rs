@@ -66,7 +66,7 @@ pub fn try_scan(root: &Path, backend: Backend) -> Result<Vec<PendingConfig>, Str
 
 /// [`try_scan`] without the root check: an unreadable `etc` yields nothing.
 #[cfg(test)]
-pub fn scan(root: &Path, backend: Backend) -> Vec<PendingConfig> {
+pub(super) fn scan(root: &Path, backend: Backend) -> Vec<PendingConfig> {
     scan_listing(root, backend).unwrap_or_default()
 }
 

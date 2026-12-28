@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! System packages as a source of Discover: its catalogue apps that the enabled
 //! repositories have, and the actions their pages offer.
 use super::catalog::{category_icon, discovered_apps, DiscoverApp};
@@ -12,9 +13,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Opens a package in the package list.
-pub type OpenPackage = Rc<RefCell<Option<Box<dyn Fn(&str)>>>>;
+pub(super) type OpenPackage = Rc<RefCell<Option<Box<dyn Fn(&str)>>>>;
 
-pub struct SystemSource {
+pub(super) struct SystemSource {
     available: RefCell<Vec<(DiscoverApp, Package)>>,
     store: RefCell<Option<PackageStore>>,
     on_marks_changed: RefCell<Option<Box<dyn Fn()>>>,
@@ -22,7 +23,7 @@ pub struct SystemSource {
 }
 
 impl SystemSource {
-    pub fn new(open: OpenPackage) -> Rc<Self> {
+    pub(super) fn new(open: OpenPackage) -> Rc<Self> {
         Rc::new(Self {
             available: RefCell::default(),
             store: RefCell::default(),
@@ -32,12 +33,12 @@ impl SystemSource {
     }
 
     /// Lets app pages queue changes in the shared store.
-    pub fn connect_store(&self, store: PackageStore, on_marks_changed: impl Fn() + 'static) {
+    pub(super) fn connect_store(&self, store: PackageStore, on_marks_changed: impl Fn() + 'static) {
         *self.store.borrow_mut() = Some(store);
         *self.on_marks_changed.borrow_mut() = Some(Box::new(on_marks_changed));
     }
 
-    pub fn set_packages(&self, packages: &[Package]) {
+    pub(super) fn set_packages(&self, packages: &[Package]) {
         *self.available.borrow_mut() = discovered_apps(packages);
         crate::startup::trace(format_args!(
             "Discover inventory indexed: {} available applications",
@@ -47,7 +48,7 @@ impl SystemSource {
 
     /// The apps in catalogue order. A package has no developer to name, so
     /// its own name takes that line.
-    pub fn entries(&self) -> Vec<Entry> {
+    pub(super) fn entries(&self) -> Vec<Entry> {
         self.available
             .borrow()
             .iter()
@@ -70,7 +71,7 @@ impl SystemSource {
     }
 
     /// Takes over states and marks from the store; true if any changed.
-    pub fn refresh_marks(&self) -> bool {
+    pub(super) fn refresh_marks(&self) -> bool {
         let Some(store) = self.store.borrow().clone() else {
             return false;
         };
@@ -86,7 +87,12 @@ impl SystemSource {
 
     /// Fills the page of `package`; false, leaving the page alone, when it is
     /// gone. `refresh` runs after its button changed a mark.
-    pub fn fill(self: &Rc<Self>, page: &AppPage, package: &str, refresh: Rc<dyn Fn()>) -> bool {
+    pub(super) fn fill(
+        self: &Rc<Self>,
+        page: &AppPage,
+        package: &str,
+        refresh: Rc<dyn Fn()>,
+    ) -> bool {
         let available = self.available.borrow();
         let Some((app, pkg)) = available.iter().find(|(_, pkg)| pkg.name == package) else {
             return false;
@@ -219,7 +225,7 @@ impl SystemSource {
 
 /// The application's own icon when the theme has one; otherwise its
 /// section's symbol, so uninstalled apps still read as distinct.
-pub fn set_package_icon(
+pub(super) fn set_package_icon(
     image: &gtk::Image,
     size: i32,
     package: &str,

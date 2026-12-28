@@ -42,21 +42,26 @@ pub(super) fn worker(rx: mpsc::Receiver<Cmd>, out: mpsc::Sender<ResultMsg>) {
     while let Ok(c) = rx.recv() {
         match c {
             Cmd::Reload => {
+                // The page that asked may be closed.
                 let _ = out.send(ResultMsg::Packages(load()));
             }
             Cmd::Deps(n, t) => {
+                // The page that asked may be closed.
                 let _ = t.send(info(&n, "--depends"));
             }
             Cmd::Rdeps(n, t) => {
+                // The page that asked may be closed.
                 let _ = t.send(
                     installed_reverse_dependencies()
                         .map(|mut graph| graph.remove(&n).unwrap_or_default()),
                 );
             }
             Cmd::Files(n, t) => {
+                // The page that asked may be closed.
                 let _ = t.send(info(&n, "--contents"));
             }
             Cmd::Extra(n, t) => {
+                // The page that asked may be closed.
                 let _ = t.send(extra(&n));
             }
             Cmd::Missing(t) => {
@@ -66,11 +71,13 @@ pub(super) fn worker(rx: mpsc::Receiver<Cmd>, out: mpsc::Sender<ResultMsg>) {
                 let _ = t.send(None);
             }
             Cmd::RdepsMany(ns, t) => {
+                // The page that asked may be closed.
                 let _ = t.send(
                     installed_reverse_dependencies().map(|graph| transitive_rdeps(&graph, &ns)),
                 );
             }
             Cmd::Preview(ops, t) => {
+                // The page that asked may be closed.
                 let _ = t.send(preview(&ops));
             }
             Cmd::Stop => break,

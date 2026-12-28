@@ -1,13 +1,14 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! What can be done with AppImages, and how far each action is. It asks its
 //! questions in dialogs but owns no page: views show what it reports. All of
 //! it is user-scope, with no privileged session.
 mod add;
 mod checks;
-pub mod icons;
+pub(crate) mod icons;
 mod install;
 mod options;
 
-pub use add::foreign_section;
+pub(crate) use add::foreign_section;
 
 use crate::backend::appimage::{list_integrated, remove, AppImageApp};
 use crate::backend::appimage_foreign::{scan_user, ForeignAppImage};
@@ -26,7 +27,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 /// The latest progress of a download, written by its worker thread.
-pub type Progress = Arc<Mutex<Option<UpdateProgress>>>;
+pub(crate) type Progress = Arc<Mutex<Option<UpdateProgress>>>;
 
 fn report(progress: &Progress, now: UpdateProgress) {
     if let Ok(mut current) = progress.lock() {
@@ -41,7 +42,7 @@ enum Busy {
 }
 
 /// What an installed app is busy with, or what is known about its updates.
-pub enum AppStatus {
+pub(crate) enum AppStatus {
     Idle,
     /// A launcher left behind by a partial removal, or an AppImage deleted
     /// by hand: it can't run or update, but Remove cleans it up.
@@ -54,14 +55,14 @@ pub enum AppStatus {
 
 /// The install of a catalogue app.
 #[derive(Clone)]
-pub enum Job {
+pub(crate) enum Job {
     Running(Progress),
     Failed(String),
 }
 
 /// An install job's key: the repository and the feed entry, since one
 /// repository can publish several of the feed's products.
-pub fn repo_key(app: &HubApp) -> String {
+pub(crate) fn repo_key(app: &HubApp) -> String {
     let (owner, repo) = &app.github;
     format!(
         "{}/{}#{}",
@@ -96,7 +97,7 @@ fn ask(parent: Option<&gtk::Window>, question: &Ask, done: impl FnOnce(bool) + '
 /// of the same app must never overlap, or a late update would recreate a
 /// just-removed app.
 #[derive(Default)]
-pub struct Actions {
+pub(crate) struct Actions {
     apps: RefCell<Vec<AppImageApp>>,
     /// AppImages on this computer that Caerus does not manage.
     foreign: RefCell<Vec<ForeignAppImage>>,
@@ -114,7 +115,7 @@ pub struct Actions {
 
 impl Actions {
     /// `changed` runs after anything here changed, except progress.
-    pub fn connect_changed(&self, changed: impl Fn() + 'static) {
+    pub(crate) fn connect_changed(&self, changed: impl Fn() + 'static) {
         self.changed.borrow_mut().push(Rc::new(changed));
     }
 
@@ -125,23 +126,23 @@ impl Actions {
         }
     }
 
-    pub fn apps(&self) -> Vec<AppImageApp> {
+    pub(crate) fn apps(&self) -> Vec<AppImageApp> {
         self.apps.borrow().clone()
     }
 
-    pub fn message(&self) -> Option<(String, bool)> {
+    pub(crate) fn message(&self) -> Option<(String, bool)> {
         self.message.borrow().clone()
     }
 
-    pub fn job(&self, key: &str) -> Option<Job> {
+    pub(crate) fn job(&self, key: &str) -> Option<Job> {
         self.jobs.borrow().get(key).cloned()
     }
 
-    pub fn origin(&self, app: &AppImageApp) -> Option<String> {
+    pub(crate) fn origin(&self, app: &AppImageApp) -> Option<String> {
         self.origins.borrow().get(&app.desktop_path).cloned()
     }
 
-    pub fn status(&self, app: &AppImageApp) -> AppStatus {
+    pub(crate) fn status(&self, app: &AppImageApp) -> AppStatus {
         match self.busy.borrow().get(&app.desktop_path) {
             Some(Busy::Removing) => return AppStatus::Removing,
             Some(Busy::Updating(progress)) => return AppStatus::Updating(progress.clone()),
@@ -162,7 +163,7 @@ impl Actions {
         self.notify();
     }
 
-    pub fn reload(self: &Rc<Self>) {
+    pub(crate) fn reload(self: &Rc<Self>) {
         let request = self.reload_request.get() + 1;
         self.reload_request.set(request);
         let weak = Rc::downgrade(self);
@@ -219,7 +220,7 @@ impl Actions {
         busy
     }
 
-    pub fn launch(self: &Rc<Self>, app: &AppImageApp, display: gtk::gdk::Display) {
+    pub(crate) fn launch(self: &Rc<Self>, app: &AppImageApp, display: gtk::gdk::Display) {
         let weak = Rc::downgrade(self);
         let to_read = app.clone();
         let app = app.clone();
@@ -261,13 +262,17 @@ impl Actions {
         );
     }
 
-    pub fn edit_launch_options(self: &Rc<Self>, app: &AppImageApp, parent: Option<&gtk::Window>) {
+    pub(crate) fn edit_launch_options(
+        self: &Rc<Self>,
+        app: &AppImageApp,
+        parent: Option<&gtk::Window>,
+    ) {
         if !self.is_busy(app) {
             options::show(parent, self, app);
         }
     }
 
-    pub fn check(self: &Rc<Self>, app: &AppImageApp) {
+    pub(crate) fn check(self: &Rc<Self>, app: &AppImageApp) {
         let request = self.checks.borrow_mut().begin(app);
         self.notify();
         let weak = Rc::downgrade(self);
@@ -292,7 +297,7 @@ impl Actions {
     }
 
     /// Applies the release the last check of `app` found.
-    pub fn update(self: &Rc<Self>, app: &AppImageApp, parent: Option<&gtk::Window>) {
+    pub(crate) fn update(self: &Rc<Self>, app: &AppImageApp, parent: Option<&gtk::Window>) {
         let Some(release) = self.checks.borrow().release(app) else {
             return;
         };
@@ -385,7 +390,7 @@ impl Actions {
         self.reload();
     }
 
-    pub fn remove(self: &Rc<Self>, app: &AppImageApp, parent: Option<&gtk::Window>) {
+    pub(crate) fn remove(self: &Rc<Self>, app: &AppImageApp, parent: Option<&gtk::Window>) {
         if self.is_busy(app) {
             return;
         }
@@ -443,13 +448,13 @@ impl Actions {
 #[cfg(test)]
 impl Actions {
     /// Lists `apps` and `foreign` without looking at the computer.
-    pub fn set_for_test(&self, apps: Vec<AppImageApp>, foreign: Vec<ForeignAppImage>) {
+    pub(crate) fn set_for_test(&self, apps: Vec<AppImageApp>, foreign: Vec<ForeignAppImage>) {
         self.apps.replace(apps);
         self.foreign.replace(foreign);
         self.notify();
     }
 
-    pub fn updating_for_test(&self, app: &AppImageApp) {
+    pub(crate) fn updating_for_test(&self, app: &AppImageApp) {
         let busy = Busy::Updating(Progress::default());
         self.busy
             .borrow_mut()
@@ -457,7 +462,7 @@ impl Actions {
         self.notify();
     }
 
-    pub fn checked_for_test(&self, app: &AppImageApp, check: UpdateCheck) {
+    pub(crate) fn checked_for_test(&self, app: &AppImageApp, check: UpdateCheck) {
         let request = self.checks.borrow_mut().begin(app);
         self.checks.borrow_mut().finish(app, request, check);
         self.notify();

@@ -118,6 +118,7 @@ pub(super) fn supervise(
                     tail.drain(..tail.len() - 16 * 1024);
                 }
             }
+            // Fails only if nobody listens any more.
             let _ = stderr_tx.send(tail);
         });
     }
@@ -129,6 +130,7 @@ pub(super) fn supervise(
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             Ok(None) => {
+                // It may have ended already.
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
@@ -140,6 +142,7 @@ pub(super) fn supervise(
             Err(e) => {
                 // Never leave the runtime extracting unsupervised.
                 let _ = child.kill();
+                // It may have ended already.
                 let _ = child.wait();
                 return Err(format!("could not wait for {}: {e}", source.display()));
             }

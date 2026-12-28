@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Notices when the installed-package database changes outside Caerus
 //! (someone ran `xbps-install` / `apk add` in a terminal).
 //!

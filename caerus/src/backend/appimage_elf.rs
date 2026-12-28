@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Reads the `.upd_info` ELF section AppImage tooling embeds in the
 //! AppImage's own binary to carry its update-information string.
 //!

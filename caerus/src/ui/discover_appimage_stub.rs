@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Stand-in for `ui::discover_appimage` when the `appimage` feature is off, so
 //! Discover needs no cfg of its own. No source is ever made then.
 use super::discover_items::{AppKey, Entry, OfferKey};
@@ -6,30 +7,30 @@ use std::rc::Rc;
 
 pub(super) fn show_icon(_image: &gtk::Image, _size: i32, _key: &str) {}
 
-pub struct AppImageSource {
+pub(crate) struct AppImageSource {
     empty: gtk::Box,
 }
 
 impl AppImageSource {
-    pub fn new() -> Rc<Self> {
+    pub(crate) fn new() -> Rc<Self> {
         Rc::new(Self {
             empty: gtk::Box::new(gtk::Orientation::Horizontal, 0),
         })
     }
 
-    pub fn status(&self) -> &gtk::Box {
+    pub(crate) fn status(&self) -> &gtk::Box {
         &self.empty
     }
 
-    pub fn tools(&self) -> &gtk::Box {
+    pub(crate) fn tools(&self) -> &gtk::Box {
         &self.empty
     }
 
-    pub fn connect_changed(&self, _changed: impl Fn() + 'static) {}
+    pub(crate) fn connect_changed(&self, _changed: impl Fn() + 'static) {}
 
-    pub fn activate(self: &Rc<Self>) {}
+    pub(crate) fn activate(self: &Rc<Self>) {}
 
-    pub fn entries(&self) -> Vec<Entry> {
+    pub(crate) fn entries(&self) -> Vec<Entry> {
         Vec::new()
     }
 

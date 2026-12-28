@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Async (never blocking the GTK thread) client for the fwupd daemon on the
 //! system bus. Read-only: `GetDevices`, `GetUpgrades`, `GetRemotes`, the
 //! daemon properties and the change signals. Installing and refreshing go
@@ -81,6 +82,7 @@ pub async fn probe() -> Result<Probe, String> {
     };
     let owner = call("NameHasOwner", Some((FWUPD_BUS_NAME,).to_variant())).await;
     let activatable = call("ListActivatableNames", None).await;
+    // Both answers are in; the connection is dropped either way.
     let _ = connection.close_future().await;
     Ok(probe_result(owner, activatable))
 }

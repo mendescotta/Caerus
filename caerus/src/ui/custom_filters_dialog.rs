@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::backend::custom_filters::{sanitize, CustomFilters, FilterKind};
 use crate::ui::dialog_util::{close_button, modal_window, present_focused};
 use gtk::prelude::*;
@@ -264,7 +265,7 @@ fn show_rename_filter_dialog(parent: Option<gtk::Window>, inner: &Rc<Inner>, old
     present_focused(&dlg, &entry);
 }
 
-pub fn show(
+pub(crate) fn show(
     parent: Option<gtk::Window>,
     custom_filters: Rc<RefCell<CustomFilters>>,
     on_changed: impl Fn() + 'static,

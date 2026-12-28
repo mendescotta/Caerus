@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-pub mod compact;
+pub(crate) mod compact;
 #[cfg(feature = "xbps")]
-pub mod review;
+pub(crate) mod review;
 mod startup;
 
 use gtk::prelude::*;

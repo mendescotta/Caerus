@@ -11,7 +11,10 @@ use std::rc::Rc;
 /// gets a fresh, unprivileged `FlatpakSession` (no persistent process, per
 /// its own doc comment); system scope reuses the app's shared privileged
 /// session, which now recognizes the FLATPAK_* verbs caerus-helper added.
-pub fn session_for_scope(scope: FlatpakScope, system_session: &Rc<dyn Session>) -> Rc<dyn Session> {
+pub(super) fn session_for_scope(
+    scope: FlatpakScope,
+    system_session: &Rc<dyn Session>,
+) -> Rc<dyn Session> {
     match scope {
         FlatpakScope::User => Rc::new(FlatpakSession::new(FlatpakScope::User)),
         FlatpakScope::System => system_session.clone(),
@@ -21,7 +24,7 @@ pub fn session_for_scope(scope: FlatpakScope, system_session: &Rc<dyn Session>) 
 /// A linked pair of toggle buttons for picking user vs. system scope,
 /// shared (by construction, not just by value) between Discover
 /// and the remote manager dialog via the same `Rc<Cell<FlatpakScope>>`.
-pub fn scope_toggle_row(
+pub(crate) fn scope_toggle_row(
     scope: &Rc<Cell<FlatpakScope>>,
     on_toggle: impl Fn(FlatpakScope) + 'static,
 ) -> (gtk::Box, gtk::ToggleButton, gtk::ToggleButton) {
@@ -78,14 +81,14 @@ struct GuardHooks {
 /// while it is busy and mark it busy while a system action runs.
 /// User-scope actions use their own unprivileged session and skip this.
 #[derive(Clone, Default)]
-pub struct SystemActionGuard {
+pub(crate) struct SystemActionGuard {
     hooks: Rc<RefCell<Option<GuardHooks>>>,
 }
 
 impl SystemActionGuard {
     /// `try_begin` returns whether an action may start now (and, if so,
     /// marks the window busy); `end` clears that busy state.
-    pub fn install(&self, try_begin: impl Fn() -> bool + 'static, end: impl Fn() + 'static) {
+    pub(crate) fn install(&self, try_begin: impl Fn() -> bool + 'static, end: impl Fn() + 'static) {
         self.hooks.replace(Some(GuardHooks {
             try_begin: Box::new(try_begin),
             end: Box::new(end),
@@ -108,7 +111,7 @@ impl SystemActionGuard {
 
 /// Runs Flatpak `commands` in `scope` with a progress dialog. System scope
 /// goes through `guard` first and does nothing if the window is busy.
-pub fn run_flatpak(
+pub(crate) fn run_flatpak(
     parent: Option<&gtk::Window>,
     scope: FlatpakScope,
     system_session: &Rc<dyn Session>,

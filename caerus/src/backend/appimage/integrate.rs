@@ -295,6 +295,7 @@ pub fn set_launch_options(
     let written = write_new_file(&staged, &updated, Some(metadata.permissions()))
         .and_then(|()| std::fs::rename(&staged, &app.desktop_path));
     if let Err(e) = written {
+        // A left-over file only takes space.
         let _ = std::fs::remove_file(&staged);
         return Err(format!("could not write the desktop entry: {e}"));
     }

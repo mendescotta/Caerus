@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-pub struct AppImageSource {
+pub(crate) struct AppImageSource {
     actions: Rc<Actions>,
     catalogue: RefCell<Vec<Rc<HubApp>>>,
     /// What `entries` last listed.
@@ -51,7 +51,7 @@ pub struct AppImageSource {
 }
 
 impl AppImageSource {
-    pub fn new() -> Rc<Self> {
+    pub(crate) fn new() -> Rc<Self> {
         let source = Self::build();
         source.actions.reload();
         source
@@ -107,17 +107,17 @@ impl AppImageSource {
     }
 
     /// What went wrong or is loading; hidden when there is nothing to say.
-    pub fn status(&self) -> &gtk::Box {
+    pub(crate) fn status(&self) -> &gtk::Box {
         &self.status
     }
 
     /// "Add AppImage…", and the AppImages Caerus does not manage.
-    pub fn tools(&self) -> &gtk::Box {
+    pub(crate) fn tools(&self) -> &gtk::Box {
         &self.tools
     }
 
     /// `changed` runs whenever the apps or what they are busy with changed.
-    pub fn connect_changed(&self, changed: impl Fn() + 'static) {
+    pub(crate) fn connect_changed(&self, changed: impl Fn() + 'static) {
         self.changed.replace(Some(Rc::new(changed)));
     }
 
@@ -151,7 +151,7 @@ impl AppImageSource {
 
     /// Call it when the source is shown: loads the catalogue unless a fresh
     /// one is there.
-    pub fn activate(self: &Rc<Self>) {
+    pub(crate) fn activate(self: &Rc<Self>) {
         let fresh = self
             .fresh_until
             .get()
@@ -208,7 +208,7 @@ impl AppImageSource {
         self.notify();
     }
 
-    pub fn entries(&self) -> Vec<Entry> {
+    pub(crate) fn entries(&self) -> Vec<Entry> {
         if let Some(entries) = &*self.unchanged.borrow() {
             return entries.clone();
         }
@@ -434,24 +434,24 @@ fn add_tiles(page: &AppPage, app: &StoreApp, category: &str) {
 #[cfg(test)]
 impl AppImageSource {
     /// A source that looks at neither the computer nor the network.
-    pub fn for_test() -> Rc<Self> {
+    pub(crate) fn for_test() -> Rc<Self> {
         Self::build()
     }
 
-    pub fn set_for_test(&self, catalogue: Vec<HubApp>, apps: Vec<AppImageApp>) {
+    pub(crate) fn set_for_test(&self, catalogue: Vec<HubApp>, apps: Vec<AppImageApp>) {
         self.set_catalogue(catalogue);
         self.actions.set_for_test(apps, Vec::new());
     }
 
-    pub fn checked_for_test(&self, app: &AppImageApp, check: UpdateCheck) {
+    pub(crate) fn checked_for_test(&self, app: &AppImageApp, check: UpdateCheck) {
         self.actions.checked_for_test(app, check);
     }
 
-    pub fn updating_for_test(&self, app: &AppImageApp) {
+    pub(crate) fn updating_for_test(&self, app: &AppImageApp) {
         self.actions.updating_for_test(app);
     }
 
-    pub fn fail_for_test(&self, message: &str) {
+    pub(crate) fn fail_for_test(&self, message: &str) {
         self.loaded(Err(message.into()), Duration::ZERO);
     }
 }

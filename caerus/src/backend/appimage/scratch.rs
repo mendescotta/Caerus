@@ -157,6 +157,7 @@ pub(crate) struct ScratchGuard(pub(crate) PathBuf);
 
 impl Drop for ScratchGuard {
     fn drop(&mut self) {
+        // A left-over file only takes space.
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }

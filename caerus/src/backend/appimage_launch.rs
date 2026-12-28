@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Per-AppImage launch options: extra command-line arguments and
 //! environment variables, stored in the app's desktop entry (the
 //! `X-Caerus-LaunchArgs`/`X-Caerus-LaunchEnv` keys) and written into every

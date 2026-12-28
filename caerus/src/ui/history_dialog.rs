@@ -1,10 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::backend::history;
 use crate::ui::dialog_util::{close_button, dialog_search_entry, modal_window, present_focused};
 use crate::ui::widgets::{set_pill, status_pill, EmptyState, PillKind};
 use gtk::prelude::*;
 use std::rc::Rc;
 
-pub fn show(parent: Option<&gtk::Window>) {
+pub(crate) fn show(parent: Option<&gtk::Window>) {
     let (dlg, outer) = modal_window("Transaction History", parent, true, (680, 540), 12);
     let search = dialog_search_entry(
         &dlg,

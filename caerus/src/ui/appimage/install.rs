@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Installing a catalogue app from its latest GitHub release.
 use super::{ask, repo_key, Actions, Ask, Job, Progress};
 use crate::backend::appimage::AppImageApp;
@@ -39,7 +40,7 @@ fn asset_label(asset: &ReleaseAsset) -> String {
 impl Actions {
     /// `products` are the names of the catalogue entries sharing `app`'s
     /// repository, its own included.
-    pub fn install(
+    pub(crate) fn install(
         self: &Rc<Self>,
         app: &HubApp,
         products: Vec<String>,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Unprivileged `Session` backed directly by the `flatpak` CLI: one child
 //! process per command, no persistent helper and no idle timer (unlike
 //! `Transaction`, which keeps one alive to amortize pkexec auth cost — a
@@ -117,10 +118,13 @@ fn run_command(commands: &[String], scope: FlatpakScope, tx: &mpsc::Sender<Worke
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn();
-        let Ok(mut child) = child else {
-            let error = child.unwrap_err();
-            let _ = tx.send(WorkerMsg::Line(format!("Could not run flatpak: {error}")));
-            return false;
+        let mut child = match child {
+            Ok(child) => child,
+            Err(error) => {
+                // Fails only if nobody listens any more.
+                let _ = tx.send(WorkerMsg::Line(format!("Could not run flatpak: {error}")));
+                return false;
+            }
         };
         // `Builder::spawn`, not `thread::spawn`: if the OS refuses a new
         // thread here, this runs on a GTK action callback, where unwinding
@@ -133,6 +137,7 @@ fn run_command(commands: &[String], scope: FlatpakScope, tx: &mpsc::Sender<Worke
             std::thread::Builder::new()
                 .spawn(move || {
                     for_each_record(stderr, |line| {
+                        // Fails only if nobody listens any more.
                         let _ = tx.send(WorkerMsg::Line(line));
                     });
                 })
@@ -140,10 +145,12 @@ fn run_command(commands: &[String], scope: FlatpakScope, tx: &mpsc::Sender<Worke
         });
         if let Some(stdout) = child.stdout.take() {
             for_each_record(stdout, |line| {
+                // Fails only if nobody listens any more.
                 let _ = tx.send(WorkerMsg::Line(line));
             });
         }
         if let Some(stderr_thread) = stderr_thread {
+            // Its lines were already sent; a panic there changes nothing here.
             let _ = stderr_thread.join();
         }
         let Ok(status) = child.wait() else {
@@ -199,6 +206,7 @@ impl Session for FlatpakSession {
         if std::thread::Builder::new()
             .spawn(move || {
                 let ok = run_command(&commands, scope, &tx);
+                // Fails only if nobody listens any more.
                 let _ = tx.send(WorkerMsg::Done(ok));
             })
             .is_err()

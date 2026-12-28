@@ -123,12 +123,12 @@ struct Inner {
 }
 
 #[derive(Clone)]
-pub struct FirmwarePage {
+pub(crate) struct FirmwarePage {
     inner: Rc<Inner>,
 }
 
 impl FirmwarePage {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let built = layout::build();
         let inner = Rc::new(built.inner);
         inner.wire(&built.retry, &built.reconnect);
@@ -136,18 +136,18 @@ impl FirmwarePage {
         Self { inner }
     }
 
-    pub fn widget(&self) -> &gtk::Widget {
+    pub(crate) fn widget(&self) -> &gtk::Widget {
         self.inner.root.upcast_ref()
     }
 
     /// Whether an update is being written to a device right now.
-    pub fn is_installing(&self) -> bool {
+    pub(crate) fn is_installing(&self) -> bool {
         self.inner.state.borrow().busy == Some(Busy::Install)
     }
 
     /// Calls `callback` once fwupd is known to be present (immediately if it
     /// already is). The page stays out of the navigation until then.
-    pub fn connect_available(&self, callback: impl Fn() + 'static) {
+    pub(crate) fn connect_available(&self, callback: impl Fn() + 'static) {
         if self.inner.available.get() {
             callback();
         }
@@ -155,7 +155,7 @@ impl FirmwarePage {
     }
 
     /// Starts the one-off probe of the system bus (never starts fwupd).
-    pub fn start_probe(&self) {
+    pub(crate) fn start_probe(&self) {
         let weak = Rc::downgrade(&self.inner);
         glib::idle_add_local_once(move || {
             glib::spawn_future_local(async move {

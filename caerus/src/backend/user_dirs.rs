@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Where Caerus keeps per-user files, and how it writes them. One place for
 //! the XDG base-directory rules, so every settings file resolves the same
 //! way, and one writer that never leaves a half-written file behind.
@@ -65,6 +66,7 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         })
         .and_then(|()| std::fs::rename(&tmp, path));
     if result.is_err() {
+        // A left-over file only takes space.
         let _ = std::fs::remove_file(&tmp);
     }
     result

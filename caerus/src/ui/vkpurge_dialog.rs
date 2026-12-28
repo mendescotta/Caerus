@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::backend::session::Session;
 use crate::ui::apply_dialog;
 use crate::ui::dialog_util::{close_button, confirm, modal_window, present_focused, Confirm, Line};
@@ -10,7 +11,9 @@ use std::process::Command;
 use std::rc::Rc;
 
 mod imp {
-    use super::*;
+    use super::{Cell, RefCell};
+    use gtk::prelude::*;
+    use gtk::subclass::prelude::*;
 
     #[derive(Default, glib::Properties)]
     #[properties(wrapper_type = super::KernelObject)]
@@ -290,7 +293,7 @@ fn purge_checked(
     ))
 }
 
-pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
+pub(crate) fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
     let (dlg, outer) = modal_window("Purge Old Kernels", parent, true, (460, 420), 8);
 
     let hint = gtk::Label::new(Some(

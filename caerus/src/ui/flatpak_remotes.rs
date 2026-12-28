@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Flatpak remote (repository) manager. Modeled on repo_manager.rs's dialog
 //! shell, but with no fingerprint/key-trust step — Flatpak remotes use a
 //! different trust model (GPG signing baked into the repo itself), not the
@@ -22,12 +23,12 @@ fn scope_flag(scope: FlatpakScope) -> &'static str {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FlatpakRemote {
+pub(crate) struct FlatpakRemote {
     pub name: String,
     pub url: String,
 }
 
-pub fn parse_remote_list(output: &str) -> Vec<FlatpakRemote> {
+pub(crate) fn parse_remote_list(output: &str) -> Vec<FlatpakRemote> {
     output
         .lines()
         .filter_map(|line| {
@@ -117,14 +118,11 @@ fn dlg_of(inner: &Inner) -> Option<gtk::Window> {
 }
 
 /// Queries `flatpak remotes` for the scope selected right now, off the GTK
-/// main thread (list_remotes blocks on a child process; running it inline
-/// here froze the window — reported by CodeRabbit on PR #52 — every time
-/// the dialog opened, the scope toggle was used, or any remote command
-/// completed, all of which called this). The scope is captured before the
-/// query starts; if it no longer matches `inner.scope` by the time the
-/// reply arrives (the user toggled scope again while this query was still
-/// running), the reply is discarded instead of being rendered for the
-/// wrong scope.
+/// main thread: it waits for a child process, which would freeze the window.
+/// The scope is captured before the query starts; if it no longer matches
+/// `inner.scope` by the time the reply arrives (the user toggled scope again
+/// while this query was still running), the reply is discarded instead of
+/// being rendered for the wrong scope.
 fn refresh(inner: &Rc<Inner>, add_flathub: &gtk::Button) {
     let requested_scope = inner.scope.get();
     let seq = inner.refresh_seq.get() + 1;
@@ -300,7 +298,7 @@ fn render_remotes(inner: &Rc<Inner>, add_flathub: &gtk::Button, remotes: Vec<Fla
     }
 }
 
-pub fn show(
+pub(crate) fn show(
     parent: Option<&gtk::Window>,
     system_session: Rc<dyn Session>,
     guard: SystemActionGuard,

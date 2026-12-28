@@ -301,6 +301,7 @@ fn download_replacing(
             .map_err(|e| format!("could not save {}: {e}", dest.display()))?;
         Ok(bytes)
     })();
+    // A left-over file only takes space.
     let _ = std::fs::remove_file(&tmp);
     result
 }

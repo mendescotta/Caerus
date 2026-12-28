@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Small shared building blocks for the task pages: the page header, the
 //! icon + title empty state and the status pill. Spacing lives in CSS
 //! (`.empty-state`, `.pkg-status`).
@@ -9,7 +10,7 @@ use gtk::prelude::*;
 /// bytes. Anything else (other schemes such as `file:` or `javascript:`, no
 /// host, unparsable) is `None` and should be shown as plain text. Use it for
 /// every URL that comes from package or AppStream metadata.
-pub fn web_url(url: &str) -> Option<&str> {
+pub(crate) fn web_url(url: &str) -> Option<&str> {
     if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return None;
     }
@@ -32,7 +33,7 @@ pub fn web_url(url: &str) -> Option<&str> {
 /// Text of a rejected URL made safe to show in a label: control characters
 /// (including NUL, which GTK would truncate at or panic on) become visible
 /// `\u{..}` escapes.
-pub fn display_escape(text: &str) -> String {
+pub(crate) fn display_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_control() {
@@ -45,7 +46,7 @@ pub fn display_escape(text: &str) -> String {
 }
 
 /// A wrapping, selectable, non-clickable label for text that is not a link.
-pub fn plain_url_label(text: &str) -> gtk::Label {
+pub(crate) fn plain_url_label(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(&display_escape(text)));
     label.set_selectable(true);
     label.set_xalign(0.0);
@@ -57,7 +58,7 @@ pub fn plain_url_label(text: &str) -> gtk::Label {
 
 /// A link button for a validated URL, or a selectable plain label for one
 /// that fails `web_url`.
-pub fn link_or_text(url: &str, label: &str) -> gtk::Widget {
+pub(crate) fn link_or_text(url: &str, label: &str) -> gtk::Widget {
     if let Some(url) = web_url(url) {
         gtk::LinkButton::with_label(url, label).upcast()
     } else {
@@ -69,13 +70,13 @@ pub fn link_or_text(url: &str, label: &str) -> gtk::Widget {
 
 /// Page heading with a subtitle line underneath.
 #[derive(Clone)]
-pub struct PageHeader {
+pub(crate) struct PageHeader {
     root: gtk::Box,
     subtitle: gtk::Label,
 }
 
 impl PageHeader {
-    pub fn new(title: &str, subtitle: &str) -> Self {
+    pub(crate) fn new(title: &str, subtitle: &str) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let heading = gtk::Label::new(Some(title));
         heading.set_xalign(0.0);
@@ -94,11 +95,11 @@ impl PageHeader {
         }
     }
 
-    pub fn widget(&self) -> &gtk::Box {
+    pub(crate) fn widget(&self) -> &gtk::Box {
         &self.root
     }
 
-    pub fn set_subtitle(&self, text: &str) {
+    pub(crate) fn set_subtitle(&self, text: &str) {
         self.subtitle.set_text(text);
         self.subtitle.set_visible(!text.is_empty());
         self.subtitle
@@ -106,14 +107,14 @@ impl PageHeader {
     }
 
     #[cfg(test)]
-    pub fn subtitle_text(&self) -> String {
+    pub(crate) fn subtitle_text(&self) -> String {
         self.subtitle.text().to_string()
     }
 }
 
 /// A large icon, a title and an optional subtitle, centered in the page.
 #[derive(Clone)]
-pub struct EmptyState {
+pub(crate) struct EmptyState {
     root: gtk::Box,
     icon: gtk::Image,
     title: gtk::Label,
@@ -121,7 +122,7 @@ pub struct EmptyState {
 }
 
 impl EmptyState {
-    pub fn new(icon_name: &str, title: &str, subtitle: &str) -> Self {
+    pub(crate) fn new(icon_name: &str, title: &str, subtitle: &str) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
         root.add_css_class("empty-state");
         root.set_valign(gtk::Align::Center);
@@ -149,11 +150,11 @@ impl EmptyState {
         }
     }
 
-    pub fn widget(&self) -> &gtk::Box {
+    pub(crate) fn widget(&self) -> &gtk::Box {
         &self.root
     }
 
-    pub fn set(&self, icon_name: &str, title: &str, subtitle: &str) {
+    pub(crate) fn set(&self, icon_name: &str, title: &str, subtitle: &str) {
         self.icon.set_icon_name(Some(icon_name));
         self.title.set_text(title);
         self.subtitle.set_text(subtitle);
@@ -168,23 +169,23 @@ impl EmptyState {
     }
 
     /// Append an action (for example a retry button) under the text.
-    pub fn add_action(&self, button: &impl IsA<gtk::Widget>) {
+    pub(crate) fn add_action(&self, button: &impl IsA<gtk::Widget>) {
         self.root.append(button);
     }
 
     #[cfg(test)]
-    pub fn title_text(&self) -> String {
+    pub(crate) fn title_text(&self) -> String {
         self.title.text().to_string()
     }
 
     #[cfg(test)]
-    pub fn subtitle_text(&self) -> String {
+    pub(crate) fn subtitle_text(&self) -> String {
         self.subtitle.text().to_string()
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PillKind {
+pub(crate) enum PillKind {
     Done,
     Failed,
     Held,
@@ -217,7 +218,7 @@ impl PillKind {
 
 /// One status pill style (`.pkg-status` plus a variant) for rows, dialogs and
 /// history, instead of per-place coloured text.
-pub fn status_pill(text: &str, kind: PillKind) -> gtk::Label {
+pub(crate) fn status_pill(text: &str, kind: PillKind) -> gtk::Label {
     let pill = gtk::Label::new(None);
     pill.add_css_class("chip");
     pill.add_css_class("pkg-status");
@@ -226,7 +227,7 @@ pub fn status_pill(text: &str, kind: PillKind) -> gtk::Label {
     pill
 }
 
-pub fn set_pill(pill: &gtk::Label, text: &str, kind: PillKind) {
+pub(crate) fn set_pill(pill: &gtk::Label, text: &str, kind: PillKind) {
     // Rows update their pill text on every progress event but usually keep
     // the same kind (e.g. repeated "Accent" stages); skip the CSS churn
     // unless the kind actually changed.

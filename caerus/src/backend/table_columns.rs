@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Saved column layout of a table (visibility, order, resized widths, sort),
 //! one small text file per table under the Caerus config directory.
 //!

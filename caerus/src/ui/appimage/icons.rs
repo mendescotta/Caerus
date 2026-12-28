@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The catalogue's icons, downloaded and decoded off the GTK thread.
 use crate::backend::appimage_hub::cached_icon;
 use crate::ui::dialog_util::run_async;
@@ -92,7 +93,7 @@ thread_local! {
 /// once the queue gets to it. Cards are reused for other apps, so the image
 /// is tagged with the icon it waits for (its widget name, which
 /// `clear_icon_tile` resets), and a late icon only lands where it is awaited.
-pub fn show(image: &gtk::Image, size: i32, key: &str) {
+pub(crate) fn show(image: &gtk::Image, size: i32, key: &str) {
     let texture = ICONS.with_borrow_mut(|icons| {
         let texture = icons.textures.get(key).cloned();
         if texture.is_none() && !icons.failed.contains(key) {

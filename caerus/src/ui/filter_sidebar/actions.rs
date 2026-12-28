@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SidebarAction {
+pub(crate) enum SidebarAction {
     FullUpgrade,
     RemoveOrphans,
     ForceRemove,

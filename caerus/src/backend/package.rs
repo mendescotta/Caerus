@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use glib::subclass::prelude::*;
 use std::cell::RefCell;
 
@@ -204,7 +205,8 @@ pub fn pkg_format_size(bytes: u64) -> String {
 }
 
 mod imp {
-    use super::*;
+    use super::{Package, RefCell};
+    use glib::subclass::prelude::*;
 
     #[derive(Default)]
     pub struct PackageObject {

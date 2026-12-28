@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 #[cfg(test)]
 #[derive(Debug)]
-pub struct Probe {
+pub(crate) struct Probe {
     pub subtitle: String,
     pub card_sub: String,
     pub upgrade_label: String,
@@ -38,7 +38,7 @@ fn labels(widget: &gtk::Widget, out: &mut Vec<String>) {
 }
 
 #[cfg(test)]
-pub fn smoke_test_rows() {
+pub(crate) fn smoke_test_rows() {
     let pkg = |name: &str, state, size| Package {
         name: name.into(),
         state,
@@ -91,12 +91,12 @@ pub fn smoke_test_rows() {
 
 impl UpdatesPage {
     #[cfg(test)]
-    pub fn upgrade_button(&self) -> gtk::Button {
+    pub(crate) fn upgrade_button(&self) -> gtk::Button {
         self.inner.upgrade.clone()
     }
 
     #[cfg(test)]
-    pub fn probe(&self) -> Probe {
+    pub(crate) fn probe(&self) -> Probe {
         let (included, _) = self.included();
         Probe {
             subtitle: self.inner.header.subtitle_text(),
@@ -134,18 +134,18 @@ impl UpdatesPage {
     }
 
     #[cfg(test)]
-    pub fn exclude(&self, name: &str) {
+    pub(crate) fn exclude(&self, name: &str) {
         self.inner.excluded.borrow_mut().insert(name.to_string());
         self.render();
     }
 
     #[cfg(test)]
-    pub fn request_for_test(&self) -> UpgradeRequest {
+    pub(crate) fn request_for_test(&self) -> UpgradeRequest {
         self.upgrade_request()
     }
 
     #[cfg(test)]
-    pub fn select_chip_for_test(&self, held: bool) {
+    pub(crate) fn select_chip_for_test(&self, held: bool) {
         if held {
             self.inner.chip_held.set_active(true);
         } else {
@@ -154,14 +154,14 @@ impl UpdatesPage {
     }
 
     #[cfg(test)]
-    pub fn activate_row(&self, name: &str) {
+    pub(crate) fn activate_row(&self, name: &str) {
         if let Some(callback) = self.inner.open.borrow().as_ref() {
             callback(name);
         }
     }
 
     #[cfg(test)]
-    pub fn upgrade_one_for_test(&self, name: &str) {
+    pub(crate) fn upgrade_one_for_test(&self, name: &str) {
         self.request(UpgradeRequest::Selected(vec![name.to_string()]));
     }
 }

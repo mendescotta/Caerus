@@ -307,6 +307,7 @@ impl Transaction {
                 // then block forever. The helper only exits on stdin EOF,
                 // so that has to happen first.
                 drop(stdin);
+                // The outcome is a failure either way.
                 let _ = child.kill();
                 let _ = child.wait();
                 return false;
@@ -324,6 +325,7 @@ impl Transaction {
                 // not on a signal this unprivileged process can send it.
                 drop(stdin);
                 drop(line_rx);
+                // The outcome is a failure either way.
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = out_handle.join();
@@ -332,6 +334,7 @@ impl Transaction {
         };
         if thread::Builder::new()
             .spawn(move || {
+                // Only waits for all three to end; what they said was sent already.
                 let _ = out_handle.join();
                 let _ = err_handle.join();
                 let _ = child.wait();
