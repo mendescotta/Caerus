@@ -44,8 +44,8 @@ quick-xml = { version = "0.42", optional = true }
 [features]
 default = ["xbps", "flatpak", "appimage", "firmware"]
 # On by default: a build with this feature still runs fine on a machine
-# with no `flatpak` binary installed — the Flatpak nav entry and page
-# simply don't exist, decided once at startup by probing PATH, not a
+# with no `flatpak` binary installed — Discover then
+# has no Flatpaks, decided once at startup by probing PATH, not a
 # per-machine build choice. Disable with
 # `--no-default-features --features xbps` (or `apk`) only to build
 # Caerus without any Flatpak code at all.

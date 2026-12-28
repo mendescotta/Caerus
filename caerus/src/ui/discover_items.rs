@@ -91,7 +91,7 @@ pub struct Entry {
 
 /// Joins the three lists. Names never join anything, so two different programs
 /// cannot become one entry: Flatpaks join each other by ID, and a system entry
-/// only through the reviewed ID `flatpak_id` gives for it. The result keeps the
+/// only through the ID `flatpak_id` gives for it. The result keeps the
 /// system entries in order, then the other Flatpaks, then the AppImages.
 pub fn merge(
     system: Vec<Entry>,
@@ -343,7 +343,7 @@ mod tests {
     const ALL: [Source; 3] = [Source::System, Source::Flatpak, Source::AppImage];
 
     #[test]
-    fn only_a_reviewed_id_joins_system_and_flatpak() {
+    fn only_an_id_joins_system_and_flatpak() {
         let apart = merge(
             vec![system("VICE")],
             vec![flatpak("VICE", "net.sf.VICE")],
@@ -366,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reviewed_id_without_its_flatpak_joins_nothing() {
+    fn an_id_without_its_flatpak_joins_nothing() {
         let entries = merge(
             vec![system("VICE")],
             vec![flatpak("VICE", "org.other.VICE")],
