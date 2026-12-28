@@ -48,7 +48,6 @@ impl Workflows {
         let navigation = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         navigation.set_margin_start(8);
         navigation.set_margin_end(8);
-        navigation.add_css_class("workflow-navigation");
         navigation.set_halign(gtk::Align::Center);
         navigation.set_margin_top(4);
         navigation.set_margin_bottom(4);

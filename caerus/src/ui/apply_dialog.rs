@@ -75,7 +75,6 @@ struct PackageRow {
 impl PackageRow {
     fn new(name: &str) -> Self {
         let widget = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        widget.add_css_class("urow");
         let label = gtk::Label::new(Some(name));
         label.set_xalign(0.0);
         label.set_hexpand(true);
@@ -352,7 +351,6 @@ fn run_inner(
     // Overall card: what is happening, how far along, and which phase.
     let plan = phase_plan(commands);
     let card = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    card.add_css_class("overall-card");
     card.add_css_class("card");
     let top = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     let status = gtk::Label::new(Some(initial_status(session.may_need_authorization())));
@@ -360,9 +358,8 @@ fn run_inner(
     status.set_hexpand(true);
     status.set_wrap(true);
     status.add_css_class("heading");
-    status.add_css_class("overall-title");
     let pct = gtk::Label::new(None);
-    pct.add_css_class("overall-pct");
+    pct.add_css_class("title-2");
     top.append(&status);
     top.append(&pct);
     card.append(&top);
@@ -370,10 +367,8 @@ fn run_inner(
     phase.set_xalign(0.0);
     phase.set_wrap(true);
     phase.add_css_class("dim-label");
-    phase.add_css_class("overall-meta");
     card.append(&phase);
     let progress = gtk::ProgressBar::new();
-    progress.add_css_class("overall-bar");
     card.append(&progress);
     let chips_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let chips: Vec<gtk::Label> = plan
@@ -678,19 +673,9 @@ fn run_inner(
                 details.push_str(&format!("\n{name} · {}", row.state.label()));
             }
             refresh_overall();
-            let completed = rows
-                .borrow()
-                .values()
-                .filter(|row| row.state == ResultState::Completed)
-                .count();
             if success {
                 progress.set_fraction(1.0);
                 pct.set_text("100%");
-                card.add_css_class("overall-ok");
-            } else if completed > 0 {
-                card.add_css_class("overall-warn");
-            } else {
-                card.add_css_class("overall-err");
             }
             for (i, chip) in chips.iter().enumerate() {
                 set_phase_chip(chip, final_chip_state(i, phase_index.get(), success));

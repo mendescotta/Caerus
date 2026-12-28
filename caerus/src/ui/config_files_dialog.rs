@@ -157,9 +157,8 @@ impl Inner {
             let label = gtk::Label::new(Some(line));
             label.set_xalign(0.0);
             label.add_css_class("monospace");
-            label.add_css_class("diff-line");
             label.add_css_class(match classify_line(line) {
-                LineKind::Header => "diff-head",
+                LineKind::Header => "heading",
                 LineKind::Hunk => "diff-hunk",
                 LineKind::Added => "diff-add",
                 LineKind::Removed => "diff-del",
@@ -394,7 +393,6 @@ pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
     details.set_selectable(true);
     details.add_css_class("dim-label");
     let diff_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    diff_box.add_css_class("diff-view");
     let diff_scroll = gtk::ScrolledWindow::new();
     diff_scroll.set_vexpand(true);
     diff_scroll.set_child(Some(&diff_box));

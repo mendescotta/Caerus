@@ -224,7 +224,6 @@ impl FlatpakPage {
         let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let search = gtk::SearchEntry::new();
         search.set_placeholder_text(Some("Search Flatpak apps…"));
-        search.add_css_class("discover-search");
         search.set_hexpand(true);
         toolbar.append(&search);
         let (user_btn, system_btn) = {

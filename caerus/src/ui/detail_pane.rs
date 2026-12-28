@@ -122,7 +122,7 @@ fn card_simple(title: &str) -> gtk::Box {
     let card = card_simple_no_header();
     let header = gtk::Label::new(Some(title));
     header.set_xalign(0.0);
-    header.add_css_class("card-header");
+    header.add_css_class("heading");
     header.set_margin_bottom(8);
     card.append(&header);
     card
@@ -134,7 +134,7 @@ fn card_with_pill(title: &str) -> (gtk::Box, gtk::Label) {
     header_row.set_margin_bottom(8);
     let header = gtk::Label::new(Some(title));
     header.set_xalign(0.0);
-    header.add_css_class("card-header");
+    header.add_css_class("heading");
     header.set_hexpand(true);
     let pill = count_pill();
     header_row.append(&header);
@@ -162,7 +162,6 @@ fn icon_button(icon_name: &str) -> gtk::Button {
     img.set_pixel_size(16);
     let btn = gtk::Button::new();
     btn.set_child(Some(&img));
-    btn.add_css_class("icon-btn");
     btn
 }
 
@@ -331,7 +330,6 @@ impl DetailPane {
 
         let pkg_head = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         let icon_frame = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        icon_frame.add_css_class("pkg-icon");
         icon_frame.set_halign(gtk::Align::Start);
         icon_frame.set_valign(gtk::Align::Start);
         let icon_image = gtk::Image::from_icon_name("package-x-generic-symbolic");
@@ -348,7 +346,7 @@ impl DetailPane {
         let name = gtk::Label::new(None);
         name.set_xalign(0.0);
         name.set_selectable(true);
-        name.add_css_class("detail-name");
+        name.add_css_class("title-3");
         name.set_wrap(true);
         name.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         name.set_max_width_chars(30);
@@ -523,7 +521,7 @@ impl DetailPane {
         let files_label_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let files_title = gtk::Label::new(Some("Files"));
         files_title.set_xalign(0.0);
-        files_title.add_css_class("card-header");
+        files_title.add_css_class("heading");
         files_title.set_hexpand(true);
         files_label_box.append(&files_title);
         files_label_box.append(&files_pill);
@@ -1058,7 +1056,7 @@ fn build_hover_content(pkg: &Package) -> gtk::Box {
         header.append(&gtk::Image::from_icon_name(icon));
     }
     let name = gtk::Label::new(Some(&pkg.name));
-    name.add_css_class("detail-name");
+    name.add_css_class("title-3");
     header.append(&name);
     let (state_text, state_class) = pkg_state_text_class(pkg.state);
     header.append(&chip(state_text, state_class));

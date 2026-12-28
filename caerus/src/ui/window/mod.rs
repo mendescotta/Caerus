@@ -177,7 +177,6 @@ fn build_window_state(
     main_paned.set_end_child(Some(&right_paned));
 
     let packages_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    packages_page.add_css_class("packages-page");
     packages_page.append(&filter_row);
     packages_page.append(&main_paned);
 

@@ -97,7 +97,6 @@ fn build_row() -> gtk::Box {
     row.append(&check);
     let icon = gtk::Image::from_icon_name("package-x-generic-symbolic");
     icon.set_pixel_size(32);
-    icon.add_css_class("update-row-icon");
     row.append(&icon);
     let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
     text.set_hexpand(true);
@@ -115,7 +114,6 @@ fn build_row() -> gtk::Box {
     let versions = gtk::Label::new(None);
     versions.set_valign(gtk::Align::Center);
     versions.add_css_class("monospace");
-    versions.add_css_class("update-versions");
     row.append(&versions);
     let size = gtk::Label::new(None);
     size.set_valign(gtk::Align::Center);
@@ -205,13 +203,11 @@ impl UpdatesPage {
         root.append(header.widget());
 
         let chips = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        chips.add_css_class("update-chips");
         let chip_available = gtk::ToggleButton::with_label("Available");
         let chip_held = gtk::ToggleButton::with_label("Held back");
         chip_held.set_group(Some(&chip_available));
         chip_available.set_active(true);
         for chip in [&chip_available, &chip_held] {
-            chip.add_css_class("update-chip");
             chips.append(chip);
         }
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -245,7 +241,7 @@ impl UpdatesPage {
         let selection = gtk::NoSelection::new(Some(filtered.clone()));
         let list = gtk::ListView::new(Some(selection.clone()), None::<gtk::ListItemFactory>);
         list.set_single_click_activate(true);
-        list.add_css_class("updates-list");
+        list.set_show_separators(true);
         list.update_property(&[gtk::accessible::Property::Label("Available updates")]);
 
         let state = gtk::Stack::new();
@@ -289,7 +285,6 @@ impl UpdatesPage {
         state.add_named(empty.widget(), Some("empty"));
         let error = EmptyState::new("dialog-warning-symbolic", "Could not load packages", "");
         let retry = gtk::Button::with_label("Try again");
-        retry.add_css_class("pill-button");
         retry.set_halign(gtk::Align::Center);
         error.add_action(&retry);
         state.add_named(error.widget(), Some("error"));
@@ -304,10 +299,8 @@ impl UpdatesPage {
         action_note.set_hexpand(true);
         action_note.set_wrap(true);
         action_note.add_css_class("dim-label");
-        action_note.add_css_class("action-bar-note");
         let upgrade = gtk::Button::with_label("Upgrade all");
         upgrade.add_css_class("suggested-action");
-        upgrade.add_css_class("pill-button");
         upgrade.set_sensitive(false);
         action_bar.append(&action_note);
         action_bar.append(&upgrade);

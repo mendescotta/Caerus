@@ -1,6 +1,6 @@
 //! Small shared building blocks for the task pages: the page header, the
 //! icon + title empty state and the status pill. Spacing lives in CSS
-//! (`.page-head`, `.empty-state`, `.pkg-status`) so a theme can change it.
+//! (`.empty-state`, `.pkg-status`).
 
 use gtk::prelude::*;
 
@@ -77,18 +77,15 @@ pub struct PageHeader {
 impl PageHeader {
     pub fn new(title: &str, subtitle: &str) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        root.add_css_class("page-head");
         let heading = gtk::Label::new(Some(title));
         heading.set_xalign(0.0);
         heading.add_css_class("title-2");
-        heading.add_css_class("page-heading");
         heading.update_property(&[gtk::accessible::Property::Label(title)]);
         root.append(&heading);
         let subtitle_label = gtk::Label::new(Some(subtitle));
         subtitle_label.set_xalign(0.0);
         subtitle_label.set_wrap(true);
         subtitle_label.add_css_class("dim-label");
-        subtitle_label.add_css_class("page-subtitle");
         subtitle_label.set_visible(!subtitle.is_empty());
         root.append(&subtitle_label);
         Self {
@@ -131,7 +128,6 @@ impl EmptyState {
         root.set_halign(gtk::Align::Center);
         let icon = gtk::Image::from_icon_name(icon_name);
         icon.set_pixel_size(64);
-        icon.add_css_class("empty-state-icon");
         root.append(&icon);
         let title_label = gtk::Label::new(Some(title));
         title_label.add_css_class("title-3");

@@ -227,7 +227,7 @@ fn build_section(title: &str, content: &impl IsA<gtk::Widget>) -> SectionWidgets
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     header.set_margin_top(8);
     header.set_margin_bottom(2);
-    header.add_css_class("section-header");
+    header.add_css_class("heading");
 
     let triangle = gtk::Label::new(Some("\u{25be}"));
     triangle.set_width_chars(2);

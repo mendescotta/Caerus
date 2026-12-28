@@ -146,7 +146,6 @@ impl FirmwarePage {
     pub fn new() -> Self {
         let icon = icon_name();
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        root.add_css_class("firmware-page");
 
         let header = PageHeader::new(
             "Firmware",
