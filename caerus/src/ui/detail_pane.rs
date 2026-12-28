@@ -930,8 +930,10 @@ fn update_action_buttons(inner: &Rc<Inner>, pkg: Option<&Package>) {
     inner
         .btn_reconfigure
         .set_visible(installed && !cfg!(feature = "apk"));
-    // Every button in it is for installed packages.
-    inner.secondary_row.set_visible(installed);
+    // Every button in it is for installed XBPS packages.
+    inner
+        .secondary_row
+        .set_visible(installed && !cfg!(feature = "apk"));
 
     if pkg.mark != PkgMark::None {
         inner.btn_install.set_visible(false);
