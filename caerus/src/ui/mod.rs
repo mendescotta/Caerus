@@ -14,6 +14,11 @@ pub mod deps_confirm;
 pub mod detail_pane;
 pub mod dialog_util;
 // Its other half waits for the Flatpak and AppImage sources.
+#[cfg(feature = "flatpak")]
+pub mod discover_flatpak;
+#[cfg(not(feature = "flatpak"))]
+#[path = "discover_flatpak_stub.rs"]
+pub mod discover_flatpak;
 #[cfg_attr(not(test), allow(dead_code))]
 mod discover_items;
 mod discover_system;
@@ -25,14 +30,7 @@ pub mod firmware_page;
 #[path = "firmware_page_stub.rs"]
 pub mod firmware_page;
 #[cfg(feature = "flatpak")]
-pub mod flatpak_page;
-#[cfg(not(feature = "flatpak"))]
-#[path = "flatpak_page_stub.rs"]
-pub mod flatpak_page;
-#[cfg(feature = "flatpak")]
 pub mod flatpak_remotes;
-#[cfg(feature = "flatpak")]
-pub mod flatpak_store;
 pub mod history_dialog;
 pub mod package_list;
 pub mod remove_confirm;

@@ -139,8 +139,8 @@ pub(super) fn grid(columns: u32) -> gtk::FlowBox {
 }
 
 /// A centered column, `CONTENT_WIDTH` wide where the window allows, inside a
-/// vertical scroller. Discover, the Flatpak store and the AppImage catalogue
-/// all use it, so their pages keep one width whatever their text. Narrower
+/// vertical scroller. Discover and the AppImage catalogue
+/// both use it, so their pages keep one width whatever their text. Narrower
 /// windows give the column all their width; it never raises the window's
 /// minimum width the way a width request would.
 pub(super) fn clamped_page(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
@@ -274,7 +274,7 @@ pub(super) fn symbolic_or_fallback(name: &str) -> &str {
     }
 }
 
-/// Columns shared by Discover, the Flatpak store and the AppImage catalogue:
+/// Columns shared by Discover and the AppImage catalogue:
 /// app cards, category tiles and an app page's info tiles, by window width.
 pub(super) fn set_store_columns(
     narrow: bool,

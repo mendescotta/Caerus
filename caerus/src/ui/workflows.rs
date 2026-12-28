@@ -2,8 +2,8 @@
 use super::appimage_page::AppImagePage;
 use super::catalog::CATALOG;
 use super::discover::Discover;
+use super::discover_flatpak::FlatpakSource;
 use super::firmware_page::FirmwarePage;
-use super::flatpak_page::FlatpakPage;
 use super::updates_page::{UpdatesPage, UpgradeRequest};
 use crate::backend::appimage::AppImageStore;
 use crate::backend::flatpak::FlatpakStore;
@@ -21,12 +21,11 @@ pub struct Workflows {
     pub stack: gtk::Stack,
     pub navigation: gtk::Box,
     pub updates_button: gtk::ToggleButton,
-    pub discover_button: gtk::ToggleButton,
     pub refresh: gtk::Button,
     pub history: gtk::Button,
     updates: UpdatesPage,
     pub discovery: Discover,
-    pub flatpak_page: Option<FlatpakPage>,
+    pub flatpak: Option<Rc<FlatpakSource>>,
     pub appimage_page: AppImagePage,
     pub firmware_page: FirmwarePage,
     open_package: PackageCallback,
@@ -53,9 +52,6 @@ impl Workflows {
         navigation.set_margin_bottom(4);
         let mut first = None;
         let updates_button = gtk::ToggleButton::with_label("Updates");
-        let discover_button = gtk::ToggleButton::with_label("Discover");
-        let flatpak_page =
-            flatpak.map(|store| FlatpakPage::new(store, flatpak_system_session, flatpak_scope));
         let appimage_page = AppImagePage::new(appimage);
         let firmware_page = FirmwarePage::new();
         let mut entries = vec![
@@ -63,9 +59,6 @@ impl Workflows {
             ("updates", "Updates"),
             ("discover", "Discover"),
         ];
-        if flatpak_page.is_some() {
-            entries.push(("flatpak", "Flatpak"));
-        }
         if crate::backend::appimage::appimage_available() {
             entries.push(("appimage", "AppImages"));
         }
@@ -74,7 +67,6 @@ impl Workflows {
         for (name, label) in entries {
             let button = match name {
                 "updates" => updates_button.clone(),
-                "discover" => discover_button.clone(),
                 _ => gtk::ToggleButton::with_label(label),
             };
             button.add_css_class("flat");
@@ -129,8 +121,10 @@ impl Workflows {
         stack.add_named(updates.widget(), Some("updates"));
         let discovery = Discover::new(open_package.clone());
         stack.add_named(discovery.widget(), Some("discover"));
-        if let Some(page) = &flatpak_page {
-            stack.add_named(page.widget(), Some("flatpak"));
+        let flatpak =
+            flatpak.map(|store| FlatpakSource::new(store, flatpak_system_session, flatpak_scope));
+        if let Some(source) = &flatpak {
+            discovery.set_flatpak(source.clone());
         }
         stack.add_named(appimage_page.widget(), Some("appimage"));
         stack.add_named(firmware_page.widget(), Some("firmware"));
@@ -138,39 +132,31 @@ impl Workflows {
             stack,
             navigation,
             updates_button,
-            discover_button,
             refresh,
             history,
             updates,
             discovery,
-            flatpak_page,
+            flatpak,
             appimage_page,
             firmware_page,
             open_package,
         }
     }
-    /// Esc on the Discover, Flatpak or AppImages tab; false when none is shown
+    /// Esc on the Discover or AppImages tab; false when none is shown
     /// or there was nothing to do.
     pub fn store_escape(&self) -> bool {
         match self.stack.visible_child_name().as_deref() {
             Some("discover") => self.discovery.handle_escape(),
-            Some("flatpak") => self
-                .flatpak_page
-                .as_ref()
-                .is_some_and(FlatpakPage::handle_escape),
             Some("appimage") => self.appimage_page.handle_escape(),
             _ => false,
         }
     }
-    /// Focuses the search of the Flatpak or AppImages tab; false when
+    /// Focuses the search of the Discover or AppImages tab; false when
     /// neither is shown.
     pub fn focus_store_search(&self) -> bool {
-        match (
-            self.stack.visible_child_name().as_deref(),
-            &self.flatpak_page,
-        ) {
-            (Some("flatpak"), Some(page)) => page.focus_search(),
-            (Some("appimage"), _) => self.appimage_page.focus_search(),
+        match self.stack.visible_child_name().as_deref() {
+            Some("discover") => self.discovery.focus_search(),
+            Some("appimage") => self.appimage_page.focus_search(),
             _ => return false,
         }
         true
@@ -417,7 +403,7 @@ mod tests {
             pages.refresh_packages(&with_discovered, None);
             assert_eq!(pages.discovery.available_count(), 3);
             assert!(pages.discovery.show_for_test("", "unlisted-diagram"));
-            pages.discover_button.set_active(true);
+            pages.stack.set_visible_child_name("discover");
             assert!(pages.store_escape(), "Esc leaves the app page");
             assert!(!pages.store_escape());
             pages.refresh_packages(&packages, None);
@@ -536,18 +522,6 @@ mod tests {
                 count,
                 "failed data must not start an upgrade"
             );
-
-            assert!(pages.flatpak_page.is_none());
-            assert!(pages.stack.child_by_name("flatpak").is_none());
-            let flatpak_pages = Workflows::new(
-                &gtk::Box::new(gtk::Orientation::Vertical, 0),
-                Some(FlatpakStore::new(FlatpakScope::User)),
-                test_system_session(),
-                Rc::new(Cell::new(FlatpakScope::User)),
-                AppImageStore::new(),
-            );
-            assert!(flatpak_pages.flatpak_page.is_some());
-            assert!(flatpak_pages.stack.child_by_name("flatpak").is_some());
 
             let store = PackageStore::new();
             let list = PackageList::new(store.clone());

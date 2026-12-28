@@ -414,8 +414,7 @@ pub fn parse_checked(xml: &[u8], dir: &Path) -> (Catalogue, Option<String>) {
 }
 
 fn finish(mut c: Component, dir: &Path, catalogue: &mut Catalogue) {
-    let id = c.id.trim_end_matches(".desktop").to_string();
-    if id.is_empty() {
+    if c.id.is_empty() {
         return;
     }
     // A bullet list reads as one block; a paragraph stands apart.
@@ -441,7 +440,13 @@ fn finish(mut c: Component, dir: &Path, catalogue: &mut Catalogue) {
             .map(|s| dir.join("icons").join(format!("{s}x{s}")).join(&file))
             .find(|path| path.is_file())
     });
-    catalogue.insert(id, Arc::new(c.meta));
+    let meta = Arc::new(c.meta);
+    // Older data adds ".desktop" to the ID. In a few IDs it belongs there, as
+    // in org.telegram.desktop, so those are found under both.
+    if let Some(id) = c.id.strip_suffix(".desktop") {
+        catalogue.insert(id.to_string(), meta.clone());
+    }
+    catalogue.insert(c.id, meta);
 }
 
 /// Joins wrapped text onto one line.
@@ -581,6 +586,14 @@ mod tests {
         assert_eq!(bare.developer, "Solo");
         assert_eq!(bare.icon, None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_id_that_ends_in_desktop_keeps_its_details() {
+        let xml = r"<components><component><id>org.telegram.desktop</id>
+            <name>Telegram</name></component></components>";
+        let apps = parse(xml.as_bytes(), Path::new("/"));
+        assert_eq!(apps["org.telegram.desktop"].name, "Telegram");
     }
 
     #[test]

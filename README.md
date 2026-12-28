@@ -24,8 +24,8 @@ install it (`CAERUS_REF=main` builds the development branch). Releases also
 ship a binary archive for x86_64 Void glibc (needs `gtk4`, `libxbps` and
 `polkit`): download `caerus-void-linux-x86_64-glibc.tar.gz` and `SHA256SUMS`
 from the same release into one folder, run `sha256sum -c SHA256SUMS`, unpack
-the archive and run `./install.sh` as root in its `caerus` folder. The Flatpak, AppImage
-and firmware pages use `flatpak`, `squashfs-tools` and `fwupd` when installed.
+the archive and run `./install.sh` as root in its `caerus` folder. Flatpaks, AppImages
+and firmware need `flatpak`, `squashfs-tools` and `fwupd`.
 
 ## Build
 

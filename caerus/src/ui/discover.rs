@@ -1,11 +1,12 @@
 //! Store-style discovery: categories, recommendations, search and an
 //! application page, over what every source offers.
 use super::catalog::{category_icon, CATEGORIES, FEATURED};
-use super::discover_items::{default_offer, search, visible, Entry, Icon, OfferKey, Source};
+use super::discover_flatpak::FlatpakSource;
+use super::discover_items::{default_offer, installed, merge, search, Entry, Icon, OfferKey};
 use super::discover_system::{set_package_icon, OpenPackage, SystemSource};
 use super::store_parts::{
-    card_button, card_grid, category_tile, clamped, clear_flow, grid, heading, set_icon_tile,
-    set_store_columns, AppCard, StorePages, CARD_ICON,
+    card_button, card_grid, category_tile, clamped, clear_flow, clear_icon_tile, grid, heading,
+    set_icon_tile, set_store_columns, AppCard, StorePages, CARD_ICON,
 };
 use crate::backend::package::Package;
 use crate::backend::package_store::PackageStore;
@@ -17,8 +18,58 @@ use std::rc::{Rc, Weak};
 
 /// Front-page recommendations are capped so the page stays a quick overview.
 const MAX_RECOMMENDED: usize = 12;
-/// The sources Discover shows.
-const SOURCES: &[Source] = &[Source::System];
+/// The app on the app page: how it can be had, and the way chosen there.
+struct Shown {
+    offers: Vec<OfferKey>,
+    chosen: OfferKey,
+}
+
+/// A titled group of cards on Explore, hidden while empty.
+struct Section {
+    title: gtk::Label,
+    cards: gtk::FlowBox,
+    /// The app behind each card.
+    apps: RefCell<Vec<OfferKey>>,
+}
+
+impl Section {
+    fn new(page: &gtk::Box, title: &str) -> Self {
+        let title = heading(title);
+        title.set_margin_top(10);
+        page.append(&title);
+        let cards = grid(3);
+        page.append(&cards);
+        Self {
+            title,
+            cards,
+            apps: RefCell::default(),
+        }
+    }
+
+    fn fill(&self, inner: &Rc<Inner>, entries: &[&Entry]) {
+        clear_flow(&self.cards);
+        self.apps.borrow_mut().clear();
+        for &entry in entries {
+            let Some(app) = first_key(entry).cloned() else {
+                continue;
+            };
+            self.apps.borrow_mut().push(app.clone());
+            let weak = Rc::downgrade(inner);
+            let card = card_button(
+                &entry.name,
+                |card| fill_card(card, entry),
+                move || {
+                    if let Some(inner) = weak.upgrade() {
+                        show_app(&inner, &app, "explore");
+                    }
+                },
+            );
+            self.cards.insert(&card, -1);
+        }
+        self.title.set_visible(!entries.is_empty());
+        self.cards.set_visible(!entries.is_empty());
+    }
+}
 
 struct Inner {
     root: gtk::Box,
@@ -26,7 +77,9 @@ struct Inner {
     search: gtk::SearchEntry,
     pages: Rc<StorePages>,
     categories: gtk::FlowBox,
-    recommended: gtk::FlowBox,
+    installed: Section,
+    recommended: Section,
+    recent: Section,
     empty: gtk::Label,
     no_results: EmptyState,
     results: gio::ListStore,
@@ -36,13 +89,18 @@ struct Inner {
     category_cards: Rc<ShownCards>,
     category_grid: gtk::GridView,
     system: Rc<SystemSource>,
+    flatpak: RefCell<Option<Rc<FlatpakSource>>>,
+    /// Above every page: title, search, and what is loading or failed.
+    head: gtk::Box,
+    /// What a source lets one set up, at the end of Explore.
+    tools: gtk::Box,
     entries: RefCell<Vec<Entry>>,
     /// The search as last reported by the entry, trimmed and in lower case.
     query: RefCell<String>,
     /// Empty until a category is opened.
     current_category: RefCell<String>,
-    /// The package on the application page, while that page is open.
-    current_app: RefCell<Option<String>>,
+    /// What the application page shows, while that page is open.
+    current_app: RefCell<Option<Shown>>,
     /// Explore is out of date.
     dirty: Cell<bool>,
     narrow: Cell<bool>,
@@ -61,7 +119,7 @@ impl Discover {
         // Above the pages, so a search can start from any of them.
         let head = gtk::Box::new(gtk::Orientation::Vertical, 14);
         head.add_css_class("discover-head");
-        let header = PageHeader::new("Discover", "Applications from your enabled repositories");
+        let header = PageHeader::new("Discover", "Applications from every source");
         head.append(header.widget());
         let search = gtk::SearchEntry::new();
         search.set_placeholder_text(Some("Search applications…"));
@@ -70,19 +128,20 @@ impl Discover {
         root.append(&clamped(&head));
 
         let explore = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        let installed = Section::new(&explore, "Installed");
         explore.append(&heading("Categories"));
         let categories = grid(3);
         explore.append(&categories);
-        let recommended_title = heading("Recommended");
-        recommended_title.set_margin_top(10);
-        explore.append(&recommended_title);
-        let recommended = grid(3);
-        explore.append(&recommended);
+        let recommended = Section::new(&explore, "Recommended");
+        let recent = Section::new(&explore, "New & Updated");
         let empty = gtk::Label::new(Some("Loading the local application catalog…"));
         empty.set_wrap(true);
         empty.add_css_class("dim-label");
         empty.set_margin_top(24);
         explore.append(&empty);
+        let tools = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        tools.set_margin_top(10);
+        explore.append(&tools);
 
         let no_results = EmptyState::new(
             "edit-find-symbolic",
@@ -110,7 +169,9 @@ impl Discover {
                 search,
                 pages,
                 categories,
+                installed,
                 recommended,
+                recent,
                 empty,
                 no_results,
                 results,
@@ -120,6 +181,9 @@ impl Discover {
                 category_cards,
                 category_grid,
                 system: SystemSource::new(open),
+                flatpak: RefCell::default(),
+                head,
+                tools,
                 entries: RefCell::default(),
                 query: RefCell::default(),
                 current_category: RefCell::default(),
@@ -147,8 +211,8 @@ impl Discover {
                     inner.header.widget().set_visible(titled);
                     if page != "app" {
                         let left = inner.current_app.take();
-                        if let Some(package) = left.filter(|_| page == "explore") {
-                            focus_recommendation(&inner, &package);
+                        if let Some(shown) = left.filter(|_| page == "explore") {
+                            focus_card(&inner, &shown);
                         }
                     }
                 }
@@ -173,6 +237,24 @@ impl Discover {
         &self.inner.root
     }
 
+    pub fn set_flatpak(&self, source: Rc<FlatpakSource>) {
+        let inner = &self.inner;
+        inner.head.append(source.status());
+        inner.tools.append(source.tools());
+        let weak = Rc::downgrade(inner);
+        source.connect_changed(move || {
+            if let Some(inner) = weak.upgrade() {
+                refresh(&inner);
+            }
+        });
+        inner.flatpak.replace(Some(source));
+        refresh(inner);
+    }
+
+    pub fn focus_search(&self) {
+        self.inner.search.grab_focus();
+    }
+
     /// Lets the application page queue changes in the shared store.
     pub fn connect_store(&self, store: PackageStore, on_marks_changed: impl Fn() + 'static) {
         self.inner.system.connect_store(store, on_marks_changed);
@@ -193,6 +275,11 @@ impl Discover {
     }
 
     pub fn set_packages(&self, packages: &[Package]) {
+        // Until now it says that they are loading.
+        self.inner.empty.set_text(
+            "No catalog applications are available in your enabled repositories. \
+             Browse Packages for the complete list.",
+        );
         self.inner.system.set_packages(packages);
         refresh(&self.inner);
     }
@@ -210,14 +297,10 @@ impl Discover {
             show_category(&self.inner, category);
             return true;
         }
-        let known = self
-            .inner
-            .entries
-            .borrow()
-            .iter()
-            .any(|entry| package_of(entry) == Some(package));
+        let app = OfferKey::System(package.to_string());
+        let known = find(&self.inner.entries.borrow(), &app).is_some();
         if known {
-            show_app(&self.inner, package, "explore");
+            show_app(&self.inner, &app, "explore");
         }
         known
     }
@@ -232,18 +315,19 @@ impl Discover {
         let inner = &self.inner;
         let page = || inner.pages.stack.visible_child_name().unwrap_or_default();
         assert!(
-            inner.recommended.first_child().is_none(),
+            inner.recommended.cards.first_child().is_none(),
             "hidden Discover must not build app widgets at startup"
         );
         assert_eq!(inner.results.n_items() + inner.category.n_items(), 0);
         render_explore(inner);
         assert!(inner.categories.child_at_index(0).is_some());
-        assert!(inner.recommended.child_at_index(0).is_some());
-        assert!(inner.recommended.child_at_index(2).is_none());
+        assert!(inner.recommended.cards.child_at_index(0).is_some());
+        assert!(inner.recommended.cards.child_at_index(2).is_none());
         show_category(inner, "Web");
         assert_eq!(page(), "category");
         assert_eq!(inner.category.n_items(), 1);
-        show_app(inner, "firefox", "category");
+        let firefox = OfferKey::System("firefox".into());
+        show_app(inner, &firefox, "category");
         assert!(!inner.header.widget().is_visible());
         assert_eq!(inner.pages.app.name.text(), "Firefox");
         let primary = inner.pages.app.actions.first_child();
@@ -274,7 +358,7 @@ impl Discover {
         // The emptied entry reports at once.
         assert_eq!(page(), "explore", "Esc must bring the front page back");
 
-        show_app(inner, "firefox", "explore");
+        show_app(inner, &firefox, "explore");
         self.set_packages(&[]);
         assert_eq!(page(), "explore");
         assert!(inner.current_app.borrow().is_none());
@@ -324,9 +408,9 @@ fn entry_grid(
             }
         },
         move |item| {
-            let package = entry_of(item).and_then(|entry| package_of(&entry).map(str::to_string));
-            if let (Some(inner), Some(package)) = (weak.upgrade(), package) {
-                show_app(&inner, &package, from);
+            let app = entry_of(item).and_then(|entry| first_key(&entry).cloned());
+            if let (Some(inner), Some(app)) = (weak.upgrade(), app) {
+                show_app(&inner, &app, from);
             }
         },
     )
@@ -337,35 +421,61 @@ fn entry_of(item: &glib::Object) -> Option<Entry> {
     item.try_borrow::<Entry>().ok().map(|entry| entry.clone())
 }
 
-fn package_of(entry: &Entry) -> Option<&str> {
-    entry.offers.iter().find_map(|offer| match &offer.key {
-        OfferKey::System(package) => Some(package.as_str()),
-        _ => None,
-    })
+/// Stands for the app: its first offer stays the first when others come or go.
+fn first_key(entry: &Entry) -> Option<&OfferKey> {
+    entry.offers.first().map(|offer| &offer.key)
+}
+
+fn find<'a>(entries: &'a [Entry], app: &OfferKey) -> Option<&'a Entry> {
+    entries
+        .iter()
+        .find(|entry| entry.offers.iter().any(|offer| offer.key == *app))
 }
 
 /// Sets every part of the card: grids reuse them.
 fn fill_card(card: &AppCard, entry: &Entry) {
-    if let Icon::Package { package, desktop } = &entry.icon {
-        set_package_icon(&card.icon, CARD_ICON, package, desktop, entry.category);
-    } else {
-        let symbol = category_icon(entry.category);
-        set_icon_tile(&card.icon, CARD_ICON, symbol);
-    }
+    set_entry_icon(&card.icon, CARD_ICON, entry);
     card.name.set_text(&entry.name);
     card.developer.set_text(&entry.developer);
     card.summary.set_text(&entry.summary);
-    card.set_chip(default_offer(entry, SOURCES).and_then(|offer| offer.chip));
-    card.set_tags(&[]);
+    card.set_chip(default_offer(entry).and_then(|offer| offer.chip));
+    let mut tags: Vec<_> = entry
+        .offers
+        .iter()
+        .map(|o| o.key.source().label())
+        .collect();
+    tags.dedup();
+    card.set_tags(&tags);
     // The card cuts long texts off.
     card.root
         .set_tooltip_text(Some(&format!("{} · {}", entry.developer, entry.summary)));
 }
 
+/// The app's own icon when there is one, otherwise its category's symbol.
+pub(super) fn set_entry_icon(image: &gtk::Image, size: i32, entry: &Entry) {
+    clear_icon_tile(image, size);
+    match &entry.icon {
+        Icon::Package { package, desktop } => {
+            set_package_icon(image, size, package, desktop, entry.category);
+        }
+        Icon::Flatpak {
+            file: Some(file), ..
+        } => image.set_from_gicon(&gio::FileIcon::new(&gio::File::for_path(file))),
+        Icon::Flatpak { id, .. } if gtk::IconTheme::for_display(&image.display()).has_icon(id) => {
+            image.set_icon_name(Some(id));
+        }
+        _ => set_icon_tile(image, size, category_icon(entry.category)),
+    }
+}
+
 fn set_columns(inner: &Inner) {
     set_store_columns(
         inner.narrow.get(),
-        &[&inner.recommended],
+        &[
+            &inner.installed.cards,
+            &inner.recommended.cards,
+            &inner.recent.cards,
+        ],
         &inner.categories,
         &inner.pages.app.tiles,
     );
@@ -373,7 +483,18 @@ fn set_columns(inner: &Inner) {
 
 /// Brings every page up to date after a source changed.
 fn refresh(inner: &Rc<Inner>) {
-    inner.entries.replace(inner.system.entries());
+    let flatpaks = inner
+        .flatpak
+        .borrow()
+        .as_ref()
+        .map(|source| source.entries());
+    let entries = merge(
+        inner.system.entries(),
+        flatpaks.unwrap_or_default(),
+        Vec::new(),
+        flatpak_id,
+    );
+    inner.entries.replace(entries);
     inner.dirty.set(true);
     render_if_visible(inner);
     if !inner.query.borrow().is_empty() {
@@ -384,6 +505,15 @@ fn refresh(inner: &Rc<Inner>) {
     }
     if inner.pages.stack.visible_child_name().as_deref() == Some("app") {
         fill_app_page(inner);
+    }
+}
+
+/// The Flatpak of the same program: a desktop file named like a Flatpak ID is
+/// that app's own, wherever it was installed from.
+fn flatpak_id(entry: &Entry) -> Option<&'static str> {
+    match entry.icon {
+        Icon::Package { desktop, .. } => desktop.strip_suffix(".desktop"),
+        _ => None,
     }
 }
 
@@ -401,13 +531,8 @@ fn render_if_visible(inner: &Rc<Inner>) {
 
 fn render_explore(inner: &Rc<Inner>) {
     clear_flow(&inner.categories);
-    clear_flow(&inner.recommended);
     let entries = inner.entries.borrow();
     inner.empty.set_visible(entries.is_empty());
-    inner.empty.set_text(
-        "No catalog applications are available in your enabled repositories. \
-         Browse Packages for the complete list.",
-    );
     for &category in CATEGORIES {
         if !entries.iter().any(|entry| entry.category == category) {
             continue;
@@ -421,22 +546,19 @@ fn render_explore(inner: &Rc<Inner>) {
         });
         inner.categories.insert(&tile, -1);
     }
-    for entry in recommendations(&entries) {
-        let Some(package) = package_of(entry).map(str::to_string) else {
-            continue;
-        };
-        let weak = Rc::downgrade(inner);
-        let card = card_button(
-            &entry.name,
-            |card| fill_card(card, entry),
-            move || {
-                if let Some(inner) = weak.upgrade() {
-                    show_app(&inner, &package, "explore");
-                }
-            },
-        );
-        inner.recommended.insert(&card, -1);
-    }
+    inner.installed.fill(inner, &installed(&entries));
+    inner.recommended.fill(inner, &recommendations(&entries));
+    let recent = inner
+        .flatpak
+        .borrow()
+        .as_ref()
+        .map(|source| source.recent());
+    let recent = recent.unwrap_or_default();
+    let recent: Vec<_> = recent
+        .iter()
+        .filter_map(|app| find(&entries, app))
+        .collect();
+    inner.recent.fill(inner, &recent);
 }
 
 fn recommendations(entries: &[Entry]) -> Vec<&Entry> {
@@ -476,7 +598,7 @@ fn set_query(inner: &Rc<Inner>, query: &str) {
 
 fn update_results(inner: &Inner) {
     let entries = inner.entries.borrow();
-    let found = search(&entries, SOURCES, &inner.query.borrow());
+    let found = search(&entries, &inner.query.borrow());
     inner
         .pages
         .results_title
@@ -504,17 +626,15 @@ fn show_category(inner: &Rc<Inner>, category: &str) {
 fn update_category(inner: &Inner) {
     let entries = inner.entries.borrow();
     let category = inner.current_category.borrow();
-    let found: Vec<_> = entries
+    let mut found: Vec<_> = entries
         .iter()
-        .filter(|entry| entry.category == *category && visible(entry, SOURCES))
+        .filter(|entry| entry.category == *category)
         .collect();
+    found.sort_by_cached_key(|entry| entry.name.to_lowercase());
     inner.pages.category_count.set_text(&if found.len() == 1 {
-        "1 application available from your repositories".to_string()
+        "1 application".to_string()
     } else {
-        format!(
-            "{} applications available from your repositories",
-            found.len()
-        )
+        format!("{} applications", found.len())
     });
     show_entries(&inner.category, &inner.category_cards, &found);
 }
@@ -531,7 +651,7 @@ fn show_entries(model: &gio::ListStore, cards: &ShownCards, entries: &[&Entry]) 
         && shown.iter().zip(entries).all(|(shown, entry)| {
             shown
                 .as_ref()
-                .is_some_and(|shown| package_of(shown) == package_of(entry))
+                .is_some_and(|shown| first_key(shown) == first_key(entry))
         });
     if !same_apps {
         let items: Vec<_> = entries
@@ -566,61 +686,176 @@ fn scroll_to_top(grid: &gtk::GridView) {
     }
 }
 
-fn show_app(inner: &Rc<Inner>, package: &str, from: &'static str) {
-    *inner.current_app.borrow_mut() = Some(package.to_string());
+/// Opens the page of the app that has the offer `app`.
+fn show_app(inner: &Rc<Inner>, app: &OfferKey, from: &'static str) {
+    let chosen = find(&inner.entries.borrow(), app)
+        .and_then(|entry| default_offer(entry))
+        .map_or_else(|| app.clone(), |offer| offer.key.clone());
+    inner.current_app.replace(Some(Shown {
+        offers: vec![app.clone()],
+        chosen,
+    }));
     inner.pages.show_app(from);
     fill_app_page(inner);
 }
 
-/// Puts the focus back on the recommendation the user came from: a change
-/// makes those cards anew, and GTK would focus the first widget instead.
-fn focus_recommendation(inner: &Inner, package: &str) {
+/// Puts the focus back on the card the user came from: a change makes the
+/// front page's cards anew, and GTK would focus the first widget instead.
+fn focus_card(inner: &Inner, shown: &Shown) {
     let focus = inner.root.root().and_then(|root| root.focus());
     if focus.is_some_and(|focus| focus.is_ancestor(&inner.search)) {
         return;
     }
-    let position = recommendations(&inner.entries.borrow())
-        .iter()
-        .position(|entry| package_of(entry) == Some(package));
-    let card = position
-        .and_then(|position| i32::try_from(position).ok())
-        .and_then(|position| inner.recommended.child_at_index(position))
-        .and_then(|child| child.child());
-    if let Some(card) = card {
-        card.grab_focus();
+    // Last the one that changes with what is installed.
+    for section in [&inner.recommended, &inner.recent, &inner.installed] {
+        let apps = section.apps.borrow();
+        let position = apps.iter().position(|app| shown.offers.contains(app));
+        let card = position
+            .and_then(|position| i32::try_from(position).ok())
+            .and_then(|position| section.cards.child_at_index(position))
+            .and_then(|child| child.child());
+        if let Some(card) = card {
+            card.grab_focus();
+            return;
+        }
+    }
+}
+
+/// Where the focus is among the children of `parent`.
+fn focused_position(parent: &gtk::Box) -> Option<u32> {
+    let focused = parent.focus_child()?;
+    let children = parent.observe_children();
+    let position = children
+        .iter::<glib::Object>()
+        .flatten()
+        .position(|child| child == focused)?;
+    u32::try_from(position).ok()
+}
+
+fn focus_position(parent: &gtk::Box, position: Option<u32>) {
+    let child = position.and_then(|position| parent.observe_children().item(position));
+    if let Some(child) = child.and_downcast::<gtk::Widget>() {
+        child.grab_focus();
     }
 }
 
 fn fill_app_page(inner: &Rc<Inner>) {
-    let Some(package) = inner.current_app.borrow().clone() else {
-        return;
-    };
-    let app = &inner.pages.app;
-    // The buttons are made anew; the focus stays on the same one.
-    let focused = app.actions.focus_child().and_then(|focused| {
-        app.actions
-            .observe_children()
-            .iter::<glib::Object>()
-            .flatten()
-            .position(|button| button == focused)
-    });
-    let weak = Rc::downgrade(inner);
-    let refresh = Rc::new(move || {
-        if let Some(inner) = weak.upgrade() {
-            refresh_marks(&inner);
-        }
-    });
-    if !inner.system.fill(app, &package, refresh) {
-        // A reload can remove the selected package from enabled repositories;
-        // go back where the user came from, as the Back button would.
+    let page = &inner.pages.app;
+    // Its widgets are made anew; the focus stays on the same one.
+    let on_offer = focused_position(&page.offers);
+    let on_action = focused_position(&page.actions);
+    if fill_shown(inner) {
+        focus_position(&page.offers, on_offer);
+        focus_position(&page.actions, on_action);
+    } else {
+        // A reload can take the app away; go back where the user came from,
+        // as the Back button would.
         inner.current_app.take();
         inner.pages.leave_app();
-    } else if let Some(position) = focused.and_then(|position| u32::try_from(position).ok()) {
-        let button = app.actions.observe_children().item(position);
-        if let Some(button) = button.and_downcast::<gtk::Widget>() {
-            button.grab_focus();
+    }
+}
+
+/// Fills the page from the chosen source, or another one if that is gone;
+/// false when no source has the app any more.
+fn fill_shown(inner: &Rc<Inner>) -> bool {
+    let entry = {
+        let mut current = inner.current_app.borrow_mut();
+        let Some(shown) = current.as_mut() else {
+            return false;
+        };
+        let entries = inner.entries.borrow();
+        let entry = find(&entries, &shown.chosen)
+            .or_else(|| shown.offers.iter().find_map(|app| find(&entries, app)));
+        let Some(entry) = entry else {
+            return false;
+        };
+        shown.offers = entry.offers.iter().map(|offer| offer.key.clone()).collect();
+        if !shown.offers.contains(&shown.chosen) {
+            let Some(offer) = default_offer(entry) else {
+                return false;
+            };
+            shown.chosen = offer.key.clone();
+        }
+        (entry.clone(), shown.chosen.clone())
+    };
+    let (entry, chosen) = entry;
+    let page = &inner.pages.app;
+    let filled = match &chosen {
+        OfferKey::System(package) => {
+            let weak = Rc::downgrade(inner);
+            let refresh = Rc::new(move || {
+                if let Some(inner) = weak.upgrade() {
+                    refresh_marks(&inner);
+                }
+            });
+            inner.system.fill(page, package, refresh)
+        }
+        OfferKey::Flatpak(key) => {
+            let source = inner.flatpak.borrow().clone();
+            source.is_some_and(|source| source.fill(page, key))
+        }
+        OfferKey::AppImage(_) => false,
+    };
+    if filled && entry.offers.len() > 1 {
+        add_choices(inner, &entry, &chosen);
+    }
+    filled
+}
+
+/// "Get it from": one choice for each offer.
+fn add_choices(inner: &Rc<Inner>, entry: &Entry, chosen: &OfferKey) {
+    let offers = &inner.pages.app.offers;
+    offers.append(&heading("Get it from"));
+    let mut group: Option<gtk::CheckButton> = None;
+    for offer in &entry.offers {
+        let choice = gtk::CheckButton::with_label(&offer_label(&offer.key, offer.installed));
+        choice.set_group(group.as_ref());
+        choice.set_active(offer.key == *chosen);
+        let weak = Rc::downgrade(inner);
+        let key = offer.key.clone();
+        choice.connect_toggled(move |choice| {
+            if !choice.is_active() {
+                return;
+            }
+            // Later: this replaces the button that is reporting the click.
+            let (weak, key) = (weak.clone(), key.clone());
+            glib::idle_add_local_once(move || {
+                if let Some(inner) = weak.upgrade() {
+                    choose(&inner, key);
+                }
+            });
+        });
+        offers.append(&choice);
+        group.get_or_insert(choice);
+    }
+    offers.set_visible(true);
+}
+
+fn offer_label(key: &OfferKey, installed: bool) -> String {
+    let mut label = match key {
+        OfferKey::System(package) => format!("System package {package}"),
+        OfferKey::Flatpak(key) if key.branch.is_empty() => format!("Flatpak from {}", key.remote),
+        OfferKey::Flatpak(key) => format!("Flatpak from {} ({})", key.remote, key.branch),
+        OfferKey::AppImage(_) => "AppImage".to_string(),
+    };
+    if let OfferKey::Flatpak(key) = key {
+        if !key.arch.is_empty() && key.arch != std::env::consts::ARCH {
+            label.push_str(&format!(" for {}", key.arch));
         }
     }
+    if installed {
+        label.push_str(" · Installed");
+    }
+    label
+}
+
+/// Shows another offer of the app on the page, unless the page has moved on.
+fn choose(inner: &Rc<Inner>, key: OfferKey) {
+    match inner.current_app.borrow_mut().as_mut() {
+        Some(shown) if shown.offers.contains(&key) => shown.chosen = key,
+        _ => return,
+    }
+    fill_app_page(inner);
 }
 
 #[cfg(test)]
@@ -654,6 +889,10 @@ mod tests {
         discover.connect_store(store.clone(), || {});
         discover.set_packages(packages);
         (discover, store)
+    }
+
+    fn system(package: &str) -> OfferKey {
+        OfferKey::System(package.into())
     }
 
     fn in_window(discover: &Discover) -> gtk::Window {
@@ -791,7 +1030,7 @@ mod tests {
             let (discover, store) = discover(&packages());
             let window = in_window(&discover);
             let inner = &discover.inner;
-            show_app(inner, "browser-03", "explore");
+            show_app(inner, &system("browser-03"), "explore");
             let button = || {
                 let first = inner.pages.app.actions.first_child();
                 first.and_downcast::<gtk::Button>().unwrap()
@@ -938,7 +1177,7 @@ mod tests {
             let window = in_window(&discover);
             let inner = &discover.inner;
             let card = || {
-                let child = inner.recommended.child_at_index(1)?;
+                let child = inner.recommended.cards.child_at_index(1)?;
                 child.child().and_downcast::<gtk::Button>()
             };
             wait_until("the front page", || card().is_some_and(|c| c.is_mapped()));
@@ -963,7 +1202,7 @@ mod tests {
             let inner = &discover.inner;
             show_category(inner, "Web");
             settle(&discover);
-            show_app(inner, "browser-40", "category");
+            show_app(inner, &system("browser-40"), "category");
             settle(&discover);
             assert!(inner.search.grab_focus());
             set_query(inner, "browser");
@@ -985,7 +1224,7 @@ mod tests {
             let (discover, store) = discover(&packages());
             let window = in_window(&discover);
             let inner = &discover.inner;
-            show_app(inner, "browser-03", "explore");
+            show_app(inner, &system("browser-03"), "explore");
             settle(&discover);
             let details = || inner.pages.app.actions.last_child().unwrap();
             assert!(details().grab_focus());
@@ -1005,7 +1244,7 @@ mod tests {
             let window = in_window(&discover);
             show_category(&discover.inner, "Web");
             set_query(&discover.inner, "browser");
-            show_app(&discover.inner, "browser-01", "results");
+            show_app(&discover.inner, &system("browser-01"), "results");
             settle(&discover);
             window.destroy();
             drop(window);
@@ -1013,5 +1252,277 @@ mod tests {
             drop(discover);
             assert!(weak.upgrade().is_none());
         });
+    }
+
+    #[cfg(feature = "flatpak")]
+    mod flatpaks {
+        use super::*;
+        use crate::backend::flatpak::{FlatpakApp, FlatpakStore};
+        use crate::backend::flatpak_session::FlatpakScope;
+        use crate::backend::session::Session;
+        use crate::backend::transaction::DisconnectReason;
+
+        /// Notes what would run instead of running it.
+        #[derive(Default)]
+        struct Recorder(RefCell<Vec<String>>);
+
+        impl Session for Recorder {
+            fn connect_log(&self, _f: Box<dyn Fn(&str)>) -> u64 {
+                0
+            }
+            fn disconnect_log(&self, _id: u64) {}
+            fn connect_disconnected(&self, _f: Box<dyn Fn(DisconnectReason)>) -> u64 {
+                0
+            }
+            fn disconnect_disconnected(&self, _id: u64) {}
+            fn run_batch(&self, commands: Vec<String>, _done: Box<dyn FnOnce(bool)>) {
+                self.0.borrow_mut().extend(commands);
+            }
+        }
+
+        const ID: &str = "org.gnome.Loupe";
+
+        fn flatpak(id: &str, installed: bool) -> FlatpakApp {
+            FlatpakApp {
+                id: id.into(),
+                name: "Loupe".into(),
+                branch: "stable".into(),
+                arch: "x86_64".into(),
+                remote: "flathub".into(),
+                installed,
+                ..FlatpakApp::default()
+            }
+        }
+
+        struct Setup {
+            discover: Discover,
+            flatpaks: FlatpakStore,
+            packages: PackageStore,
+            ran: Rc<Recorder>,
+        }
+
+        /// Loupe as a package and, once `flatpaks` answers, as a Flatpak.
+        fn setup(state: PkgState) -> Setup {
+            let loupe = Package {
+                name: "loupe".into(),
+                state,
+                short_desc: "Pictures".into(),
+                version_available: Some("1".into()),
+                ..Package::default()
+            };
+            let (discover, packages) = discover(&[loupe]);
+            let flatpaks = FlatpakStore::fixture();
+            let ran = Rc::new(Recorder::default());
+            let scope = Rc::new(Cell::new(FlatpakScope::System));
+            discover.set_flatpak(FlatpakSource::new(flatpaks.clone(), ran.clone(), scope));
+            Setup {
+                discover,
+                flatpaks,
+                packages,
+                ran,
+            }
+        }
+
+        fn choices(inner: &Inner) -> Vec<gtk::CheckButton> {
+            let children = inner.pages.app.offers.observe_children();
+            children
+                .iter::<glib::Object>()
+                .flatten()
+                .filter_map(|child| child.downcast().ok())
+                .collect()
+        }
+
+        fn buttons(inner: &Inner) -> Vec<String> {
+            let children = inner.pages.app.actions.observe_children();
+            let buttons = children.iter::<glib::Object>().flatten();
+            buttons
+                .filter_map(|b| b.downcast::<gtk::Button>().ok()?.label())
+                .map(Into::into)
+                .collect()
+        }
+
+        fn choose_flatpak(inner: &Inner) {
+            choices(inner)[1].set_active(true);
+            wait_until("the Flatpak", || {
+                buttons(inner)
+                    .iter()
+                    .all(|label| label != "Package details")
+            });
+        }
+
+        #[test]
+        #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+        fn an_app_with_two_sources_lets_you_choose() {
+            crate::ui::run_on_gtk_thread(|| {
+                let setup = setup(PkgState::NotInstalled);
+                let inner = &setup.discover.inner;
+                setup.flatpaks.answer(Ok(vec![flatpak(ID, false)]));
+                assert_eq!(inner.entries.borrow().len(), 1);
+                show_app(inner, &system("loupe"), "explore");
+                assert_eq!(choices(inner).len(), 2);
+                assert_eq!(buttons(inner), ["Install", "Package details"]);
+                choose_flatpak(inner);
+                assert_eq!(buttons(inner), ["Install Flatpak"]);
+                // Another program with the same name stays another app.
+                setup
+                    .flatpaks
+                    .answer(Ok(vec![flatpak("org.other.Loupe", false)]));
+                assert_eq!(inner.entries.borrow().len(), 2);
+                assert_eq!(buttons(inner), ["Install", "Package details"]);
+            });
+        }
+
+        #[test]
+        #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+        fn a_reload_keeps_the_page_and_the_choice() {
+            crate::ui::run_on_gtk_thread(|| {
+                let setup = setup(PkgState::NotInstalled);
+                let inner = &setup.discover.inner;
+                let page = || inner.pages.stack.visible_child_name();
+                show_app(inner, &system("loupe"), "explore");
+                setup.flatpaks.answer(Ok(vec![flatpak(ID, false)]));
+                assert_eq!(page().as_deref(), Some("app"));
+                choose_flatpak(inner);
+                setup.flatpaks.answer(Ok(vec![flatpak(ID, true)]));
+                assert_eq!(page().as_deref(), Some("app"));
+                assert_eq!(buttons(inner), ["Update", "Remove"]);
+                assert!(choices(inner)[1].is_active());
+                // Without its package and Flatpak the app is gone.
+                setup.discover.set_packages(&[]);
+                setup.flatpaks.answer(Ok(Vec::new()));
+                assert_eq!(page().as_deref(), Some("explore"));
+            });
+        }
+
+        #[test]
+        #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+        fn each_installed_source_has_its_own_remove() {
+            crate::ui::run_on_gtk_thread(|| {
+                let setup = setup(PkgState::Installed);
+                let inner = &setup.discover.inner;
+                let window = in_window(&setup.discover);
+                setup.flatpaks.answer(Ok(vec![flatpak(ID, true)]));
+                show_app(inner, &system("loupe"), "explore");
+                assert_eq!(buttons(inner), ["Remove", "Package details"]);
+                choose_flatpak(inner);
+                assert_eq!(buttons(inner), ["Update", "Remove"]);
+                let remove = inner.pages.app.actions.last_child();
+                remove.and_downcast::<gtk::Button>().unwrap().emit_clicked();
+                assert!(setup.ran.0.borrow().is_empty(), "it must ask first");
+                let question = gtk::Window::list_toplevels()
+                    .into_iter()
+                    .find(|top| top.is_visible() && *top != window)
+                    .expect("a question");
+                button_labelled(&question, "Remove").unwrap().emit_clicked();
+                wait_until("the command", || !setup.ran.0.borrow().is_empty());
+                assert_eq!(
+                    *setup.ran.0.borrow(),
+                    ["FLATPAK_REMOVE app/org.gnome.Loupe/x86_64/stable"]
+                );
+                assert_eq!(setup.packages.count_marked(), 0);
+                for top in gtk::Window::list_toplevels() {
+                    if let Ok(top) = top.downcast::<gtk::Window>() {
+                        top.destroy();
+                    }
+                }
+            });
+        }
+
+        #[test]
+        #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+        fn a_failed_flatpak_load_leaves_packages_usable() {
+            crate::ui::run_on_gtk_thread(|| {
+                let setup = setup(PkgState::NotInstalled);
+                let inner = &setup.discover.inner;
+                setup.flatpaks.answer(Err("no flatpak today"));
+                let status = inner.head.last_child().unwrap();
+                assert!(status.is_visible());
+                assert!(button_labelled(&status, "Retry").unwrap().is_visible());
+                show_app(inner, &system("loupe"), "explore");
+                assert_eq!(buttons(inner), ["Install", "Package details"]);
+                setup.flatpaks.answer(Ok(Vec::new()));
+                assert!(!status.is_visible());
+            });
+        }
+
+        #[test]
+        #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+        fn the_stable_branch_is_chosen_first() {
+            crate::ui::run_on_gtk_thread(|| {
+                let setup = setup(PkgState::NotInstalled);
+                let inner = &setup.discover.inner;
+                let beta = FlatpakApp {
+                    branch: "beta".into(),
+                    ..flatpak("org.a.A", false)
+                };
+                let apps = vec![beta.clone(), flatpak("org.a.A", false)];
+                setup.flatpaks.answer(Ok(apps));
+                let entries = inner.entries.borrow().clone();
+                let offer = default_offer(entries.last().unwrap()).unwrap();
+                let OfferKey::Flatpak(key) = &offer.key else {
+                    panic!("not a Flatpak")
+                };
+                assert_eq!(key.branch, "stable");
+            });
+        }
+
+        #[test]
+        #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+        fn a_category_is_sorted_by_name() {
+            crate::ui::run_on_gtk_thread(|| {
+                let setup = setup(PkgState::NotInstalled);
+                let inner = &setup.discover.inner;
+                let named = |id: &str, name: &str| FlatpakApp {
+                    name: name.into(),
+                    ..flatpak(id, false)
+                };
+                let apps = vec![named("org.a.A", "zebra"), named("org.b.B", "Ant")];
+                setup.flatpaks.answer(Ok(apps));
+                show_category(inner, "Uncategorized");
+                let names: Vec<_> = (0..2)
+                    .filter_map(|i| entry_of(&inner.category.item(i)?))
+                    .map(|entry| entry.name)
+                    .collect();
+                assert_eq!(names, ["Ant", "zebra"]);
+            });
+        }
+
+        #[test]
+        #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+        fn actions_wait_for_a_load_and_for_the_window() {
+            crate::ui::run_on_gtk_thread(|| {
+                let setup = setup(PkgState::NotInstalled);
+                let inner = &setup.discover.inner;
+                let _window = in_window(&setup.discover);
+                let install = || {
+                    let button = inner.pages.app.actions.first_child();
+                    button.and_downcast::<gtk::Button>().unwrap()
+                };
+                setup.flatpaks.answer(Ok(vec![flatpak("org.a.A", false)]));
+                let key = inner.entries.borrow().last().and_then(first_key).cloned();
+                show_app(inner, &key.unwrap(), "explore");
+                setup.flatpaks.load_async();
+                assert!(!install().is_sensitive(), "the list may be about to change");
+                setup.flatpaks.answer(Ok(vec![flatpak("org.a.A", false)]));
+                assert!(install().is_sensitive());
+                // The window is busy with another privileged action.
+                let source = inner.flatpak.borrow().clone().unwrap();
+                source.guard_system_actions(|| false, || {});
+                install().emit_clicked();
+                assert!(setup.ran.0.borrow().is_empty());
+            });
+        }
+
+        #[test]
+        #[ignore = "requires a GTK display; run with --ignored --test-threads=1"]
+        fn the_other_installation_leaves_nothing_behind() {
+            crate::ui::run_on_gtk_thread(|| {
+                let setup = setup(PkgState::NotInstalled);
+                setup.flatpaks.answer(Ok(vec![flatpak("org.a.A", true)]));
+                assert_eq!(setup.discover.inner.entries.borrow().len(), 2);
+                setup.flatpaks.set_scope(FlatpakScope::User);
+                assert_eq!(setup.discover.inner.entries.borrow().len(), 1);
+            });
+        }
     }
 }

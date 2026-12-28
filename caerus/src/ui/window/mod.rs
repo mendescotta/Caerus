@@ -307,10 +307,6 @@ fn build_window_state(
         .set_show_stale_repositories(geometry.stale_repos_visible);
     crate::ui::apply_dialog::set_auto_close_on_success(geometry.auto_close_on_success);
 
-    state
-        .workflows
-        .discover_button
-        .set_visible(geometry.discovery_visible);
     populate_menu_popover(&state);
 
     state

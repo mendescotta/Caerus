@@ -1,4 +1,4 @@
-//! AppImage management page: a sibling of the native/Flatpak pages, bound
+//! AppImage management page: a sibling of the package pages, bound
 //! to an `AppImageStore`. Entirely user-scope — no privileged session.
 //!
 //! Each integrated AppImage is a card in the style of Discover's app cards:

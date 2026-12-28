@@ -5,7 +5,7 @@
 use crate::backend::flatpak_session::FlatpakScope;
 use crate::backend::session::Session;
 use crate::ui::dialog_util::{close_button, confirm, modal_window, present_focused, Confirm, Line};
-use crate::ui::flatpak_page::{run_flatpak, scope_toggle_row, SystemActionGuard};
+use crate::ui::discover_flatpak::{run_flatpak, scope_toggle_row, SystemActionGuard};
 use caerus_core::flatpak::{is_remote, is_repository_url};
 use gtk::glib;
 use gtk::prelude::*;
@@ -84,7 +84,7 @@ struct Inner {
 }
 
 /// Runs `commands` in the dialog's current scope, through the same
-/// guarded path as the Flatpak page's own actions.
+/// guarded path as the actions on Discover's app pages.
 fn run_in_scope(
     inner: &Inner,
     parent: &gtk::Window,

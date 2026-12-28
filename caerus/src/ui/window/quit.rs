@@ -38,7 +38,6 @@ pub(super) fn wire_quit(state: &Rc<WindowState>) {
             status_bar_visible: state.status_bar.get_visible(),
             stale_repos_visible: state.sidebar.show_stale_repositories(),
             auto_close_on_success: state.auto_close_on_success.get(),
-            discovery_visible: state.workflows.discover_button.get_visible(),
             flatpak_scope: state.flatpak_scope.get(),
         }
         .save();

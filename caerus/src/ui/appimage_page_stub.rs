@@ -1,5 +1,5 @@
 //! Stand-in for `ui::appimage_page` when the `appimage` feature is off.
-//! Mirrors `flatpak_page_stub.rs`.
+//! Mirrors `discover_flatpak_stub.rs`.
 use crate::backend::appimage::AppImageStore;
 use gtk::prelude::*;
 
