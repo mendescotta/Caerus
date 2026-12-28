@@ -7,8 +7,6 @@
 //! take only the desktop accent, fall back when unreadable) follows Shelly's
 //! accent handling (Seafoam-Labs/Shelly-ALPM, GPL-3.0).
 
-#![cfg_attr(feature = "adwaita", allow(dead_code))]
-
 use std::collections::HashMap;
 use std::path::Path;
 

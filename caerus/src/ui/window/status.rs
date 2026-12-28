@@ -7,14 +7,7 @@ use gtk::prelude::*;
 use std::rc::Rc;
 
 pub(super) fn show_toast(state: &Rc<WindowState>, msg: &str) {
-    #[cfg(feature = "adwaita")]
-    {
-        state.toast_overlay.add_toast(adw::Toast::new(msg));
-    }
-    #[cfg(not(feature = "adwaita"))]
-    {
-        state.toasts.show(msg);
-    }
+    state.toasts.show(msg);
 }
 
 pub(super) fn wire_session(state: &Rc<WindowState>) {

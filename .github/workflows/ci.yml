@@ -28,19 +28,16 @@ jobs:
           - name: xbps
             image: ghcr.io/void-linux/void-glibc-full:latest
             args: --workspace
-          - name: xbps + adwaita
+          - name: apk
             image: ghcr.io/void-linux/void-glibc-full:latest
-            args: --workspace --features caerus/adwaita
-          - name: apk + adwaita
-            image: ghcr.io/void-linux/void-glibc-full:latest
-            args: -p caerus --no-default-features --features apk,flatpak,appimage,adwaita
+            args: -p caerus --no-default-features --features apk,flatpak,appimage
     steps:
       - name: Install build dependencies
         run: |
           xbps-install -Sy
           xbps-install -uy xbps
           xbps-install -Suy
-          xbps-install -y base-devel libxbps-devel gtk4-devel libadwaita-devel pkg-config rust cargo git clang zstd
+          xbps-install -y base-devel libxbps-devel gtk4-devel pkg-config rust cargo git clang zstd
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

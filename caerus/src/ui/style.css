@@ -178,7 +178,7 @@ gridview.store-grid > child:focus-visible .app-card { outline: 2px solid @accent
 .phase-chip.err { background: alpha(@error_color, 0.18); }
 .urow { padding: 4px 4px; }
 
-/* Toasts (plain GTK build; libadwaita has its own). */
+/* Toasts */
 .toast-area { margin: 0 24px 44px; }
 .toast-card {
   padding: 8px 8px 8px 16px;

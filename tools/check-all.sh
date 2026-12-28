@@ -1,13 +1,12 @@
 #!/bin/sh
 # Runs the local equivalent of CI's lint and test gates for every feature
-# combination CI checks (XBPS, XBPS+adwaita, APK+flatpak+appimage+adwaita):
+# combination CI checks (XBPS, APK+flatpak+appimage):
 # rustfmt, clippy -D warnings and the unit tests.
 #
 # Usage: tools/check-all.sh [--quick] [--apk] [--gtk]
 #   --quick  only the base feature set (XBPS, or APK with --apk)
 #   --apk    only the APK feature sets, for Chimera and Alpine where libxbps
-#            (needed by the XBPS builds) is not available; the adwaita set
-#            runs when pkg-config finds libadwaita-1
+#            (needed by the XBPS builds) is not available
 #   --gtk    also run the ignored GTK/fixture tests (needs a display) under a
 #            throwaway HOME/XDG dirs so they cannot touch the real config
 # Exits non-zero at the first failing gate. Extra cargo flags can be passed in
@@ -33,16 +32,12 @@ gtk_args='-p caerus'
 if [ -n "$apk" ]; then
     # caerus-helper has no features; the APK sets leave out caerus-xbps.
     set -- "-p caerus -p caerus-helper --no-default-features --features $apk_features"
-    if [ -z "$quick" ] && pkg-config --exists libadwaita-1 2>/dev/null; then
-        set -- "$@" "-p caerus --no-default-features --features $apk_features,caerus/adwaita"
-    fi
     gtk_args="-p caerus --no-default-features --features $apk_features"
 elif [ -n "$quick" ]; then
     set -- "--workspace"
 else
     set -- "--workspace" \
-        "--workspace --features caerus/adwaita" \
-        "-p caerus --no-default-features --features apk,flatpak,appimage,adwaita"
+        "-p caerus --no-default-features --features apk,flatpak,appimage"
 fi
 
 echo "== cargo fmt --check"

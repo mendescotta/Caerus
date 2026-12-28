@@ -389,14 +389,6 @@ pub fn smoke_test_compact_layout() {
         state.right_paned.position(),
     );
     assert!(state.pkg_list.select_package_by_name("firefox"));
-    #[cfg(feature = "adwaita")]
-    let previous_scheme = {
-        let manager = adw::StyleManager::default();
-        let previous = manager.color_scheme();
-        manager.set_color_scheme(adw::ColorScheme::ForceDark);
-        previous
-    };
-    #[cfg(not(feature = "adwaita"))]
     let previous_scheme = {
         let settings = gtk::Settings::default().expect("GTK settings available on test display");
         let previous = settings.is_gtk_application_prefer_dark_theme();
@@ -405,9 +397,6 @@ pub fn smoke_test_compact_layout() {
     };
     settle();
     capture(&state.window, "compact-dark");
-    #[cfg(feature = "adwaita")]
-    adw::StyleManager::default().set_color_scheme(previous_scheme);
-    #[cfg(not(feature = "adwaita"))]
     gtk::Settings::default()
         .unwrap()
         .set_gtk_application_prefer_dark_theme(previous_scheme);

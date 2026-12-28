@@ -2,27 +2,6 @@
 
 use gtk::prelude::*;
 
-#[cfg(feature = "adwaita")]
-pub(super) fn show_about_dialog(parent: &gtk::ApplicationWindow) {
-    let about = adw::AboutWindow::builder()
-        .transient_for(parent)
-        .modal(true)
-        .application_name("Caerus")
-        .version(env!("CARGO_PKG_VERSION"))
-        .comments(if cfg!(feature = "apk") {
-            "A Synaptic-inspired package manager for Chimera and Alpine Linux, using APK."
-        } else {
-            "A Synaptic-inspired package manager for Void Linux, built directly on libxbps."
-        })
-        .website("https://github.com/mendescotta/Caerus")
-        .application_icon(crate::APP_ID)
-        .license_type(gtk::License::Gpl30)
-        .build();
-    about.present();
-    gtk::prelude::GtkWindowExt::set_focus(&about, None::<&gtk::Widget>);
-}
-
-#[cfg(not(feature = "adwaita"))]
 pub(super) fn show_about_dialog(parent: &gtk::ApplicationWindow) {
     let (about, content) = crate::ui::dialog_util::modal_window(
         "About Caerus",

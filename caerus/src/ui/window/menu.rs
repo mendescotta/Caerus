@@ -285,7 +285,7 @@ pub(super) fn populate_menu_popover(state: &Rc<WindowState>) {
     appearance.set_xalign(0.0);
     appearance.set_margin_start(8);
     settings.append(&appearance);
-    if theme::BUILTIN_THEME_SUPPORTED {
+    {
         let labels: Vec<&str> = BuiltinTheme::ALL.iter().map(|t| t.label()).collect();
         let weak = Rc::downgrade(state);
         settings.append(&appearance_dropdown(
