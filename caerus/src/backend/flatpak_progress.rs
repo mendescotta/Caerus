@@ -1,7 +1,7 @@
 //! Parses Flatpak's own `install`/`update`/`uninstall -v` output into the
-//! shared `Event` vocabulary (`caerus_core::event::Event`), so apply_dialog.rs
+//! shared `Event` vocabulary (`caerus_core::event::Event`), so `apply_dialog`
 //! decodes it with the exact same `Event::parse` it already uses for the
-//! native backends. Kept separate from `shared/progress.rs`'s `observe()`
+//! native backends. Kept separate from `caerus_core::observe`'s `observe()`
 //! (two existing unconditional, backend-specific heuristics with no dispatch
 //! tag) so this third vocabulary can't false-positive match against those.
 use caerus_core::event::Event;
