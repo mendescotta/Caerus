@@ -150,8 +150,6 @@ fn phase_plan(commands: &[String]) -> Vec<&'static str> {
         vec!["Remove"]
     } else if !verbs.is_empty() && verbs.iter().all(|v| *v == "SYNC") {
         vec!["Refresh"]
-    } else if !verbs.is_empty() && verbs.iter().all(|v| *v == "DOWNLOAD") {
-        vec!["Download"]
     } else {
         vec!["Run"]
     }
@@ -247,7 +245,6 @@ fn requested_names(commands: &[String]) -> Vec<String> {
             "HOLD",
             "UNHOLD",
             "REINSTALL",
-            "DOWNLOAD",
             "RECONFIGURE",
         ]
         .contains(&verb)
@@ -1027,7 +1024,6 @@ mod tests {
         assert_eq!(plan(&["UPGRADE"]), ["Download", "Install"]);
         assert_eq!(plan(&["REMOVE foo", "PURGE bar"]), ["Remove"]);
         assert_eq!(plan(&["SYNC"]), ["Refresh"]);
-        assert_eq!(plan(&["DOWNLOAD foo"]), ["Download"]);
         assert_eq!(plan(&["CLEANCACHE"]), ["Run"]);
         assert_eq!(plan(&[]), ["Run"]);
         assert_eq!(

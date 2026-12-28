@@ -243,6 +243,9 @@ mod tests {
         assert!(entry.success);
         assert!(entry.log.is_empty());
         assert!(parse("truncated").is_none());
+        // The command itself is gone since 0.10.
+        let old = parse("v2\tnow\tDOWNLOAD foo\tOK\t\t").unwrap();
+        assert!(old.summary().contains("foo"));
     }
     #[test]
     fn rotation_retains_previous_log() {

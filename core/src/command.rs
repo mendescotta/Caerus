@@ -66,7 +66,7 @@ type PackageVerb = (
     &'static str,
 );
 
-const XBPS_VERBS: [PackageVerb; 15] = [
+const XBPS_VERBS: [PackageVerb; 14] = [
     ("INSTALL", "xbps-install", &[], "install failed"),
     ("REMOVE", "xbps-remove", &[], "remove failed"),
     ("PURGE", "xbps-remove", &["-R"], "purge failed"),
@@ -89,7 +89,6 @@ const XBPS_VERBS: [PackageVerb; 15] = [
         &["-R", "-F"],
         "forced purge failed",
     ),
-    ("DOWNLOAD", "xbps-install", &["-D"], "download failed"),
     ("HOLD", "xbps-pkgdb", &["-m", "hold"], "hold failed"),
     ("UNHOLD", "xbps-pkgdb", &["-m", "unhold"], "unhold failed"),
     (

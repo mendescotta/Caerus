@@ -43,18 +43,6 @@ pub(super) fn wire_details(state: &Rc<WindowState>) {
     {
         let detail_pane = state.detail_pane.clone();
         let weak = Rc::downgrade(state);
-        detail_pane.connect_download_requested(move |pkgname| {
-            let Some(state) = weak.upgrade() else { return };
-            run_maintenance_command(
-                &state,
-                &format!("DOWNLOAD {pkgname}"),
-                "Downloading Package",
-            );
-        });
-    }
-    {
-        let detail_pane = state.detail_pane.clone();
-        let weak = Rc::downgrade(state);
         detail_pane.connect_repolock_requested(move |pkgname, want_locked| {
             let Some(state) = weak.upgrade() else { return };
             let cmd = if want_locked {
@@ -198,12 +186,6 @@ pub(super) fn run_maintenance_command(state: &Rc<WindowState>, cmd: &str, title:
     if actions_blocked(state) {
         show_toast(state, BLOCKED_MESSAGE);
         return;
-    }
-    if cmd.starts_with("DOWNLOAD ") {
-        if let Some(warning) = state.store.candidate_warning() {
-            show_toast(state, &warning);
-            return;
-        }
     }
     let state2 = state.clone();
     apply_dialog::run_recorded(
