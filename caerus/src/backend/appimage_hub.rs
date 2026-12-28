@@ -1,8 +1,7 @@
-//! The AppImageHub catalogue (`appimage.github.io`): parsing, search, cache
+//! The AppImageHub catalogue (`appimage.github.io`): parsing, cache
 //! and installing an app from its latest GitHub release. The feed is
 //! untrusted data: its text is only ever shown as plain text.
 
-use crate::backend::app_sections::section;
 use crate::backend::appimage::{
     extraction_runs_the_appimage, integrate_download, unique_scratch_dir, AppImageApp, ScratchGuard,
 };
@@ -15,9 +14,6 @@ use crate::backend::appimage_update_source::{
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
-
-/// Shown results per search; the rest are only counted.
-pub const RESULT_LIMIT: usize = 100;
 
 const ICON_BASE: &str = "https://appimage.github.io/database/";
 
@@ -32,10 +28,8 @@ pub struct HubApp {
     pub license: Option<String>,
     /// The first icon's path below the hub's `database/` directory.
     pub icon: Option<String>,
-    /// `(owner, repo)` of the app's GitHub repository, when the feed names
-    /// a valid one: only these can be installed.
-    pub github: Option<(String, String)>,
-    pub project_url: Option<String>,
+    /// `(owner, repo)` of the app's GitHub repository.
+    pub github: (String, String),
 }
 
 /// A feed string without NUL characters: JSON allows `\u0000`, but GTK
@@ -63,24 +57,18 @@ fn github_repo(url: &str) -> Option<(String, String)> {
         .then(|| (owner.to_owned(), repo.to_owned()))
 }
 
+/// `None` also for an app without a GitHub repository: it cannot be installed.
 fn parse_app(item: &serde_json::Value) -> Option<HubApp> {
     let name = text(item, "name")?;
     let links: &[serde_json::Value] = item
         .get("links")
         .and_then(|v| v.as_array())
         .map_or(&[], Vec::as_slice);
-    let link = |kind: &str| {
-        links
-            .iter()
-            .filter(|l| l.get("type").and_then(|t| t.as_str()) == Some(kind))
-            .filter_map(|l| text(l, "url"))
-            .next()
-    };
-    let github = link("GitHub").as_deref().and_then(github_repo);
-    let project_url = match &github {
-        Some((owner, repo)) => Some(format!("https://github.com/{owner}/{repo}")),
-        None => link("Download").filter(|url| url.starts_with("https://")),
-    };
+    let github = links
+        .iter()
+        .filter(|l| l.get("type").and_then(|t| t.as_str()) == Some("GitHub"))
+        .find_map(|l| text(l, "url"))?;
+    let github = github_repo(&github)?;
     let strings = |key: &str| -> Vec<String> {
         item.get(key)
             .and_then(|v| v.as_array())
@@ -105,7 +93,6 @@ fn parse_app(item: &serde_json::Value) -> Option<HubApp> {
         license: text(item, "license"),
         icon: strings("icons").into_iter().next(),
         github,
-        project_url,
         name,
     })
 }
@@ -210,104 +197,12 @@ fn safe_icon_path(path: &str) -> bool {
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-/// Where the hub serves `app`'s icon, when its path is safe to fetch.
-pub fn icon_url(app: &HubApp) -> Option<String> {
-    let icon = app.icon.as_deref()?;
+/// Where the hub serves `icon`, a feed icon path, when that is safe to fetch.
+fn icon_url(icon: &str) -> Option<String> {
     safe_icon_path(icon).then(|| format!("{ICON_BASE}{}", encode_path(icon)))
 }
 
-/// Case-insensitive matches for `query`: name matches first, then
-/// description, then category; by name within each. Returns at most
-/// `limit` of them and the number of all matches.
-pub fn search<'a>(apps: &'a [HubApp], query: &str, limit: usize) -> (Vec<&'a HubApp>, usize) {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
-        return (Vec::new(), 0);
-    }
-    let mut ranked: Vec<(u8, String, &HubApp)> = apps
-        .iter()
-        .filter_map(|app| {
-            let name = app.name.to_lowercase();
-            let rank = if name.contains(&query) {
-                0
-            } else if app.description.to_lowercase().contains(&query) {
-                1
-            } else if app
-                .categories
-                .iter()
-                .any(|c| c.to_lowercase().contains(&query))
-            {
-                2
-            } else {
-                return None;
-            };
-            Some((rank, name, app))
-        })
-        .collect();
-    ranked.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-    let total = ranked.len();
-    (
-        ranked
-            .into_iter()
-            .take(limit)
-            .map(|(_, _, app)| app)
-            .collect(),
-        total,
-    )
-}
-
 /// The feed's location.
-/// The section an app is listed under on the Explore page.
-pub const OTHER_SECTION: &str = "Other";
-
-/// The Flathub-style section of `app`, or [`OTHER_SECTION`] when its
-/// categories fit none.
-pub fn hub_section(app: &HubApp) -> &'static str {
-    section(&app.categories).unwrap_or(OTHER_SECTION)
-}
-
-/// The apps of section `name`, by name.
-pub fn in_section<'a>(apps: &'a [HubApp], name: &str) -> Vec<&'a HubApp> {
-    let mut found: Vec<_> = apps.iter().filter(|app| hub_section(app) == name).collect();
-    found.sort_by_cached_key(|app| app.name.to_lowercase());
-    found
-}
-
-/// Whether `app` is presentable in the spotlight: installable, with an icon
-/// and a description.
-fn spotlight_worthy(app: &HubApp) -> bool {
-    app.github.is_some() && app.icon.is_some() && !app.description.trim().is_empty()
-}
-
-/// FNV-1a, so the spotlight is the same on every run of a given day.
-fn stable_hash(text: &str, seed: u64) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ seed;
-    for byte in text.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
-}
-
-/// Up to `count` presentable apps chosen for `day` (days since the epoch):
-/// the same set all day, a different one the next.
-pub fn spotlight(apps: &[HubApp], day: u64, count: usize) -> Vec<&HubApp> {
-    let mut picks: Vec<_> = apps
-        .iter()
-        .filter(|app| spotlight_worthy(app))
-        .map(|app| (stable_hash(&app.name, day), app))
-        .collect();
-    picks.sort_by_key(|(hash, _)| *hash);
-    picks.into_iter().take(count).map(|(_, app)| app).collect()
-}
-
-/// Days since the epoch, for [`spotlight`].
-pub fn today() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() / 86_400)
-}
-
 pub const FEED_URL: &str = "https://appimage.github.io/feed.json";
 /// A cached feed younger than this is used without fetching it again.
 pub const FEED_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
@@ -471,13 +366,14 @@ fn icon_file_name(path: &str) -> String {
     name
 }
 
-/// `app`'s icon file, downloaded into the cache first when missing.
-pub fn cached_icon(app: &HubApp) -> Result<PathBuf, String> {
-    let url = icon_url(app).ok_or("this app has no usable icon")?;
+/// The file of `icon`, a feed icon path, downloaded into the cache first when
+/// missing.
+pub fn cached_icon(icon: &str) -> Result<PathBuf, String> {
+    let url = icon_url(icon).ok_or("this app has no usable icon")?;
     let dir = cache_dir()
         .ok_or("there is no cache directory")?
         .join(ICON_DIR);
-    let path = dir.join(icon_file_name(app.icon.as_deref().unwrap_or_default()));
+    let path = dir.join(icon_file_name(icon));
     if path.is_file() {
         return Ok(path);
     }
@@ -609,12 +505,8 @@ pub fn fallback_source(
 
 /// Whether `a` and `b` name the same GitHub repository.
 pub fn same_repo(a: &HubApp, b: &HubApp) -> bool {
-    match (&a.github, &b.github) {
-        (Some((ao, ar)), Some((bo, br))) => {
-            ao.eq_ignore_ascii_case(bo) && ar.eq_ignore_ascii_case(br)
-        }
-        _ => false,
-    }
+    let ((a_owner, a_repo), (b_owner, b_repo)) = (&a.github, &b.github);
+    a_owner.eq_ignore_ascii_case(b_owner) && a_repo.eq_ignore_ascii_case(b_repo)
 }
 
 /// A product name as it shows up in file names: lowercase letters and
@@ -687,7 +579,7 @@ pub fn installed_app<'a>(
     products: &[&str],
     integrated: &'a [AppImageApp],
 ) -> Option<&'a AppImageApp> {
-    let (owner, repo) = app.github.as_ref()?;
+    let (owner, repo) = &app.github;
     integrated.iter().find(|installed| {
         matches!(
             parse_update_source(&installed.update_source),
@@ -764,10 +656,7 @@ pub fn prepare_install(
     release_assets: &[&str],
     progress: &dyn Fn(UpdateProgress),
 ) -> Result<PreparedInstall, String> {
-    let (owner, repo) = app
-        .github
-        .as_ref()
-        .ok_or("this app has no GitHub repository to install from")?;
+    let (owner, repo) = &app.github;
     let scratch = unique_scratch_dir("caerus-appimage-hub")
         .map_err(|e| format!("could not create a scratch directory: {e}"))?;
     let scratch = ScratchGuard(scratch);
@@ -816,13 +705,12 @@ mod tests {
             author: None,
             license: None,
             icon: None,
-            github: None,
-            project_url: None,
+            github: ("me".into(), name.into()),
         }
     }
 
     #[test]
-    fn parse_feed_reads_github_and_project_links() {
+    fn parse_feed_keeps_what_has_a_github_repository() {
         let apps = parse_feed(
             br#"{"items":[
                 {"name":"App","description":"An app","categories":["Utility"],"license":null,
@@ -836,25 +724,13 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        assert_eq!(apps.len(), 4);
-        assert_eq!(apps[0].github, Some(("me".into(), "app".into())));
-        assert_eq!(
-            apps[0].project_url.as_deref(),
-            Some("https://github.com/me/app")
-        );
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].github, ("me".into(), "app".into()));
         assert_eq!(apps[0].license, None);
         assert_eq!(apps[0].icon.as_deref(), Some("App/icons/a.png"));
         assert_eq!(apps[0].categories, ["Utility"]);
         // The first author with a name.
         assert_eq!(apps[0].author.as_deref(), Some("Ada"));
-        assert_eq!(apps[1].author, None);
-        assert_eq!(apps[1].github, None);
-        assert_eq!(
-            apps[1].project_url.as_deref(),
-            Some("https://example.com/dl")
-        );
-        assert_eq!(apps[2].github, None);
-        assert_eq!(apps[3].github, None);
     }
 
     #[test]
@@ -888,8 +764,11 @@ mod tests {
         // A multi-byte character near an ampersand must not split a slice.
         assert_eq!(plain_text("R&D — ünïcödé ✓"), "R&D — ünïcödé ✓");
         assert_eq!(plain_text("&—————"), "&—————");
-        let apps =
-            parse_feed(br#"{"items":[{"name":"A","description":"<p>Hi &amp; bye</p>"}]}"#).unwrap();
+        let apps = parse_feed(
+            br#"{"items":[{"name":"A","description":"<p>Hi &amp; bye</p>",
+                "links":[{"type":"GitHub","url":"me/a"}]}]}"#,
+        )
+        .unwrap();
         assert_eq!(apps[0].description, "Hi & bye");
     }
 
@@ -910,7 +789,7 @@ mod tests {
             br#"{"items":[
                 {"name":"Ap\u0000p","description":"<p>D\u0000esc &#0;</p>",
                  "categories":["Util\u0000ity","\u0000"],
-                 "links":[{"type":"Download","url":"https://e\u0000xample.com/dl"}]},
+                 "links":[{"type":"GitHub","url":"m\u0000e/app"}]},
                 {"name":"\u0000"}
             ]}"#,
         )
@@ -919,10 +798,7 @@ mod tests {
         assert_eq!(apps[0].name, "App");
         assert_eq!(apps[0].description, "Desc &#0;");
         assert_eq!(apps[0].categories, ["Utility"]);
-        assert_eq!(
-            apps[0].project_url.as_deref(),
-            Some("https://example.com/dl")
-        );
+        assert_eq!(apps[0].github, ("me".into(), "app".into()));
     }
 
     #[test]
@@ -934,89 +810,13 @@ mod tests {
 
     #[test]
     fn icon_url_only_for_safe_relative_paths() {
-        let with_icon = |icon: &str| HubApp {
-            icon: Some(icon.into()),
-            ..app("A", "", &[])
-        };
         assert_eq!(
-            icon_url(&with_icon("App/icons/a.png")).as_deref(),
+            icon_url("App/icons/a.png").as_deref(),
             Some("https://appimage.github.io/database/App/icons/a.png")
         );
         for bad in ["/etc/x.png", "App/../../x.png", "https://evil/x.png", ""] {
-            assert_eq!(icon_url(&with_icon(bad)), None, "{bad}");
+            assert_eq!(icon_url(bad), None, "{bad}");
         }
-        assert_eq!(icon_url(&app("A", "", &[])), None);
-    }
-
-    #[test]
-    fn sections_group_by_main_category_with_an_other_bucket() {
-        let apps = vec![
-            app("zed", "", &["Development"]),
-            app("Atom", "", &["Utility", "Development"]),
-            app("Krita", "", &["Graphics"]),
-            app("Odd", "", &["Qt"]),
-            app("Bare", "", &[]),
-        ];
-        let names = |name| -> Vec<&str> {
-            in_section(&apps, name)
-                .iter()
-                .map(|a| a.name.as_str())
-                .collect()
-        };
-        assert_eq!(names("Developer Tools"), ["Atom", "zed"]);
-        assert_eq!(names("Graphics & Photography"), ["Krita"]);
-        assert_eq!(names(OTHER_SECTION), ["Bare", "Odd"]);
-        assert!(names("Games").is_empty());
-    }
-
-    #[test]
-    fn spotlight_is_stable_within_a_day_and_skips_bare_apps() {
-        let mut apps: Vec<_> = (0..40)
-            .map(|i| {
-                let mut a = app(&format!("app{i}"), "does things", &[]);
-                a.icon = Some(format!("app{i}/icons/a.png"));
-                a.github = Some(("me".into(), format!("app{i}")));
-                a
-            })
-            .collect();
-        apps.push(app("NoRepo", "does things", &[]));
-        let mut no_text = apps[0].clone();
-        no_text.name = "NoText".into();
-        no_text.description = " ".into();
-        apps.push(no_text);
-
-        let monday = spotlight(&apps, 20_000, 9);
-        assert_eq!(monday.len(), 9);
-        assert_eq!(monday, spotlight(&apps, 20_000, 9));
-        assert_ne!(monday, spotlight(&apps, 20_001, 9));
-        assert!(spotlight(&apps, 20_000, 100)
-            .iter()
-            .all(|a| a.name != "NoRepo" && a.name != "NoText"));
-        assert_eq!(spotlight(&apps, 20_000, 100).len(), 40);
-    }
-
-    #[test]
-    fn search_ranks_name_then_description_then_category_and_caps() {
-        let apps = vec![
-            app("Other", "", &["Krita"]),
-            app("Painter", "like krita", &[]),
-            app("Krita", "", &[]),
-            app("Unrelated", "", &[]),
-        ];
-        let (found, total) = search(&apps, "KRITA", RESULT_LIMIT);
-        let names: Vec<_> = found.iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(names, ["Krita", "Painter", "Other"]);
-        assert_eq!(total, 3);
-
-        let many: Vec<_> = (0..150)
-            .map(|i| app(&format!("tool{i:03}"), "", &[]))
-            .collect();
-        let (found, total) = search(&many, "tool", 100);
-        assert_eq!((found.len(), total), (100, 150));
-        assert_eq!(found[0].name, "tool000");
-
-        assert_eq!(search(&apps, "  ", 100).1, 0);
-        assert!(search(&apps, "", 100).0.is_empty());
     }
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -1030,7 +830,8 @@ mod tests {
         dir
     }
 
-    const ONE_APP_FEED: &[u8] = br#"{"items":[{"name":"App"}]}"#;
+    const ONE_APP_FEED: &[u8] =
+        br#"{"items":[{"name":"App","links":[{"type":"GitHub","url":"me/app"}]}]}"#;
 
     #[test]
     fn cache_dated_in_the_future_is_stale() {
@@ -1136,8 +937,8 @@ printf '%s' '{"items":[{"name":"One","links":[{"type":"GitHub","url":"me/one"}]}
             None => std::env::remove_var("XDG_CACHE_HOME"),
         }
         let apps = apps.unwrap();
-        assert_eq!(apps.len(), 2);
-        assert_eq!(apps[0].github, Some(("me".into(), "one".into())));
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].github, ("me".into(), "one".into()));
         assert!(matches!(cached, Cached::Fresh(ref saved, _) if *saved == apps));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1344,13 +1145,12 @@ printf '%s' '{"items":[{"name":"One","links":[{"type":"GitHub","url":"me/one"}]}
             ..Default::default()
         }];
         let hub = HubApp {
-            github: Some(("me".into(), "app".into())),
+            github: ("me".into(), "app".into()),
             ..app("App", "", &[])
         };
         assert!(installed_app(&hub, &["App"], &integrated).is_some());
-        assert!(installed_app(&app("App", "", &[]), &["App"], &integrated).is_none());
         let other = HubApp {
-            github: Some(("me".into(), "other".into())),
+            github: ("me".into(), "other".into()),
             ..app("Other", "", &[])
         };
         assert!(installed_app(&other, &["Other"], &integrated).is_none());
@@ -1411,7 +1211,7 @@ printf '%s' '{"items":[{"name":"One","links":[{"type":"GitHub","url":"me/one"}]}
             ..Default::default()
         }];
         let hub = |name: &str| HubApp {
-            github: Some(("me".into(), "apps".into())),
+            github: ("me".into(), "apps".into()),
             ..app(name, "", &[])
         };
         assert!(installed_app(&hub("Converter432Hz"), &products, &integrated).is_some());
@@ -1444,7 +1244,7 @@ printf '%s' '{"items":[{"name":"One","links":[{"type":"GitHub","url":"me/one"}]}
         served.release.revision = "9@t".into();
         served.release.download_url = format!("file://{}", fixture.display());
         let hub = HubApp {
-            github: Some(("me".into(), "app".into())),
+            github: ("me".into(), "app".into()),
             ..app("Hub App", "", &[])
         };
 

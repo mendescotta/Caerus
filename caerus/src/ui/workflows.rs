@@ -1,11 +1,10 @@
 //! Task pages layered over the existing package store and privileged actions.
-use super::appimage_page::AppImagePage;
 use super::catalog::CATALOG;
 use super::discover::Discover;
+use super::discover_appimage::AppImageSource;
 use super::discover_flatpak::FlatpakSource;
 use super::firmware_page::FirmwarePage;
 use super::updates_page::{UpdatesPage, UpgradeRequest};
-use crate::backend::appimage::AppImageStore;
 use crate::backend::flatpak::FlatpakStore;
 use crate::backend::flatpak_session::FlatpakScope;
 use crate::backend::package::Package;
@@ -26,7 +25,6 @@ pub struct Workflows {
     updates: UpdatesPage,
     pub discovery: Discover,
     pub flatpak: Option<Rc<FlatpakSource>>,
-    pub appimage_page: AppImagePage,
     pub firmware_page: FirmwarePage,
     open_package: PackageCallback,
 }
@@ -37,7 +35,6 @@ impl Workflows {
         flatpak: Option<FlatpakStore>,
         flatpak_system_session: Rc<dyn Session>,
         flatpak_scope: Rc<Cell<FlatpakScope>>,
-        appimage: AppImageStore,
     ) -> Self {
         let stack = gtk::Stack::new();
         stack.set_vexpand(true);
@@ -52,18 +49,13 @@ impl Workflows {
         navigation.set_margin_bottom(4);
         let mut first = None;
         let updates_button = gtk::ToggleButton::with_label("Updates");
-        let appimage_page = AppImagePage::new(appimage);
         let firmware_page = FirmwarePage::new();
-        let mut entries = vec![
-            ("packages", "Packages"),
-            ("updates", "Updates"),
+        let entries = [
+            ("packages", "System Packages"),
             ("discover", "Discover"),
+            ("updates", "Updates"),
+            ("firmware", "Firmware"),
         ];
-        if crate::backend::appimage::appimage_available() {
-            entries.push(("appimage", "AppImages"));
-        }
-        // Added hidden: the page shows its button once fwupd is found.
-        entries.push(("firmware", "Firmware"));
         for (name, label) in entries {
             let button = match name {
                 "updates" => updates_button.clone(),
@@ -126,7 +118,9 @@ impl Workflows {
         if let Some(source) = &flatpak {
             discovery.set_flatpak(source.clone());
         }
-        stack.add_named(appimage_page.widget(), Some("appimage"));
+        if cfg!(feature = "appimage") {
+            discovery.set_appimage(AppImageSource::new());
+        }
         stack.add_named(firmware_page.widget(), Some("firmware"));
         Self {
             stack,
@@ -137,29 +131,25 @@ impl Workflows {
             updates,
             discovery,
             flatpak,
-            appimage_page,
             firmware_page,
             open_package,
         }
     }
-    /// Esc on the Discover or AppImages tab; false when none is shown
-    /// or there was nothing to do.
+    /// Esc on the Discover tab; false when it is not shown or there was
+    /// nothing to do.
     pub fn store_escape(&self) -> bool {
-        match self.stack.visible_child_name().as_deref() {
-            Some("discover") => self.discovery.handle_escape(),
-            Some("appimage") => self.appimage_page.handle_escape(),
-            _ => false,
-        }
+        self.shows_discover() && self.discovery.handle_escape()
     }
-    /// Focuses the search of the Discover or AppImages tab; false when
-    /// neither is shown.
+    /// Focuses the search of the Discover tab; false when it is not shown.
     pub fn focus_store_search(&self) -> bool {
-        match self.stack.visible_child_name().as_deref() {
-            Some("discover") => self.discovery.focus_search(),
-            Some("appimage") => self.appimage_page.focus_search(),
-            _ => return false,
+        let shown = self.shows_discover();
+        if shown {
+            self.discovery.focus_search();
         }
-        true
+        shown
+    }
+    fn shows_discover(&self) -> bool {
+        self.stack.visible_child_name().as_deref() == Some("discover")
     }
     pub fn connect_open_package(&self, callback: impl Fn(&str) + 'static) {
         *self.open_package.borrow_mut() = Some(Box::new(callback));
@@ -310,19 +300,6 @@ mod tests {
         ))
     }
 
-    fn nav_has_button(navigation: &gtk::Box, label: &str) -> bool {
-        let mut child = navigation.first_child();
-        while let Some(widget) = child {
-            if let Some(button) = widget.downcast_ref::<gtk::ToggleButton>() {
-                if button.label().as_deref() == Some(label) {
-                    return true;
-                }
-            }
-            child = widget.next_sibling();
-        }
-        false
-    }
-
     #[test]
     fn escape_goes_back_before_it_clears_the_search() {
         use StoreEscape::{Back, ClearSearch, Nothing};
@@ -371,16 +348,18 @@ mod tests {
                 None,
                 test_system_session(),
                 Rc::new(Cell::new(FlatpakScope::User)),
-                AppImageStore::new(),
             );
             pages.set_loading(false);
-            assert_eq!(
-                crate::backend::appimage::appimage_available(),
-                nav_has_button(&pages.navigation, "AppImages"),
-                "the AppImages nav button must appear iff the feature is compiled in"
-            );
             pages.refresh_packages(&packages, None);
-            assert_eq!(pages.updates_button.label().as_deref(), Some("Updates (1)"));
+            let mut tabs = Vec::new();
+            let mut tab = pages.navigation.first_child();
+            while let Some(button) = tab.and_downcast::<gtk::ToggleButton>() {
+                if button.is_visible() {
+                    tabs.push(button.label().unwrap());
+                }
+                tab = button.next_sibling();
+            }
+            assert_eq!(tabs, ["System Packages", "Discover", "Updates (1)"]);
             let probe = pages.updates.probe();
             assert!(
                 probe.subtitle.starts_with("1 of 1 update included"),

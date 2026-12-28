@@ -1,7 +1,7 @@
 //! Flatpaks as a source of Discover: the apps of one installation, the actions
 //! their pages offer, and the choice of installation and remotes.
 use super::discover_items::{category_of, Entry, FlatpakKey, Icon, Offer, OfferKey};
-use super::store_parts::{tile, AppPage, PAGE_ICON};
+use super::store_parts::{tile, AppPage, StatusLine, PAGE_ICON};
 use crate::backend::flatpak::{
     install_command, remove_command, update_command, FlatpakApp, FlatpakAppObject, FlatpakStore,
 };
@@ -213,7 +213,7 @@ pub struct FlatpakSource {
     scope: Rc<Cell<FlatpakScope>>,
     session: Rc<dyn Session>,
     guard: SystemActionGuard,
-    status: gtk::Box,
+    status: StatusLine,
     tools: gtk::Box,
 }
 
@@ -223,46 +223,35 @@ impl FlatpakSource {
         session: Rc<dyn Session>,
         scope: Rc<Cell<FlatpakScope>>,
     ) -> Rc<Self> {
+        let retry = store.downgrade();
+        let status = StatusLine::new(move || {
+            if let Some(store) = retry.upgrade() {
+                store.load_async();
+            }
+        });
         let source = Rc::new(Self {
             store,
             scope,
             session,
             guard: SystemActionGuard::default(),
-            status: gtk::Box::new(gtk::Orientation::Horizontal, 12),
+            status,
             tools: gtk::Box::new(gtk::Orientation::Horizontal, 12),
         });
-        source.build_status();
+        source.show_status();
+        let weak = Rc::downgrade(&source);
+        source.store.connect_update(move || {
+            if let Some(source) = weak.upgrade() {
+                source.show_status();
+            }
+        });
         source.build_tools();
         source
     }
 
-    fn build_status(self: &Rc<Self>) {
-        let label = gtk::Label::new(None);
-        label.set_xalign(0.0);
-        label.set_wrap(true);
-        label.set_selectable(true);
-        label.set_hexpand(true);
-        self.status.append(&label);
-        let retry = gtk::Button::with_label("Retry");
-        retry.set_valign(gtk::Align::Center);
-        self.status.append(&retry);
-        let weak = Rc::downgrade(self);
-        retry.connect_clicked(move |_| {
-            if let Some(source) = weak.upgrade() {
-                source.store.load_async();
-            }
-        });
-        let weak = Rc::downgrade(self);
-        let update = move || {
-            let Some(source) = weak.upgrade() else { return };
-            let status = status(&source.store);
-            source.status.set_visible(status.is_some());
-            let (text, error) = status.unwrap_or_default();
-            label.set_text(&text);
-            retry.set_visible(error);
-        };
-        update();
-        self.store.connect_update(update);
+    fn show_status(&self) {
+        let status = status(&self.store);
+        let error = status.as_ref().is_some_and(|(_, error)| *error);
+        self.status.show(status.map(|(text, _)| text), error, error);
     }
 
     fn build_tools(self: &Rc<Self>) {
@@ -318,7 +307,7 @@ impl FlatpakSource {
 
     /// The line that tells what is loading or failed; hidden otherwise.
     pub fn status(&self) -> &gtk::Box {
-        &self.status
+        &self.status.root
     }
 
     /// The choice of installation, and its remotes.

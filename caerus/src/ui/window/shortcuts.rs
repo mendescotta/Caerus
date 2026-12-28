@@ -16,10 +16,7 @@ fn show_shortcuts_dialog(parent: &gtk::ApplicationWindow) {
     );
 
     let shortcuts: &[(&str, &str)] = &[
-        (
-            "Ctrl+F",
-            "Search packages, or the open Discover or AppImages tab",
-        ),
+        ("Ctrl+F", "Search packages, or the open Discover tab"),
         ("Ctrl+Enter", "Review pending changes"),
         (
             "Escape",
@@ -83,7 +80,7 @@ pub(super) fn find(state: &WindowState) {
 /// Esc: undoes one thing; false when there was nothing to undo.
 pub(super) fn escape(state: &WindowState) -> bool {
     let stack = &state.workflows.stack;
-    // Before the package search: one left over from the Packages tab
+    // Before the package search: one left over from the System Packages tab
     // survives while a store tab has something of its own to undo.
     if state.workflows.store_escape() {
         return true;

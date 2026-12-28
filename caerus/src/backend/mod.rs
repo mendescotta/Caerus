@@ -1,7 +1,5 @@
 #[cfg(feature = "apk")]
 pub mod apk_key;
-#[cfg(any(feature = "flatpak", feature = "appimage"))]
-pub mod app_sections;
 pub mod custom_filters;
 pub mod db_watch;
 pub mod history;
@@ -45,9 +43,6 @@ pub mod flatpak_session;
 pub mod flatpak_session;
 
 #[cfg(feature = "appimage")]
-pub mod appimage;
-#[cfg(not(feature = "appimage"))]
-#[path = "appimage_stub.rs"]
 pub mod appimage;
 #[cfg(feature = "appimage")]
 pub mod appimage_desktop;

@@ -155,27 +155,23 @@ pub fn smoke_test_compact_layout() {
 
     // Esc and Ctrl+F belong to an open store tab before the package search.
     let tab = || state.workflows.stack.visible_child_name();
-    #[cfg(feature = "appimage")]
-    {
-        let store_pages = state.workflows.appimage_page.open_app_for_test();
-        state.workflows.stack.set_visible_child_name("appimage");
-        settle();
-        assert_eq!(store_pages.visible_child_name().as_deref(), Some("app"));
-        assert!(escape(&state));
-        assert_eq!(store_pages.visible_child_name().as_deref(), Some("explore"));
-        assert_eq!(state.header.search_entry.text(), "firefox");
-        assert_eq!(tab().as_deref(), Some("appimage"));
-
-        find(&state);
-        settle();
-        assert_eq!(tab().as_deref(), Some("appimage"));
-        assert!(
-            gtk::prelude::GtkWindowExt::focus(&state.window)
-                .and_then(|focus| focus.ancestor(gtk::SearchEntry::static_type()))
-                .is_some_and(|entry| entry.is_ancestor(state.workflows.appimage_page.widget())),
-            "Ctrl+F must focus the store tab's own search"
-        );
-    }
+    state.workflows.stack.set_visible_child_name("discover");
+    let discovery = &state.workflows.discovery;
+    assert!(discovery.show_for_test("Web", ""));
+    settle();
+    assert!(escape(&state), "Esc leaves the category");
+    assert!(!state.workflows.store_escape());
+    assert_eq!(state.header.search_entry.text(), "firefox");
+    assert_eq!(tab().as_deref(), Some("discover"));
+    find(&state);
+    settle();
+    assert_eq!(tab().as_deref(), Some("discover"));
+    assert!(
+        gtk::prelude::GtkWindowExt::focus(&state.window)
+            .and_then(|focus| focus.ancestor(gtk::SearchEntry::static_type()))
+            .is_some_and(|entry| entry.is_ancestor(discovery.widget())),
+        "Ctrl+F must focus the store tab's own search"
+    );
     state.workflows.stack.set_visible_child_name("packages");
     settle();
     find(&state);

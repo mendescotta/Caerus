@@ -5,7 +5,7 @@
 A GTK4 package manager for [Void Linux](https://voidlinux.org/) (XBPS),
 [Chimera Linux](https://chimera-linux.org/) and
 [Alpine Linux](https://alpinelinux.org/) 3.23+ (APK), with optional Flatpak,
-AppImage and firmware (fwupd) pages.
+AppImage and firmware (fwupd) support.
 
 <img src="screenshots/main-window.png" width="100%" alt="Caerus main window">
 

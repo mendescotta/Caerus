@@ -139,8 +139,7 @@ pub(super) fn grid(columns: u32) -> gtk::FlowBox {
 }
 
 /// A centered column, `CONTENT_WIDTH` wide where the window allows, inside a
-/// vertical scroller. Discover and the AppImage catalogue
-/// both use it, so their pages keep one width whatever their text. Narrower
+/// vertical scroller, so pages keep one width whatever their text. Narrower
 /// windows give the column all their width; it never raises the window's
 /// minimum width the way a width request would.
 pub(super) fn clamped_page(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
@@ -274,8 +273,7 @@ pub(super) fn symbolic_or_fallback(name: &str) -> &str {
     }
 }
 
-/// Columns shared by Discover and the AppImage catalogue:
-/// app cards, category tiles and an app page's info tiles, by window width.
+/// Columns of app cards, category tiles and an app page's info tiles, by window width.
 pub(super) fn set_store_columns(
     narrow: bool,
     cards: &[&gtk::FlowBox],
@@ -327,6 +325,51 @@ pub(super) fn set_icon_tile(image: &gtk::Image, size: i32, symbol: &str) {
 pub(super) fn clear_icon_tile(image: &gtk::Image, size: i32) {
     image.set_size_request(-1, -1);
     image.set_pixel_size(size);
+    // No longer waiting for a downloaded icon.
+    image.set_widget_name("");
+}
+
+/// A line above the pages telling what a source is doing or what failed;
+/// hidden while there is nothing to tell.
+#[cfg(any(feature = "flatpak", feature = "appimage"))]
+pub(super) struct StatusLine {
+    pub(super) root: gtk::Box,
+    label: gtk::Label,
+    retry: gtk::Button,
+}
+
+#[cfg(any(feature = "flatpak", feature = "appimage"))]
+impl StatusLine {
+    pub(super) fn new(retry: impl Fn() + 'static) -> Self {
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        root.set_visible(false);
+        let label = gtk::Label::new(None);
+        label.set_xalign(0.0);
+        label.set_wrap(true);
+        label.set_selectable(true);
+        label.set_hexpand(true);
+        root.append(&label);
+        let button = gtk::Button::with_label("Retry");
+        button.set_valign(gtk::Align::Center);
+        button.connect_clicked(move |_| retry());
+        root.append(&button);
+        Self {
+            root,
+            label,
+            retry: button,
+        }
+    }
+
+    pub(super) fn show(&self, text: Option<String>, error: bool, retry: bool) {
+        self.root.set_visible(text.is_some());
+        self.label.set_text(&text.unwrap_or_default());
+        if error {
+            self.label.add_css_class("error");
+        } else {
+            self.label.remove_css_class("error");
+        }
+        self.retry.set_visible(retry);
+    }
 }
 
 fn drop_classes(widget: &impl IsA<gtk::Widget>, prefix: &str) {
@@ -448,6 +491,9 @@ pub(super) struct AppPage {
     pub(super) description: gtk::Label,
     pub(super) tiles: gtk::FlowBox,
     pub(super) links: gtk::FlowBox,
+    /// Goes up when the page is cleared: work that follows an app compares it
+    /// to know the page still shows that app.
+    pub(super) fills: Rc<Cell<u32>>,
 }
 
 impl AppPage {
@@ -522,6 +568,7 @@ impl AppPage {
             description,
             tiles,
             links,
+            fills: Rc::default(),
         };
         page.clear();
         page
@@ -529,6 +576,7 @@ impl AppPage {
 
     /// Back to an empty page, so nothing of the last app or source stays.
     pub(super) fn clear(&self) {
+        self.fills.set(self.fills.get().wrapping_add(1));
         clear_icon_tile(&self.icon, PAGE_ICON);
         self.icon.set_icon_name(None);
         for label in [

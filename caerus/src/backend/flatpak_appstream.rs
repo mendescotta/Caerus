@@ -454,8 +454,6 @@ fn collapse(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub use super::app_sections::{section, SECTIONS};
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,13 +641,9 @@ mod tests {
         let elapsed = started.elapsed();
         let with_icon = catalogue.values().filter(|m| m.icon.is_some()).count();
         let with_summary = catalogue.values().filter(|m| !m.summary.is_empty()).count();
-        let sectioned = catalogue
-            .values()
-            .filter(|m| section(&m.categories).is_some())
-            .count();
         eprintln!(
             "{} apps, {with_icon} with icons, {with_summary} with summaries, \
-             {sectioned} in a section, parsed in {elapsed:?}",
+             parsed in {elapsed:?}",
             catalogue.len()
         );
         assert!(catalogue.len() > 1000);
@@ -662,14 +656,6 @@ mod tests {
             Arc::ptr_eq(&catalogue, &load(&dir).unwrap()),
             "unchanged file is cached"
         );
-    }
-
-    #[test]
-    fn sections_follow_the_main_category() {
-        let cats = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
-        assert_eq!(section(&cats(&["Game", "ArcadeGame"])), Some("Games"));
-        assert_eq!(section(&cats(&["Audio", "Player"])), Some("Audio & Video"));
-        assert_eq!(section(&cats(&["Chat"])), None);
     }
 
     #[test]
