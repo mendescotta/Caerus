@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unpacking files from an AppImage: with `unsquashfs`, or by running the
 //! AppImage itself when the user agreed to that.
-use super::scratch::ScratchGuard;
+use super::scratch::{runner_bases, ScratchGuard, RUNNER_PREFIX};
 use crate::backend::appimage_elf::squashfs_offset;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -201,14 +201,10 @@ pub(super) fn exec_capable_runner_dir(
     if dir_allows_exec(preferred) {
         return Ok((preferred.to_path_buf(), None));
     }
-    let bases = [
-        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
-        Some(std::env::temp_dir()),
-    ];
-    for base in bases.into_iter().flatten().filter(|b| dir_allows_exec(b)) {
+    for base in runner_bases().filter(|b| dir_allows_exec(b)) {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let dir = base.join(format!(
-            "caerus-runner-{}-{}",
+            "{RUNNER_PREFIX}{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));

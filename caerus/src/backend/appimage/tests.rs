@@ -3,7 +3,7 @@ use super::extractor::{dir_allows_exec, supervise, which_tool};
 use super::install::{operation_tag, safe_extension, sanitize_id, write_new_file};
 use super::integrate::{update_source_for, update_source_for_download};
 use super::scratch::{
-    scratch_base_dir, scratch_base_from, sweep_scratch_in, unique_scratch_dir_at,
+    scratch_base_dir, scratch_base_from, sweep_runners_in, sweep_scratch_in, unique_scratch_dir_at,
 };
 use super::*;
 use std::cell::RefCell;
@@ -18,12 +18,22 @@ fn vendor_key_keeps_unicode_whitespace_at_the_edges() {
 #[test]
 fn an_extraction_that_never_ends_is_stopped() {
     let started = std::time::Instant::now();
-    let mut command = Command::new("sleep");
-    command.arg("60");
-    let limit = std::time::Duration::from_millis(100);
+    let dir = unique_scratch_dir_at(&std::env::temp_dir(), "caerus-appimage-test-stop").unwrap();
+    let pid_file = dir.join("pid");
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "echo $$ >\"$1\"; exec sleep 60", "sh"])
+        .arg(&pid_file);
+    let limit = std::time::Duration::from_millis(500);
     let err = supervise(command, Path::new("/a/App.AppImage"), limit).unwrap_err();
     assert!(err.contains("did not finish extracting"), "{err}");
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    assert!(
+        !Path::new("/proc").join(pid.trim()).exists(),
+        "the process must be gone"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -119,6 +129,37 @@ fn the_sweep_removes_only_scratch_of_dead_processes() {
         .iter()
         .all(|name| base.join(name).join("file").exists()));
     assert!(base.join("appimagehub-feed.json").exists());
+}
+
+#[test]
+fn the_sweep_of_shared_folders_takes_only_our_abandoned_runners() {
+    let base = unique_scratch_dir_at(&std::env::temp_dir(), "caerus-test-runners").unwrap();
+    let _guard = ScratchGuard(base.clone());
+    let user = crate::backend::user::effective_id().unwrap();
+    // Above the kernel's highest process id.
+    let dead = 4_194_305;
+    let abandoned = base.join(format!("caerus-runner-{dead}-0"));
+    let kept = [
+        format!("caerus-runner-{}-0", std::process::id()),
+        format!("caerus-runner-{dead}"),
+        format!("caerus-runner-{dead}-notes"),
+        format!("caerus-appimage-extract-{dead}-0-a"),
+        format!("other-{dead}-0"),
+    ];
+    for name in &kept {
+        std::fs::create_dir(base.join(name)).unwrap();
+    }
+    std::fs::create_dir(&abandoned).unwrap();
+    std::fs::write(abandoned.join("runner.AppImage"), "x").unwrap();
+    let link = base.join(format!("caerus-runner-{dead}-1"));
+    std::os::unix::fs::symlink(base.join(&kept[4]), &link).unwrap();
+
+    sweep_runners_in(&base, user + 1);
+    assert!(abandoned.exists(), "a folder of another user stays");
+    sweep_runners_in(&base, user);
+    assert!(!abandoned.exists());
+    assert!(kept.iter().all(|name| base.join(name).exists()));
+    assert!(link.is_symlink());
 }
 
 #[test]
@@ -416,6 +457,30 @@ fn integrate_download_records_the_fallback_source_and_version() {
         "the download is moved into place, not copied"
     );
     assert!(app.appimage_path.is_file());
+}
+
+#[test]
+#[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
+fn an_install_returns_what_its_launcher_stores() {
+    let env = TestEnv::new("integrate-line-breaks");
+    let path = env.source_dir().join("App-1.0.AppImage");
+    write_fixture_appimage(
+        &path,
+        &DESKTOP_WITH_ICON.replace("Name=Fixture App", "Name=Fixture\rApp"),
+    );
+    let app = integrate_download(
+        &path,
+        "github:me/app@latest:App-*.AppImage\n",
+        &["App-1.0.AppImage"],
+        "v1.0\r\nx ",
+        "7\n@x",
+        true,
+    )
+    .unwrap();
+    assert_eq!(app.name, "Fixture App");
+    assert_eq!(app.version, "v1.0  x");
+    assert_eq!(read_integrated(&app.desktop_path).as_ref(), Some(&app));
+    super::integrate::verify_current_install(&app).unwrap();
 }
 
 #[test]

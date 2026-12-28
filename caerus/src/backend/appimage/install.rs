@@ -5,7 +5,7 @@ use super::{
     applications_dir, data_home, extension_of, home_applications_dir, icons_dir, trash_or_delete,
     valid_extension, AppImageApp, FileIdentity, InstallIdentity,
 };
-use crate::backend::appimage_desktop::{write_desktop_entry, DesktopEntryFields};
+use crate::backend::appimage_desktop::{stored_value, write_desktop_entry, DesktopEntryFields};
 use crate::backend::appimage_launch::{self, LaunchOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -168,11 +168,12 @@ pub(super) fn install(
     target: &InstallTarget,
 ) -> Result<AppImageApp, String> {
     let id = target.id;
-    let name = extracted
-        .entry
-        .name
-        .clone()
-        .unwrap_or_else(|| id.to_string());
+    // What is returned must equal what the launcher says when it is read
+    // back, or the next change is refused as made by someone else.
+    let name = stored_value(extracted.entry.name.as_deref().unwrap_or(id));
+    let update_source = stored_value(target.update_source);
+    let version = stored_value(target.version);
+    let revision = stored_value(target.revision);
     if !home_applications_dir().is_absolute() || !data_home().is_absolute() {
         return Err(
             "HOME or XDG_DATA_HOME is not an absolute path; refusing to \
@@ -262,9 +263,9 @@ pub(super) fn install(
             categories: extracted.entry.categories.as_deref(),
             exec: &exec,
             appimage_path: &appimage_path_str,
-            update_source: target.update_source,
-            version: target.version,
-            revision: target.revision,
+            update_source: &update_source,
+            version: &version,
+            revision: &revision,
             launch: target.launch,
         })
     };
@@ -424,9 +425,9 @@ pub(super) fn install(
         appimage_path: appimage_dest,
         name,
         icon_path,
-        update_source: target.update_source.to_string(),
-        version: target.version.to_string(),
-        revision: target.revision.to_string(),
+        update_source,
+        version,
+        revision,
         launch: target.launch.clone(),
     })
 }

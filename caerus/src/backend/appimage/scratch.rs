@@ -63,28 +63,71 @@ pub(super) fn unique_scratch_dir_at(base: &Path, prefix: &str) -> std::io::Resul
     ))
 }
 
-/// Removes what a Caerus that was killed or quit halfway left in the cache
-/// directory. Only downloads and extractions: the hidden files next to an
-/// installed AppImage may be the user's own.
+/// Names the folder an AppImage is run from when the cache cannot run
+/// programs.
+pub(super) const RUNNER_PREFIX: &str = "caerus-runner-";
+
+/// Where those folders go. Both may hold files of other programs, the second
+/// also those of other users.
+pub(super) fn runner_bases() -> impl Iterator<Item = PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([std::env::temp_dir()])
+}
+
+/// Removes what a Caerus that was killed or quit halfway left behind. Only
+/// downloads and extractions: the hidden files next to an installed AppImage
+/// may be the user's own.
 pub fn sweep_scratch() {
     let base = scratch_base_dir();
     // Never the shared temp directory `scratch_base_dir` can fall back to.
     if base != std::env::temp_dir() {
         sweep_scratch_in(&base);
     }
+    if let Some(user) = crate::backend::user::effective_id() {
+        for base in runner_bases() {
+            sweep_runners_in(&base, user);
+        }
+    }
 }
 
 pub(super) fn sweep_scratch_in(base: &Path) {
+    remove_abandoned(base, |entry| scratch_owner(entry.file_name().to_str()?));
+}
+
+/// `base` is shared, so only folders of `user` with exactly our kind of name
+/// are looked at.
+pub(super) fn sweep_runners_in(base: &Path, user: u32) {
+    use std::os::unix::fs::MetadataExt;
+    remove_abandoned(base, |entry| {
+        let name = entry.file_name();
+        let (pid, count) = name
+            .to_str()?
+            .strip_prefix(RUNNER_PREFIX)?
+            .split_once('-')?;
+        count.parse::<u64>().ok()?;
+        // Of the entry itself: a link is not followed.
+        let metadata = entry.metadata().ok()?;
+        (metadata.is_dir() && metadata.uid() == user).then(|| pid.parse().ok())?
+    });
+}
+
+/// Removes the entries of `base` whose process, as told by `owner`, is gone.
+fn remove_abandoned(base: &Path, owner: impl Fn(&std::fs::DirEntry) -> Option<u32>) {
     let Ok(entries) = std::fs::read_dir(base) else {
         return;
     };
+    if !Path::new("/proc/self").exists() {
+        return;
+    }
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(scratch_owner) else {
+        let Some(pid) = owner(&entry) else {
             continue;
         };
-        if Path::new("/proc/self").exists() && !Path::new(&format!("/proc/{pid}")).exists() {
+        if !Path::new(&format!("/proc/{pid}")).exists() {
             let path = entry.path();
+            // Left for the next start if it cannot be removed now.
             let _ = match entry.file_type() {
                 Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(path),
                 _ => std::fs::remove_file(path),
