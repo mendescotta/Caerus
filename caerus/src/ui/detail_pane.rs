@@ -54,7 +54,7 @@ struct Inner {
     automark_dot: gtk::Box,
     btn_reinstall: gtk::Button,
     btn_reconfigure: gtk::Button,
-    btn_download: gtk::Button,
+    secondary_row: gtk::Box,
 
     size_install_card: gtk::Box,
     size_install_list: gtk::Box,
@@ -87,7 +87,6 @@ struct Inner {
     on_hold_requested: HoldRequestedCbs,
     on_reinstall_requested: ActionRequestedCbs,
     on_reconfigure_requested: ActionRequestedCbs,
-    on_download_requested: ActionRequestedCbs,
     on_repolock_requested: HoldRequestedCbs,
     on_automatic_requested: HoldRequestedCbs,
     on_jump_to_package: ActionRequestedCbs,
@@ -436,11 +435,6 @@ impl DetailPane {
         let btn_reconfigure = icon_button("applications-utilities-symbolic");
         btn_reconfigure.set_visible(false);
         btn_reconfigure.set_tooltip_text(Some("Re-run this package's post-install configuration"));
-        let btn_download = icon_button("download-only-symbolic");
-        btn_download.set_visible(false);
-        btn_download.set_tooltip_text(Some(
-            "Fetch and verify the package file without installing it",
-        ));
 
         // Icon-only buttons: name them for assistive technologies.
         for (button, label) in [
@@ -449,7 +443,6 @@ impl DetailPane {
             (&btn_automark, "Automatic / manual install"),
             (&btn_reinstall, "Reinstall"),
             (&btn_reconfigure, "Reconfigure"),
-            (&btn_download, "Download only"),
         ] {
             button.update_property(&[gtk::accessible::Property::Label(label)]);
         }
@@ -458,7 +451,6 @@ impl DetailPane {
         secondary_row.append(&automark_overlay);
         secondary_row.append(&btn_reinstall);
         secondary_row.append(&btn_reconfigure);
-        secondary_row.append(&btn_download);
         header_card.append(&secondary_row);
 
         let size_install_card = card_simple("Size & Installation");
@@ -621,7 +613,7 @@ impl DetailPane {
             automark_dot,
             btn_reinstall,
             btn_reconfigure,
-            btn_download,
+            secondary_row,
             size_install_card,
             size_install_list,
             source_card,
@@ -650,7 +642,6 @@ impl DetailPane {
             on_hold_requested: RefCell::new(Vec::new()),
             on_reinstall_requested: RefCell::new(Vec::new()),
             on_reconfigure_requested: RefCell::new(Vec::new()),
-            on_download_requested: RefCell::new(Vec::new()),
             on_repolock_requested: RefCell::new(Vec::new()),
             on_automatic_requested: RefCell::new(Vec::new()),
             on_jump_to_package: RefCell::new(Vec::new()),
@@ -685,13 +676,6 @@ impl DetailPane {
     pub fn connect_reconfigure_requested(&self, f: impl Fn(String) + 'static) {
         self.inner
             .on_reconfigure_requested
-            .borrow_mut()
-            .push(Box::new(f));
-    }
-
-    pub fn connect_download_requested(&self, f: impl Fn(String) + 'static) {
-        self.inner
-            .on_download_requested
             .borrow_mut()
             .push(Box::new(f));
     }
@@ -794,7 +778,6 @@ fn wire_buttons(inner: &Rc<Inner>) {
     wire_action_button(inner, &inner.btn_reconfigure, |i| {
         &i.on_reconfigure_requested
     });
-    wire_action_button(inner, &inner.btn_download, |i| &i.on_download_requested);
 }
 
 fn lookup_current_pkg(inner: &Inner) -> Option<Package> {
@@ -887,7 +870,7 @@ fn update_action_buttons(inner: &Rc<Inner>, pkg: Option<&Package>) {
         inner.automark_overlay.set_visible(false);
         inner.btn_reinstall.set_visible(false);
         inner.btn_reconfigure.set_visible(false);
-        inner.btn_download.set_visible(false);
+        inner.secondary_row.set_visible(false);
         return;
     };
 
@@ -895,7 +878,6 @@ fn update_action_buttons(inner: &Rc<Inner>, pkg: Option<&Package>) {
     let candidates_available = inner.store.allows_mark(PkgMark::Install);
     inner.btn_install.set_sensitive(candidates_available);
     inner.btn_upgrade.set_sensitive(candidates_available);
-    inner.btn_download.set_sensitive(candidates_available);
     inner.btn_reinstall.set_sensitive(candidates_available);
 
     inner
@@ -948,9 +930,10 @@ fn update_action_buttons(inner: &Rc<Inner>, pkg: Option<&Package>) {
     inner
         .btn_reconfigure
         .set_visible(installed && !cfg!(feature = "apk"));
+    // Every button in it is for installed XBPS packages.
     inner
-        .btn_download
-        .set_visible(!installed && !cfg!(feature = "apk"));
+        .secondary_row
+        .set_visible(installed && !cfg!(feature = "apk"));
 
     if pkg.mark != PkgMark::None {
         inner.btn_install.set_visible(false);
