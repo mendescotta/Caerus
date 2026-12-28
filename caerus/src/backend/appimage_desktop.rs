@@ -77,18 +77,27 @@ pub struct DesktopEntryFields<'a> {
     pub launch: &'a LaunchOptions,
 }
 
+/// `value` the way a launcher keeps it: on one line, and without the spaces
+/// around it that reading the launcher drops.
+pub fn stored_value(value: &str) -> String {
+    value
+        .replace(['\n', '\r'], " ")
+        .trim_matches([' ', '\t'])
+        .to_string()
+}
+
 /// Always writes `Type=Application`, `Terminal=false`, the present input
 /// fields, and the `X-Caerus-*` vendor keys. `update_source`/`version`/
 /// `revision` are written as empty strings when unset, never omitted, so a freshly
 /// integrated app and one with no update source round-trip to the same
 /// shape when re-read.
 ///
-/// Most values come from the AppImage or its release, so a line break in one
-/// becomes a space: it must not be able to add lines of its own.
+/// Most values come from the AppImage or its release, so each goes through
+/// `stored_value`: it must not be able to add lines of its own.
 pub fn write_desktop_entry(fields: &DesktopEntryFields) -> String {
     let mut out = String::from("[Desktop Entry]\nType=Application\nTerminal=false\n");
     let mut line = |key: &str, value: &str| {
-        out.push_str(&format!("{key}={}\n", value.replace(['\n', '\r'], " ")));
+        out.push_str(&format!("{key}={}\n", stored_value(value)));
     };
     line("Name", fields.name);
     for (key, value) in [
