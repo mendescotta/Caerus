@@ -1,10 +1,16 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! "Configuration Files": lists the `<file>.new-<version>` / `.apk-new`
 //! files the package manager left next to modified configuration, shows the
 //! difference and lets the user take the new version or keep the current
 //! one. Listing and diffing are unprivileged (`backend::pending_configs`);
 //! both actions run through the helper (`CONFNEW_ACCEPT` / `CONFNEW_DISCARD`).
+
+mod describe;
+#[cfg(test)]
+mod tests;
+
 use crate::backend::pending_configs::{
-    classify_line, diff_pending, scan_system, BaseState, Diff, FileInfo, LineKind, PendingConfig,
+    classify_line, diff_pending, scan_system, Diff, LineKind, PendingConfig,
 };
 use crate::backend::session::Session;
 use crate::ui::apply_dialog;
@@ -13,12 +19,10 @@ use crate::ui::dialog_util::{
 };
 use crate::ui::widgets::EmptyState;
 use caerus_core::pending::{Command, Decision};
+use describe::{fully_reviewed, preview_lines, reviewable, row_for, summary_of, MAX_SHOWN_LINES};
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-
-/// Diff lines turned into widgets; the rest is summarised.
-const MAX_SHOWN_LINES: usize = 2000;
 
 struct Inner {
     /// Weak: the dialog owns this state through its handlers, not the reverse.
@@ -43,83 +47,6 @@ struct Inner {
     scan_error: gtk::Label,
     /// Shown instead of the empty state when a scan failed and there is no list.
     error_page: EmptyState,
-}
-
-/// The lines of a diff as shown: split on `\n` only, so a carriage return
-/// (a CRLF-to-LF change) stays visible as a marker instead of vanishing.
-fn preview_lines(text: &str) -> impl Iterator<Item = String> + '_ {
-    text.split_terminator('\n')
-        .map(|line| line.replace('\r', "\u{240d}"))
-}
-
-/// Whether the user saw everything that "Use new version" would install:
-/// a complete text diff (or no difference), not a size or binary notice and
-/// not a diff with lines cut off.
-fn fully_reviewed(diff: &Diff) -> bool {
-    match diff {
-        Diff::Identical => true,
-        Diff::Text(text) => text.split_terminator('\n').count() <= MAX_SHOWN_LINES,
-        _ => false,
-    }
-}
-
-fn format_time(time: Option<std::time::SystemTime>) -> Option<String> {
-    let secs = time?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
-    glib::DateTime::from_unix_local(i64::try_from(secs).ok()?)
-        .ok()?
-        .format("%Y-%m-%d %H:%M")
-        .ok()
-        .map(Into::into)
-}
-
-fn describe_file(label: &str, info: &FileInfo) -> String {
-    let mut parts = vec![format!("{label}: {}", glib::format_size(info.size))];
-    if let Some(time) = format_time(info.modified) {
-        parts.push(format!("modified {time}"));
-    }
-    if !info.readable {
-        parts.push("cannot read as your user".to_string());
-    }
-    parts.join(", ")
-}
-
-fn summary_of(item: &PendingConfig) -> String {
-    let mut text = match &item.version {
-        Some(version) => format!("New version {version}"),
-        None => "New version".to_string(),
-    };
-    text.push_str(&format!(" \u{b7} {}", describe_file("new", &item.new_info)));
-    text.push_str(&match &item.base_state {
-        BaseState::Regular(info) => format!("\n{}", describe_file("current", info)),
-        BaseState::Missing => "\nThere is no current file".to_string(),
-        BaseState::Unsupported(what) => {
-            format!("\nThe current path is {what}; Caerus will not replace it")
-        }
-    });
-    text
-}
-
-fn row_for(item: &PendingConfig) -> gtk::ListBoxRow {
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    content.set_margin_top(6);
-    content.set_margin_bottom(6);
-    content.set_margin_start(8);
-    content.set_margin_end(8);
-    let title = gtk::Label::new(Some(&item.base.display().to_string()));
-    title.set_xalign(0.0);
-    title.set_ellipsize(gtk::pango::EllipsizeMode::Start);
-    title.set_tooltip_text(Some(&item.new_path.display().to_string()));
-    content.append(&title);
-    let version = gtk::Label::new(Some(&match &item.version {
-        Some(version) => format!("new version {version}"),
-        None => "new version".to_string(),
-    }));
-    version.set_xalign(0.0);
-    version.add_css_class("dim-label");
-    content.append(&version);
-    let row = gtk::ListBoxRow::new();
-    row.set_child(Some(&content));
-    row
 }
 
 impl Inner {
@@ -233,14 +160,6 @@ fn on_selection_changed(inner: &Rc<Inner>) {
             }
         },
     );
-}
-
-/// Comparisons that completed: the user saw what can be shown.
-fn reviewable(diff: &Diff) -> bool {
-    matches!(
-        diff,
-        Diff::Text(_) | Diff::Identical | Diff::Binary | Diff::TooLarge
-    )
 }
 
 fn refresh(inner: &Rc<Inner>) {
@@ -514,30 +433,4 @@ pub fn show(parent: Option<&gtk::Window>, session: &Rc<dyn Session>) {
 
     refresh(&inner);
     present_focused(&dlg, &close_btn);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_line_ending_change_stays_visible() {
-        let lines: Vec<String> = preview_lines("-key=value\r\n+key=value\n").collect();
-        assert_eq!(lines, ["-key=value\u{240d}", "+key=value"]);
-        assert_eq!(preview_lines("a\nb\n").count(), 2);
-        assert_eq!(preview_lines("a\n\nb").count(), 3);
-    }
-
-    #[test]
-    fn replacement_needs_the_whole_content_to_have_been_shown() {
-        assert!(fully_reviewed(&Diff::Identical));
-        assert!(fully_reviewed(&Diff::Text("-a\n+b\n".into())));
-        let long = "+x\n".repeat(MAX_SHOWN_LINES + 1);
-        assert!(!fully_reviewed(&Diff::Text(long)));
-        let exact = "+x\n".repeat(MAX_SHOWN_LINES);
-        assert!(fully_reviewed(&Diff::Text(exact)));
-        for diff in [Diff::Binary, Diff::TooLarge, Diff::Changed] {
-            assert!(!fully_reviewed(&diff), "{diff:?}");
-        }
-    }
 }
