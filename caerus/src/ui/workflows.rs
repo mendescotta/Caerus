@@ -51,9 +51,9 @@ impl Workflows {
         let updates_button = gtk::ToggleButton::with_label("Updates");
         let firmware_page = FirmwarePage::new();
         let entries = [
-            ("packages", "Packages"),
-            ("updates", "Updates"),
+            ("packages", "System Packages"),
             ("discover", "Discover"),
+            ("updates", "Updates"),
             ("firmware", "Firmware"),
         ];
         for (name, label) in entries {
@@ -351,7 +351,15 @@ mod tests {
             );
             pages.set_loading(false);
             pages.refresh_packages(&packages, None);
-            assert_eq!(pages.updates_button.label().as_deref(), Some("Updates (1)"));
+            let mut tabs = Vec::new();
+            let mut tab = pages.navigation.first_child();
+            while let Some(button) = tab.and_downcast::<gtk::ToggleButton>() {
+                if button.is_visible() {
+                    tabs.push(button.label().unwrap());
+                }
+                tab = button.next_sibling();
+            }
+            assert_eq!(tabs, ["System Packages", "Discover", "Updates (1)"]);
             let probe = pages.updates.probe();
             assert!(
                 probe.subtitle.starts_with("1 of 1 update included"),

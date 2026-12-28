@@ -18,8 +18,9 @@
       anything is applied;
       dependency and reverse-dependency impact checks; an Updates view and a
       Discover catalog of applications; full system upgrade, orphan removal, and
-      package database verification; and repository management. Flatpak apps,
-      AppImages and firmware updates have pages of their own.
+      package database verification; and repository management. Flatpak apps
+      and AppImages are in Discover, next to packages. Firmware updates have a
+      page of their own.
     </p>
   </description>
   <screenshots>

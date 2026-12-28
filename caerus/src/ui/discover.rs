@@ -299,7 +299,7 @@ impl Discover {
         // Until now it says that they are loading.
         self.inner.empty.set_text(
             "No catalog applications are available in your enabled repositories. \
-             Browse Packages for the complete list.",
+             Browse System Packages for the complete list.",
         );
         self.inner.system.set_packages(packages);
         refresh(&self.inner);
