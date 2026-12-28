@@ -1,11 +1,6 @@
 pub mod alternatives_dialog;
 #[cfg(feature = "appimage")]
-pub mod appimage_hub_view;
-#[cfg(feature = "appimage")]
-pub mod appimage_page;
-#[cfg(not(feature = "appimage"))]
-#[path = "appimage_page_stub.rs"]
-pub mod appimage_page;
+pub mod appimage;
 pub mod apply_confirm;
 pub mod apply_dialog;
 pub mod config_files_dialog;
@@ -13,13 +8,16 @@ pub mod custom_filters_dialog;
 pub mod deps_confirm;
 pub mod detail_pane;
 pub mod dialog_util;
-// Its other half waits for the Flatpak and AppImage sources.
+#[cfg(feature = "appimage")]
+pub mod discover_appimage;
+#[cfg(not(feature = "appimage"))]
+#[path = "discover_appimage_stub.rs"]
+pub mod discover_appimage;
 #[cfg(feature = "flatpak")]
 pub mod discover_flatpak;
 #[cfg(not(feature = "flatpak"))]
 #[path = "discover_flatpak_stub.rs"]
 pub mod discover_flatpak;
-#[cfg_attr(not(test), allow(dead_code))]
 mod discover_items;
 mod discover_system;
 pub mod file_owner_dialog;

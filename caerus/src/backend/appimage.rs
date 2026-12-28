@@ -12,9 +12,6 @@ use crate::backend::appimage_update::picks_exactly;
 use crate::backend::appimage_update_source::{
     embedded_info_to_source, format_update_source, parse_update_source, UpdateSource,
 };
-use gio::prelude::*;
-use glib::subclass::prelude::*;
-use std::cell::RefCell;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -90,13 +87,6 @@ impl FileIdentity {
         let metadata = path.symlink_metadata().ok()?;
         metadata.is_file().then(|| Self::new(&metadata))
     }
-}
-
-/// Unlike `flatpak_available()`, this is not a runtime probe — the feature
-/// has no external binary to check for — but the nav entry still needs to
-/// know, at compile time, whether this module or its stub is active.
-pub fn appimage_available() -> bool {
-    true
 }
 
 pub(crate) fn data_home() -> PathBuf {
@@ -1565,87 +1555,10 @@ fn remove_with(
     trash(&app.desktop_path).map_err(|e| format!("{e}; remove the application again to finish"))
 }
 
-mod imp {
-    use super::*;
-
-    #[derive(Default)]
-    pub struct AppImageAppObject {
-        pub app: RefCell<AppImageApp>,
-    }
-
-    #[glib::object_subclass]
-    impl ObjectSubclass for AppImageAppObject {
-        const NAME: &'static str = "CaerusAppImageAppObject";
-        type Type = super::AppImageAppObject;
-    }
-    impl ObjectImpl for AppImageAppObject {}
-}
-
-glib::wrapper! {
-    pub struct AppImageAppObject(ObjectSubclass<imp::AppImageAppObject>);
-}
-
-impl AppImageAppObject {
-    pub fn new(app: AppImageApp) -> Self {
-        let object: Self = glib::Object::new();
-        object.imp().app.replace(app);
-        object
-    }
-
-    pub fn app(&self) -> AppImageApp {
-        self.imp().app.borrow().clone()
-    }
-}
-
-/// GTK model for snapshots collected by `list_integrated()`.
-#[derive(Clone)]
-pub struct AppImageStore {
-    list: gio::ListStore,
-}
-
-impl AppImageStore {
-    pub fn new() -> Self {
-        Self {
-            list: gio::ListStore::new::<AppImageAppObject>(),
-        }
-    }
-
-    pub fn list(&self) -> gio::ListStore {
-        self.list.clone()
-    }
-
-    pub fn replace_list(&self, apps: Vec<AppImageApp>) {
-        let objects: Vec<_> = apps.into_iter().map(AppImageAppObject::new).collect();
-        self.list.splice(0, self.list.n_items(), &objects);
-    }
-
-    #[cfg(test)]
-    pub fn integrate_and_reload(&self, path: &Path) -> Result<(), String> {
-        integrate(path)?;
-        self.replace_list(list_integrated());
-        Ok(())
-    }
-
-    /// Reloads the list regardless of outcome, so a partial failure (the
-    /// desktop entry removed but the AppImage file itself left behind,
-    /// say) is still reflected rather than leaving a stale row.
-    #[cfg(test)]
-    pub fn remove_and_reload(&self, app: &AppImageApp) -> Result<(), String> {
-        let result = remove(app);
-        self.replace_list(list_integrated());
-        result
-    }
-}
-
-impl Default for AppImageStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::cell::RefCell;
 
     #[test]
     fn vendor_key_keeps_unicode_whitespace_at_the_edges() {
@@ -2314,15 +2227,14 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "mutates HOME/XDG_DATA_HOME; run with --ignored --test-threads=1"]
-    fn store_reload_reflects_integrated_apps() {
+    fn an_added_appimage_is_listed() {
         let env = TestEnv::new("store");
         let path = env.source_dir().join("Stored.AppImage");
         write_fixture_appimage(&path, DESKTOP_WITH_ICON);
 
-        let store = AppImageStore::new();
-        assert_eq!(store.list().n_items(), 0);
-        store.integrate_and_reload(&path).unwrap();
-        assert_eq!(store.list().n_items(), 1);
+        assert!(list_integrated().is_empty());
+        integrate(&path).unwrap();
+        assert_eq!(list_integrated().len(), 1);
     }
 
     #[test]
@@ -2332,9 +2244,8 @@ pub(crate) mod tests {
         let path = env.source_dir().join("Partial.AppImage");
         write_fixture_appimage(&path, DESKTOP_WITH_ICON);
 
-        let store = AppImageStore::new();
-        store.integrate_and_reload(&path).unwrap();
-        assert_eq!(store.list().n_items(), 1);
+        integrate(&path).unwrap();
+        assert_eq!(list_integrated().len(), 1);
         let app = list_integrated().remove(0);
 
         // Deny write on ~/Applications so the AppImage file itself cannot
@@ -2345,7 +2256,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let result = store.remove_and_reload(&app);
+        let result = remove(&app);
         std::fs::set_permissions(
             home_applications_dir(),
             std::fs::Permissions::from_mode(0o755),
@@ -2361,12 +2272,12 @@ pub(crate) mod tests {
             // container doesn't grant (e.g. CAP_LINUX_IMMUTABLE for
             // `chattr +i`), so the only thing left to check here is that the
             // list still reflects the removal.
-            assert_eq!(store.list().n_items(), 0);
+            assert!(list_integrated().is_empty());
             return;
         }
         assert!(result.is_err(), "removal of the AppImage file must fail");
         assert_eq!(
-            store.list().n_items(),
+            list_integrated().len(),
             1,
             "the desktop entry must survive so the row stays and removal can be retried"
         );

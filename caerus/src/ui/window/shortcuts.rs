@@ -16,10 +16,7 @@ fn show_shortcuts_dialog(parent: &gtk::ApplicationWindow) {
     );
 
     let shortcuts: &[(&str, &str)] = &[
-        (
-            "Ctrl+F",
-            "Search packages, or the open Discover or AppImages tab",
-        ),
+        ("Ctrl+F", "Search packages, or the open Discover tab"),
         ("Ctrl+Enter", "Review pending changes"),
         (
             "Escape",
