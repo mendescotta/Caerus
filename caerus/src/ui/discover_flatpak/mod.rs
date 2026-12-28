@@ -1,148 +1,30 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Flatpaks as a source of Discover: the apps of one installation, the actions
 //! their pages offer, and the choice of installation and remotes.
-use super::discover_items::{category_of, Entry, FlatpakKey, Icon, Offer, OfferKey};
-use super::store_parts::{tile, AppPage, StatusLine, PAGE_ICON};
+
+mod run;
+#[cfg(test)]
+mod tests;
+
 use crate::backend::flatpak::{
     install_command, remove_command, update_command, FlatpakApp, FlatpakAppObject, FlatpakStore,
 };
 use crate::backend::flatpak_appstream::AppMeta;
-use crate::backend::flatpak_session::{FlatpakScope, FlatpakSession};
+use crate::backend::flatpak_session::FlatpakScope;
 use crate::backend::session::Session;
-use crate::ui::apply_dialog;
 use crate::ui::dialog_util::{confirm, Confirm, Line};
+use crate::ui::discover_items::{category_of, Entry, FlatpakKey, Icon, Offer, OfferKey};
+use crate::ui::store_parts::{tile, AppPage, StatusLine, PAGE_ICON};
 use gtk::glib;
 use gtk::prelude::*;
-use std::cell::{Cell, RefCell};
+pub use run::{run_flatpak, scope_toggle_row, SystemActionGuard};
+use std::cell::Cell;
 use std::rc::Rc;
 
 const FLATHUB_URL: &str = "https://flathub.org/repo/flathub.flatpakrepo";
+
 /// How many apps "New & Updated" shows.
 const RECENT: usize = 12;
-
-/// Resolves the session to use for the current scope. User scope always
-/// gets a fresh, unprivileged `FlatpakSession` (no persistent process, per
-/// its own doc comment); system scope reuses the app's shared privileged
-/// session, which now recognizes the FLATPAK_* verbs caerus-helper added.
-pub fn session_for_scope(scope: FlatpakScope, system_session: &Rc<dyn Session>) -> Rc<dyn Session> {
-    match scope {
-        FlatpakScope::User => Rc::new(FlatpakSession::new(FlatpakScope::User)),
-        FlatpakScope::System => system_session.clone(),
-    }
-}
-
-/// A linked pair of toggle buttons for picking user vs. system scope,
-/// shared (by construction, not just by value) between Discover
-/// and the remote manager dialog via the same `Rc<Cell<FlatpakScope>>`.
-pub fn scope_toggle_row(
-    scope: &Rc<Cell<FlatpakScope>>,
-    on_toggle: impl Fn(FlatpakScope) + 'static,
-) -> (gtk::Box, gtk::ToggleButton, gtk::ToggleButton) {
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    row.add_css_class("linked");
-    let user_btn = gtk::ToggleButton::with_label("User");
-    let system_btn = gtk::ToggleButton::with_label("System");
-    // A GTK radio group, not independent toggles: it's GTK itself that
-    // keeps exactly one of the two active, including refusing to let the
-    // active button be clicked off. Manually mirroring that with
-    // `set_active(false)` calls inside each `connect_toggled` handler let
-    // the user turn both buttons off (clicking the already-active one
-    // toggles it off, and the guard below only acts `if btn.is_active()`),
-    // leaving the scope `Cell` out of sync with what the UI showed.
-    system_btn.set_group(Some(&user_btn));
-    user_btn.set_active(scope.get() == FlatpakScope::User);
-    system_btn.set_active(scope.get() == FlatpakScope::System);
-
-    let on_toggle: Rc<dyn Fn(FlatpakScope)> = Rc::new(on_toggle);
-    {
-        let scope = scope.clone();
-        let on_toggle = on_toggle.clone();
-        user_btn.connect_toggled(move |btn| {
-            if btn.is_active() {
-                scope.set(FlatpakScope::User);
-                on_toggle(FlatpakScope::User);
-            }
-        });
-    }
-    {
-        let scope = scope.clone();
-        system_btn.connect_toggled(move |btn| {
-            if btn.is_active() {
-                scope.set(FlatpakScope::System);
-                on_toggle(FlatpakScope::System);
-            }
-        });
-    }
-    row.append(&user_btn);
-    row.append(&system_btn);
-    (row, user_btn, system_btn)
-}
-
-struct GuardHooks {
-    try_begin: Box<dyn Fn() -> bool>,
-    end: Box<dyn Fn()>,
-}
-
-/// Serializes system-scope Flatpak actions with the window's own package
-/// actions. Both run through the one shared privileged session, so a
-/// Flatpak action started during a sync (even the silent launch sync) or a
-/// transaction would queue behind it while its progress dialog showed the
-/// other job's output. The window installs hooks that refuse to start
-/// while it is busy and mark it busy while a system action runs.
-/// User-scope actions use their own unprivileged session and skip this.
-#[derive(Clone, Default)]
-pub struct SystemActionGuard {
-    hooks: Rc<RefCell<Option<GuardHooks>>>,
-}
-
-impl SystemActionGuard {
-    /// `try_begin` returns whether an action may start now (and, if so,
-    /// marks the window busy); `end` clears that busy state.
-    pub fn install(&self, try_begin: impl Fn() -> bool + 'static, end: impl Fn() + 'static) {
-        self.hooks.replace(Some(GuardHooks {
-            try_begin: Box::new(try_begin),
-            end: Box::new(end),
-        }));
-    }
-
-    fn begin(&self) -> bool {
-        self.hooks
-            .borrow()
-            .as_ref()
-            .is_none_or(|hooks| (hooks.try_begin)())
-    }
-
-    fn end(&self) {
-        if let Some(hooks) = self.hooks.borrow().as_ref() {
-            (hooks.end)();
-        }
-    }
-}
-
-/// Runs Flatpak `commands` in `scope` with a progress dialog. System scope
-/// goes through `guard` first and does nothing if the window is busy.
-pub fn run_flatpak(
-    parent: Option<&gtk::Window>,
-    scope: FlatpakScope,
-    system_session: &Rc<dyn Session>,
-    guard: &SystemActionGuard,
-    commands: &[String],
-    title: &str,
-    done: impl Fn(bool) + 'static,
-) {
-    let system = scope == FlatpakScope::System;
-    if system && !guard.begin() {
-        return;
-    }
-    let session = session_for_scope(scope, system_session);
-    let guard = guard.clone();
-    let ended = Cell::new(false);
-    apply_dialog::run_recorded(parent, &session, commands, title, move |success| {
-        if system && !ended.replace(true) {
-            guard.end();
-        }
-        done(success);
-    });
-}
 
 fn key(app: &FlatpakApp) -> FlatpakKey {
     FlatpakKey {
@@ -530,61 +412,5 @@ fn add_tiles(page: &AppPage, app: &FlatpakApp) {
     add("network-server-symbolic", &source, "Source");
     if let Some(license) = detail(app, |meta| &meta.license) {
         add("text-x-generic-symbolic", license, "License");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unhooked_guard_lets_actions_start() {
-        assert!(SystemActionGuard::default().begin());
-    }
-
-    #[test]
-    fn blocked_window_refuses_system_actions_and_never_ends_them() {
-        let guard = SystemActionGuard::default();
-        let ended = Rc::new(Cell::new(false));
-        {
-            let ended = ended.clone();
-            guard.install(|| false, move || ended.set(true));
-        }
-        assert!(!guard.begin());
-        assert!(!ended.get());
-    }
-
-    #[test]
-    fn started_system_action_marks_the_window_busy_until_it_ends() {
-        let guard = SystemActionGuard::default();
-        let busy = Rc::new(Cell::new(false));
-        {
-            let begin_busy = busy.clone();
-            let end_busy = busy.clone();
-            guard.install(
-                move || {
-                    begin_busy.set(true);
-                    true
-                },
-                move || end_busy.set(false),
-            );
-        }
-        assert!(guard.begin());
-        assert!(busy.get());
-        guard.end();
-        assert!(!busy.get());
-    }
-
-    #[test]
-    fn an_app_without_details_still_reads_sensibly() {
-        let bare = entry(&FlatpakApp {
-            id: "org.example.Bare".into(),
-            remote: "flathub".into(),
-            ..FlatpakApp::default()
-        });
-        assert_eq!(bare.name, "org.example.Bare");
-        assert_eq!(bare.summary, "org.example.Bare");
-        assert_eq!(bare.developer, "flathub");
-        assert_eq!(bare.category, "Uncategorized");
     }
 }
